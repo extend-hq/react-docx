@@ -1092,27 +1092,42 @@ test("keeps the last line after a manual line break in a justified paragraph at 
     mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     buffer: docxWithCompatibilityMode(xml, 15),
   });
-  // Each visual line of a paragraph as its offset from the paragraph box and its ink width.
+  // Each visual line of a paragraph as its offset from the paragraph box and its ink width,
+  // plus the width the last line has with justification turned off (its natural width).
   const paragraphLines = (text: string) => page.locator("[data-docx-paragraph-host]").filter({ hasText: text }).first()
     .evaluate(host => {
-      const box = host.getBoundingClientRect();
-      const lines = new Map<number, { left: number; right: number }>();
-      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        for (const rect of range.getClientRects()) {
-          if (rect.width <= 0) continue;
-          const key = Math.round(rect.top / 6);
-          const line = lines.get(key);
-          lines.set(key, { left: Math.min(line?.left ?? rect.left, rect.left), right: Math.max(line?.right ?? rect.right, rect.right) });
+      const measureLines = (root: Element) => {
+        const box = root.getBoundingClientRect();
+        const lines = new Map<number, { left: number; right: number }>();
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (rect.width <= 0) continue;
+            const key = Math.round(rect.top / 6);
+            const line = lines.get(key);
+            lines.set(key, { left: Math.min(line?.left ?? rect.left, rect.left), right: Math.max(line?.right ?? rect.right, rect.right) });
+          }
         }
-      }
+        return [...lines.entries()].sort(([a], [b]) => a - b)
+          .map(([, line]) => ({ left: line.left - box.left, width: line.right - line.left }));
+      };
+      // Justification moves words within a line but never changes where lines wrap.
+      const unjustified = host.cloneNode(true) as HTMLElement;
+      unjustified.style.textAlign = "left";
+      unjustified.style.textAlignLast = "auto";
+      unjustified.style.position = "absolute";
+      unjustified.style.visibility = "hidden";
+      unjustified.style.width = `${host.getBoundingClientRect().width}px`;
+      host.parentElement!.appendChild(unjustified);
+      const naturalLines = measureLines(unjustified);
+      unjustified.remove();
       return {
-        width: box.width,
+        width: host.getBoundingClientRect().width,
         pageIndex: host.closest("[data-docx-page-wrapper]")!.getAttribute("data-docx-page-index"),
-        lines: [...lines.entries()].sort(([a], [b]) => a - b)
-          .map(([, line]) => ({ left: line.left - box.left, width: line.right - line.left })),
+        lines: measureLines(host),
+        naturalLastLineWidth: naturalLines.at(-1)?.width ?? 0,
       };
     });
   const expectWordSpacing = async () => {
@@ -1122,13 +1137,15 @@ test("keeps the last line after a manual line break in a justified paragraph at 
       expect(paragraph.lines).toHaveLength(2);
       expect(paragraph.lines[0].left + paragraph.lines[0].width).toBeCloseTo(paragraph.width, 0);
       expect(paragraph.lines[1].left).toBeCloseTo(0, 0);
+      expect(paragraph.lines[1].width).toBeCloseTo(paragraph.naturalLastLineWidth, 0);
       expect(paragraph.lines[1].width).toBeLessThan(paragraph.width / 2);
     }
     expect((await paragraphLines("Hanging first")).lines[0].left).toBeCloseTo(-24, 0);
     const wrapped = await paragraphLines("Wrapped first");
     expect(wrapped.lines.length).toBeGreaterThan(3);
     wrapped.lines.slice(0, -1).forEach(line => expect(line.width).toBeGreaterThan(wrapped.width * 0.95));
-    expect(wrapped.lines.at(-1)!.width).toBeLessThan(wrapped.width / 2);
+    expect(wrapped.lines.at(-1)!.width).toBeCloseTo(wrapped.naturalLastLineWidth, 0);
+    expect(wrapped.naturalLastLineWidth).toBeLessThan(wrapped.width - 20);
     expect((await paragraphLines("Paged first")).pageIndex).toBe("0");
     expect((await paragraphLines("Next page")).pageIndex).toBe("1");
   };
