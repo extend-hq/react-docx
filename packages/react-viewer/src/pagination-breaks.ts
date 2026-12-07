@@ -92,6 +92,61 @@ export function paragraphHasTrailingExplicitPageBreak(paragraph: ParagraphNode):
   return offsets.some((offset) => offset + 1 === textLength);
 }
 
+/**
+ * Whether Word stretches a line of this justified paragraph that ends at a break.
+ * A manual line break stretches the line before it. A page break only does so in
+ * compatibility mode (below 15) when the paragraph continues after it; a trailing
+ * page break never does.
+ */
+export function paragraphHasJustifiedLineBreak(
+  paragraph: ParagraphNode,
+  compatibilityMode: number | undefined
+): boolean {
+  const newlineCount = paragraph.children.reduce(
+    (count, child) => count + (child.type === "text" ? child.text.split("\n").length - 1 : 0),
+    0
+  );
+  if (newlineCount === 0) {
+    return false;
+  }
+  if (!paragraphHasExplicitPageBreak(paragraph)) {
+    return true;
+  }
+
+  const breaks = (paragraph.sourceXml ?? "").match(/<w:(?:br|cr)\b[^>]*>/gi) ?? [];
+  // Retained XML can differ after an edit. Without a one-to-one mapping, keep
+  // treating every break as a line break.
+  if (breaks.length !== newlineCount) {
+    return true;
+  }
+
+  const pageBreakStretchesWhenContinued = (compatibilityMode ?? 0) < 15;
+  let breakIndex = 0;
+  let followsPageBreak = false;
+  for (const child of paragraph.children) {
+    if (child.type !== "text") {
+      if (followsPageBreak) {
+        return true;
+      }
+      continue;
+    }
+    for (const character of child.text) {
+      if (character !== "\n") {
+        if (followsPageBreak) {
+          return true;
+        }
+        continue;
+      }
+      if (!PAGE_BREAK_XML_PATTERN.test(breaks[breakIndex] ?? "")) {
+        return true;
+      }
+      breakIndex += 1;
+      followsPageBreak = pageBreakStretchesWhenContinued;
+    }
+  }
+  return false;
+}
+
 function paragraphHasPageBreakBefore(
   paragraph: Pick<ParagraphNode, "sourceXml" | "style">
 ): boolean {

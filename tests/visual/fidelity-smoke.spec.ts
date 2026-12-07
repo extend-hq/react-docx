@@ -967,6 +967,19 @@ test("keeps row handles on rendered borders in a virtualized large table documen
   await expectAligned();
 });
 
+function docxWithCompatibilityMode(documentXml: string, compatibilityMode: number): Buffer {
+  const settings = `<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="${compatibilityMode}"/></w:compat>
+    </w:settings>`;
+  return Buffer.from(createZip([
+    { name: "[Content_Types].xml", content: CONTENT_TYPES_XML.replace("</Types>", '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/></Types>') },
+    { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
+    { name: "word/document.xml", content: documentXml },
+    { name: "word/_rels/document.xml.rels", content: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>' },
+    { name: "word/settings.xml", content: settings },
+  ]));
+}
+
 function justifiedColumnsDocx(compatibilityMode: number): Buffer {
   const drawing = `<w:drawing><wp:anchor simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">
     <wp:simplePos x="0" y="0"/>
@@ -988,16 +1001,7 @@ function justifiedColumnsDocx(compatibilityMode: number): Buffer {
     <w:r>${drawing}</w:r><w:r><w:t>Right column</w:t></w:r></w:p>
     <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/>
     <w:cols w:num="2" w:space="720"/></w:sectPr></w:body></w:document>`;
-  const settings = `<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-    <w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="${compatibilityMode}"/></w:compat>
-    </w:settings>`;
-  return Buffer.from(createZip([
-    { name: "[Content_Types].xml", content: CONTENT_TYPES_XML.replace("</Types>", '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/></Types>') },
-    { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
-    { name: "word/document.xml", content: xml },
-    { name: "word/_rels/document.xml.rels", content: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>' },
-    { name: "word/settings.xml", content: settings },
-  ]));
+  return docxWithCompatibilityMode(xml, compatibilityMode);
 }
 
 for (const compatibilityMode of [14, 15]) {
@@ -1028,5 +1032,43 @@ for (const compatibilityMode of [14, 15]) {
     await page.mouse.click(right!.x + right!.width - 1, right!.y + right!.height / 2);
     await page.keyboard.type(" edited");
     await expect(paragraph.getByText("Right column edited", { exact: true })).toBeVisible();
+  });
+}
+
+for (const compatibilityMode of [14, 15]) {
+  test(`keeps justified text before a trailing page break at its natural width in mode ${compatibilityMode}`, async ({ page }) => {
+    const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p><w:pPr><w:jc w:val="both"/></w:pPr>
+      <w:hyperlink w:anchor="appendix" w:history="1"><w:r><w:t>Short entry</w:t></w:r></w:hyperlink>
+      <w:r><w:br w:type="page"/></w:r></w:p>
+      <w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:bookmarkStart w:id="0" w:name="appendix"/><w:bookmarkEnd w:id="0"/>
+      <w:r><w:t>Before break</w:t><w:br/><w:t>After break</w:t></w:r></w:p>
+      <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/></w:sectPr>
+      </w:body></w:document>`;
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "trailing-page-break.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: docxWithCompatibilityMode(xml, compatibilityMode),
+    });
+    const entry = page.getByText("Short entry", { exact: true }).first();
+    const lineBeforeSoftBreak = page.getByText("Before break", { exact: true }).first();
+    const hostGeometry = (target: Locator) => target.evaluate(el => ({
+      width: el.closest("[data-docx-paragraph-host]")!.getBoundingClientRect().width,
+      pageIndex: el.closest("[data-docx-page-wrapper]")!.getAttribute("data-docx-page-index"),
+    }));
+    const expectWordSpacing = async () => {
+      await expect(lineBeforeSoftBreak).toBeVisible();
+      const entryHost = await hostGeometry(entry);
+      const softBreakHost = await hostGeometry(lineBeforeSoftBreak);
+      expect((await entry.boundingBox())!.width).toBeLessThan(entryHost.width / 2);
+      expect((await lineBeforeSoftBreak.boundingBox())!.width).toBeCloseTo(softBreakHost.width, 0);
+      expect(entryHost.pageIndex).toBe("0");
+      expect(softBreakHost.pageIndex).toBe("1");
+    };
+    await expectWordSpacing();
+    await page.getByText("Read only", { exact: true }).locator("..").getByRole("switch").click();
+    await expect(page.getByText("Read-only", { exact: true }).first()).toBeVisible();
+    await expectWordSpacing();
   });
 }

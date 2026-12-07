@@ -4,7 +4,8 @@ import { buildDocModel } from "@extend-ai/react-docx-doc-model";
 import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
 import {
   collectTableExplicitPageBreakInfo,
-  collectTopLevelExplicitPageBreakStartNodeIndexes
+  collectTopLevelExplicitPageBreakStartNodeIndexes,
+  paragraphHasJustifiedLineBreak
 } from "../../packages/react-viewer/src/pagination-breaks";
 import { createZip } from "./helpers/zip";
 
@@ -207,5 +208,70 @@ describe("pagination-breaks", () => {
       breakAfterTable: false
     });
     expect([...collectTopLevelExplicitPageBreakStartNodeIndexes(model.nodes)]).toEqual([1]);
+  });
+
+  describe("paragraphHasJustifiedLineBreak", () => {
+    const importParagraph = async (paragraphContentXml: string) => {
+      const model = await buildModelFromDocumentXml(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:jc w:val="both"/></w:pPr>${paragraphContentXml}</w:p>
+    <w:p><w:r><w:t>Next page</w:t></w:r></w:p>
+  </w:body>
+</w:document>`);
+      const paragraph = model.nodes[0];
+      if (!paragraph || paragraph.type !== "paragraph") {
+        throw new Error("Expected a paragraph");
+      }
+      return paragraph;
+    };
+    const pageBreak = `<w:r><w:br w:type="page"/></w:r>`;
+
+    it("does not stretch linked text before a trailing page break in any compatibility mode", async () => {
+      const paragraph = await importParagraph(
+        `<w:hyperlink w:anchor="appendix-b" w:history="1"><w:r><w:t>B. 数据口径说明</w:t></w:r></w:hyperlink>${pageBreak}`
+      );
+
+      expect(paragraph.children.map((child) => child.type === "text" ? child.text : "")).toEqual([
+        "B. 数据口径说明",
+        "\n"
+      ]);
+      for (const compatibilityMode of [undefined, 12, 14, 15]) {
+        expect(paragraphHasJustifiedLineBreak(paragraph, compatibilityMode)).toBe(false);
+      }
+    });
+
+    it("stretches the line before a page break only in compatibility mode when the paragraph continues", async () => {
+      const paragraph = await importParagraph(
+        `<w:r><w:t>Before</w:t></w:r>${pageBreak}<w:r><w:t>After</w:t></w:r>`
+      );
+
+      expect(paragraphHasJustifiedLineBreak(paragraph, 15)).toBe(false);
+      expect(paragraphHasJustifiedLineBreak(paragraph, 14)).toBe(true);
+      expect(paragraphHasJustifiedLineBreak(paragraph, undefined)).toBe(true);
+    });
+
+    it("keeps stretching the line before a manual line break", async () => {
+      const softBreak = await importParagraph(`<w:r><w:t>First</w:t><w:br/><w:t>Second</w:t></w:r>`);
+      const softBreakThenPageBreak = await importParagraph(
+        `<w:r><w:t>First</w:t><w:br/><w:t>Second</w:t></w:r>${pageBreak}`
+      );
+
+      for (const compatibilityMode of [undefined, 14, 15]) {
+        expect(paragraphHasJustifiedLineBreak(softBreak, compatibilityMode)).toBe(true);
+        expect(paragraphHasJustifiedLineBreak(softBreakThenPageBreak, compatibilityMode)).toBe(true);
+      }
+    });
+
+    it("treats breaks as line breaks when the retained XML no longer matches the text", async () => {
+      const paragraph = await importParagraph(`<w:r><w:t>Before</w:t></w:r>${pageBreak}`);
+      const edited = {
+        ...paragraph,
+        children: [...paragraph.children, { type: "text" as const, text: "typed\nmore" }]
+      };
+
+      expect(paragraphHasJustifiedLineBreak(edited, 15)).toBe(true);
+      expect(paragraphHasJustifiedLineBreak({ ...paragraph, children: [{ type: "text", text: "No breaks" }] }, 15)).toBe(false);
+    });
   });
 });

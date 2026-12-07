@@ -163,6 +163,7 @@ import {
   collectParagraphExplicitPageBreakOffsets,
   collectTableExplicitPageBreakInfo,
   collectTopLevelExplicitPageBreakStartNodeIndexes,
+  paragraphHasJustifiedLineBreak,
   paragraphHasTrailingExplicitPageBreak,
 } from "./pagination-breaks";
 import {
@@ -19366,7 +19367,8 @@ function paragraphBlockStyle(
   // paragraphs have no Word markup either, but their formatting is resolved.
   const applyWordLikeHeadingFallback =
     !paragraph.sourceXml && !isOpenDocumentBlockId(paragraph.blockId);
-  const hasSoftLineBreak = paragraphText(paragraph).includes("\n");
+  const stretchesLineBeforeBreak = paragraph.style?.align === "justify" &&
+    paragraphHasJustifiedLineBreak(paragraph, typography?.compatibilityMode);
   const headingStyle =
     headingLevel && headingLevel >= 1 && headingLevel <= 9
       ? headingStyles?.[headingLevel] ??
@@ -19382,7 +19384,7 @@ function paragraphBlockStyle(
       : 1,
     overflow: "visible",
     textAlign: paragraph.style?.align ?? "left",
-    ...(paragraph.style?.align === "justify" && hasSoftLineBreak
+    ...(stretchesLineBeforeBreak
       ? ({ textAlignLast: "justify" } as React.CSSProperties)
       : undefined),
     // Pin the block font size to the paragraph's dominant run size so the
@@ -22236,8 +22238,9 @@ function renderParagraphRuns(
     spanAttributes?: Record<string, string>,
     terminalText = false
   ): void => {
-    const shouldControlSoftBreakStretch =
-      paragraph.style?.align === "justify" && text.includes("\n");
+    const shouldControlSoftBreakStretch = text.includes("\n") &&
+      paragraph.style?.align === "justify" &&
+      paragraphHasJustifiedLineBreak(paragraph, typography?.compatibilityMode);
     if (!shouldControlSoftBreakStretch) {
       const resolvedStyle = resolveScriptFontCssStyle(
         style,
@@ -55915,8 +55918,9 @@ export function DocxEditorViewer({
         measureStyle?: TextRunNode["style"] | FormFieldRunNode["style"],
         terminalText = false
       ): void => {
-        const shouldControlSoftBreakStretch =
-          paragraph.style?.align === "justify" && text.includes("\n");
+        const shouldControlSoftBreakStretch = text.includes("\n") &&
+          paragraph.style?.align === "justify" &&
+          paragraphHasJustifiedLineBreak(paragraph, typography?.compatibilityMode);
         if (!shouldControlSoftBreakStretch) {
           const resolvedStyle = resolveScriptFontCssStyle(
             style,
