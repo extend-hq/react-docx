@@ -92,59 +92,75 @@ export function paragraphHasTrailingExplicitPageBreak(paragraph: ParagraphNode):
   return offsets.some((offset) => offset + 1 === textLength);
 }
 
+export interface ParagraphJustifiedLineBreaks {
+  /** Number of breaks in the paragraph's text. */
+  breakCount: number;
+  /** Position among those breaks of the last one that stretches its line. */
+  lastBreakIndex: number;
+  /** Index of the child holding that break. */
+  lastBreakChildIndex: number;
+}
+
 /**
- * Whether Word stretches a line of this justified paragraph that ends at a break.
- * A manual line break stretches the line before it. A page break only does so in
- * compatibility mode (below 15) when the paragraph continues after it; a trailing
- * page break never does.
+ * The breaks of this justified paragraph that make Word stretch the line ending at
+ * them, or undefined when none does. A manual line break stretches the line before
+ * it. A page break only does so in compatibility mode (below 15) when the paragraph
+ * continues after it; a trailing page break never does. The line after the last such
+ * break ends the paragraph and keeps its natural width.
  */
-export function paragraphHasJustifiedLineBreak(
+export function paragraphJustifiedLineBreaks(
   paragraph: ParagraphNode,
   compatibilityMode: number | undefined
-): boolean {
-  const newlineCount = paragraph.children.reduce(
-    (count, child) => count + (child.type === "text" ? child.text.split("\n").length - 1 : 0),
-    0
-  );
-  if (newlineCount === 0) {
-    return false;
-  }
-  if (!paragraphHasExplicitPageBreak(paragraph)) {
-    return true;
+): ParagraphJustifiedLineBreaks | undefined {
+  let breakCount = 0;
+  let lastBreakChildIndex = -1;
+  paragraph.children.forEach((child, childIndex) => {
+    const childBreakCount = child.type === "text" ? child.text.split("\n").length - 1 : 0;
+    if (childBreakCount > 0) {
+      breakCount += childBreakCount;
+      lastBreakChildIndex = childIndex;
+    }
+  });
+  if (breakCount === 0) {
+    return undefined;
   }
 
-  const breaks = (paragraph.sourceXml ?? "").match(/<w:(?:br|cr)\b[^>]*>/gi) ?? [];
-  // Retained XML can differ after an edit. Without a one-to-one mapping, keep
-  // treating every break as a line break.
-  if (breaks.length !== newlineCount) {
-    return true;
+  const breaks = paragraphHasExplicitPageBreak(paragraph)
+    ? (paragraph.sourceXml ?? "").match(/<w:(?:br|cr)\b[^>]*>/gi) ?? []
+    : [];
+  // Without page breaks every break is a line break. Retained XML can also differ
+  // after an edit; without a one-to-one mapping, keep treating every break as one.
+  if (breaks.length !== breakCount) {
+    return { breakCount, lastBreakIndex: breakCount - 1, lastBreakChildIndex };
   }
 
   const pageBreakStretchesWhenContinued = (compatibilityMode ?? 0) < 15;
+  let result: ParagraphJustifiedLineBreaks | undefined;
+  let pendingPageBreak: ParagraphJustifiedLineBreaks | undefined;
   let breakIndex = 0;
-  let followsPageBreak = false;
-  for (const child of paragraph.children) {
+  paragraph.children.forEach((child, childIndex) => {
     if (child.type !== "text") {
-      if (followsPageBreak) {
-        return true;
-      }
-      continue;
+      result = pendingPageBreak ?? result;
+      pendingPageBreak = undefined;
+      return;
     }
     for (const character of child.text) {
       if (character !== "\n") {
-        if (followsPageBreak) {
-          return true;
-        }
+        result = pendingPageBreak ?? result;
+        pendingPageBreak = undefined;
         continue;
       }
+      const stretchingBreak = { breakCount, lastBreakIndex: breakIndex, lastBreakChildIndex: childIndex };
       if (!PAGE_BREAK_XML_PATTERN.test(breaks[breakIndex] ?? "")) {
-        return true;
+        result = stretchingBreak;
+        pendingPageBreak = undefined;
+      } else if (pageBreakStretchesWhenContinued) {
+        pendingPageBreak = stretchingBreak;
       }
       breakIndex += 1;
-      followsPageBreak = pageBreakStretchesWhenContinued;
     }
-  }
-  return false;
+  });
+  return result;
 }
 
 function paragraphHasPageBreakBefore(

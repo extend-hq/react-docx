@@ -163,7 +163,7 @@ import {
   collectParagraphExplicitPageBreakOffsets,
   collectTableExplicitPageBreakInfo,
   collectTopLevelExplicitPageBreakStartNodeIndexes,
-  paragraphHasJustifiedLineBreak,
+  paragraphJustifiedLineBreaks,
   paragraphHasTrailingExplicitPageBreak,
 } from "./pagination-breaks";
 import {
@@ -8307,6 +8307,56 @@ export function buildParagraphPretextLayoutSource(
     text: combinedText,
     runs,
   });
+}
+
+const JUSTIFIED_PARAGRAPH_TAIL_STYLE: React.CSSProperties = {
+  display: "inline-block",
+  maxWidth: "100%",
+  verticalAlign: "baseline",
+  textAlignLast: "auto",
+  textIndent: 0,
+};
+
+/**
+ * A justified paragraph with line breaks stretches every line that ends at a break,
+ * which in CSS also stretches its final line. This follows the paragraph's runs as
+ * they render and then moves everything after the last stretched line into one box
+ * that keeps the final line at its natural width, as Word does.
+ */
+function trackJustifiedLineBreakTail(
+  paragraph: ParagraphNode,
+  compatibilityMode: number | undefined,
+  runsAreOneFlow: boolean
+) {
+  const breaks = paragraph.style?.align === "justify"
+    ? paragraphJustifiedLineBreaks(paragraph, compatibilityMode)
+    : undefined;
+  if (!breaks) {
+    return undefined;
+  }
+  const wrapsTail = runsAreOneFlow &&
+    paragraph.children.slice(breaks.lastBreakChildIndex + 1).every((child) => child.type === "text");
+  let renderedBreakCount = 0;
+  let tailStart: number | undefined;
+  let lastBreakEnd: number | undefined;
+  return {
+    wrapsTail,
+    /** Call once a break has been pushed onto the paragraph's top-level runs. */
+    breakRendered(runs: React.ReactNode[]): void {
+      lastBreakEnd = runs.length;
+      if (renderedBreakCount === breaks.lastBreakIndex) {
+        tailStart = runs.length;
+      }
+      renderedBreakCount += 1;
+    },
+    wrapTail(runs: React.ReactNode[], key: string): void {
+      const start = tailStart ?? lastBreakEnd;
+      if (!wrapsTail || start === undefined || start >= runs.length) {
+        return;
+      }
+      runs.push(<span key={key} style={JUSTIFIED_PARAGRAPH_TAIL_STYLE}>{runs.splice(start)}</span>);
+    },
+  };
 }
 
 function columnBreakRunIndexes(paragraph: ParagraphNode): Set<number> | undefined {
@@ -19368,7 +19418,7 @@ function paragraphBlockStyle(
   const applyWordLikeHeadingFallback =
     !paragraph.sourceXml && !isOpenDocumentBlockId(paragraph.blockId);
   const stretchesLineBeforeBreak = paragraph.style?.align === "justify" &&
-    paragraphHasJustifiedLineBreak(paragraph, typography?.compatibilityMode);
+    paragraphJustifiedLineBreaks(paragraph, typography?.compatibilityMode) !== undefined;
   const headingStyle =
     headingLevel && headingLevel >= 1 && headingLevel <= 9
       ? headingStyles?.[headingLevel] ??
@@ -22067,6 +22117,11 @@ function renderParagraphRuns(
     !useTabLeaderLayout && anchoredTabLayout === "right";
   const useAnchoredTabLayout =
     useCenterRightTabLayout || useCenterTabLayout || useRightTabLayout;
+  const justifiedLineBreakTail = trackJustifiedLineBreakTail(
+    paragraph,
+    typography?.compatibilityMode,
+    !useTabLeaderLayout && !useAnchoredTabLayout && !columnGroups
+  );
   const pageFieldSequence = paragraphPageFieldSequence(paragraph);
   const pageFieldValueSequence = paragraphPageFieldValueSequence(paragraph)
     .filter((token) => token.rawText.length > 0);
@@ -22238,9 +22293,7 @@ function renderParagraphRuns(
     spanAttributes?: Record<string, string>,
     terminalText = false
   ): void => {
-    const shouldControlSoftBreakStretch = text.includes("\n") &&
-      paragraph.style?.align === "justify" &&
-      paragraphHasJustifiedLineBreak(paragraph, typography?.compatibilityMode);
+    const shouldControlSoftBreakStretch = text.includes("\n") && justifiedLineBreakTail !== undefined;
     if (!shouldControlSoftBreakStretch) {
       const resolvedStyle = resolveScriptFontCssStyle(
         style,
@@ -22264,6 +22317,9 @@ function renderParagraphRuns(
       const isLastSegment = segmentIndex === segments.length - 1;
       if (segmentIndex > 0) {
         target.push(<br key={`${keySeed}-soft-break-${segmentIndex}`} />);
+        if (target === runs) {
+          justifiedLineBreakTail?.breakRendered(runs);
+        }
       }
 
       if (segment.length > 0) {
@@ -22277,13 +22333,14 @@ function renderParagraphRuns(
             key={`${keySeed}-segment-${segmentIndex}`}
             {...spanAttributes}
             style={
-              isLastSegment
+              isLastSegment && !justifiedLineBreakTail?.wrapsTail
                 ? {
                     ...resolvedStyle,
                     display: "inline-block",
                     maxWidth: "100%",
                     whiteSpace: "pre-wrap",
                     verticalAlign: "baseline",
+                    textAlignLast: "auto",
                   }
                 : resolvedStyle
             }
@@ -23461,6 +23518,7 @@ function renderParagraphRuns(
         : runsLeft
       : columnGroups?.at(-1) ?? runs;
     appendTrackedDeletionSegments(trailingTarget, `${keyPrefix}-tail`);
+    justifiedLineBreakTail?.wrapTail(runs, `${keyPrefix}-after-line-breaks`);
   }
 
   if (columnGroups && columnGroups.length > 1) {
@@ -55866,6 +55924,11 @@ export function DocxEditorViewer({
       };
       let nodes: React.ReactNode[] = [];
       const columnGroups = options?.columnBreakRuns ? [nodes] : undefined;
+      const justifiedLineBreakTail = trackJustifiedLineBreakTail(
+        paragraph,
+        typography?.compatibilityMode,
+        !columnGroups
+      );
       const checkboxChoiceRow = paragraphLooksLikeCheckboxChoiceRow(paragraph);
       const fallbackTabWidthPx = checkboxChoiceRow
         ? checkboxChoiceRowTabWidthPx(paragraph)
@@ -55918,9 +55981,7 @@ export function DocxEditorViewer({
         measureStyle?: TextRunNode["style"] | FormFieldRunNode["style"],
         terminalText = false
       ): void => {
-        const shouldControlSoftBreakStretch = text.includes("\n") &&
-          paragraph.style?.align === "justify" &&
-          paragraphHasJustifiedLineBreak(paragraph, typography?.compatibilityMode);
+        const shouldControlSoftBreakStretch = text.includes("\n") && justifiedLineBreakTail !== undefined;
         if (!shouldControlSoftBreakStretch) {
           const resolvedStyle = resolveScriptFontCssStyle(
             style,
@@ -55944,6 +56005,7 @@ export function DocxEditorViewer({
           const isLastSegment = segmentIndex === segments.length - 1;
           if (segmentIndex > 0) {
             nodes.push(<br key={`${keySeed}-soft-break-${segmentIndex}`} />);
+            justifiedLineBreakTail?.breakRendered(nodes);
           }
 
           if (segment.length > 0) {
@@ -55956,13 +56018,14 @@ export function DocxEditorViewer({
               <span
                 key={`${keySeed}-segment-${segmentIndex}`}
                 style={
-                  isLastSegment
+                  isLastSegment && !justifiedLineBreakTail?.wrapsTail
                     ? {
                         ...resolvedStyle,
                         display: "inline-block",
                         maxWidth: "100%",
                         whiteSpace: "pre-wrap",
                         verticalAlign: "baseline",
+                        textAlignLast: "auto",
                       }
                     : resolvedStyle
                 }
@@ -58773,6 +58836,7 @@ export function DocxEditorViewer({
           )
         );
       });
+      justifiedLineBreakTail?.wrapTail(nodes, `${keyPrefix}-after-line-breaks`);
 
       if (hasDualWrapSpacer) {
         nodes.push(

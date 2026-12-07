@@ -5,7 +5,7 @@ import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
 import {
   collectTableExplicitPageBreakInfo,
   collectTopLevelExplicitPageBreakStartNodeIndexes,
-  paragraphHasJustifiedLineBreak
+  paragraphJustifiedLineBreaks
 } from "../../packages/react-viewer/src/pagination-breaks";
 import { createZip } from "./helpers/zip";
 
@@ -210,7 +210,7 @@ describe("pagination-breaks", () => {
     expect([...collectTopLevelExplicitPageBreakStartNodeIndexes(model.nodes)]).toEqual([1]);
   });
 
-  describe("paragraphHasJustifiedLineBreak", () => {
+  describe("paragraphJustifiedLineBreaks", () => {
     const importParagraph = async (paragraphContentXml: string) => {
       const model = await buildModelFromDocumentXml(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -226,6 +226,8 @@ describe("pagination-breaks", () => {
       return paragraph;
     };
     const pageBreak = `<w:r><w:br w:type="page"/></w:r>`;
+    const hasStretchedLine = (...args: Parameters<typeof paragraphJustifiedLineBreaks>) =>
+      paragraphJustifiedLineBreaks(...args) !== undefined;
 
     it("does not stretch linked text before a trailing page break in any compatibility mode", async () => {
       const paragraph = await importParagraph(
@@ -237,7 +239,7 @@ describe("pagination-breaks", () => {
         "\n"
       ]);
       for (const compatibilityMode of [undefined, 12, 14, 15]) {
-        expect(paragraphHasJustifiedLineBreak(paragraph, compatibilityMode)).toBe(false);
+        expect(hasStretchedLine(paragraph, compatibilityMode)).toBe(false);
       }
     });
 
@@ -246,9 +248,9 @@ describe("pagination-breaks", () => {
         `<w:r><w:t>Before</w:t></w:r>${pageBreak}<w:r><w:t>After</w:t></w:r>`
       );
 
-      expect(paragraphHasJustifiedLineBreak(paragraph, 15)).toBe(false);
-      expect(paragraphHasJustifiedLineBreak(paragraph, 14)).toBe(true);
-      expect(paragraphHasJustifiedLineBreak(paragraph, undefined)).toBe(true);
+      expect(hasStretchedLine(paragraph, 15)).toBe(false);
+      expect(hasStretchedLine(paragraph, 14)).toBe(true);
+      expect(hasStretchedLine(paragraph, undefined)).toBe(true);
     });
 
     it("keeps stretching the line before a manual line break", async () => {
@@ -258,9 +260,41 @@ describe("pagination-breaks", () => {
       );
 
       for (const compatibilityMode of [undefined, 14, 15]) {
-        expect(paragraphHasJustifiedLineBreak(softBreak, compatibilityMode)).toBe(true);
-        expect(paragraphHasJustifiedLineBreak(softBreakThenPageBreak, compatibilityMode)).toBe(true);
+        expect(hasStretchedLine(softBreak, compatibilityMode)).toBe(true);
+        expect(hasStretchedLine(softBreakThenPageBreak, compatibilityMode)).toBe(true);
       }
+    });
+
+    it("reports the last break that stretches its line", async () => {
+      const separateRuns = await importParagraph(
+        `<w:r><w:t>First</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Second</w:t></w:r>`
+      );
+      const softBreakThenPageBreak = await importParagraph(
+        `<w:r><w:t>First</w:t><w:br/><w:t>Second</w:t></w:r>${pageBreak}`
+      );
+      const pageBreakThenSoftBreak = await importParagraph(
+        `<w:r><w:t>First</w:t></w:r>${pageBreak}<w:r><w:t>Second</w:t><w:br/><w:t>Third</w:t></w:r>`
+      );
+      const continuedPageBreak = await importParagraph(
+        `<w:r><w:t>Before</w:t></w:r>${pageBreak}<w:r><w:t>After</w:t></w:r>`
+      );
+      const lastBreak = (paragraph: typeof separateRuns, compatibilityMode: number) => {
+        const breaks = paragraphJustifiedLineBreaks(paragraph, compatibilityMode);
+        return breaks && {
+          breakCount: breaks.breakCount,
+          lastBreakIndex: breaks.lastBreakIndex,
+          text: paragraph.children.slice(0, breaks.lastBreakChildIndex + 1)
+            .map((child) => child.type === "text" ? child.text : "").join("")
+        };
+      };
+
+      expect(lastBreak(separateRuns, 15)).toEqual({ breakCount: 1, lastBreakIndex: 0, text: "First\n" });
+      // The trailing page break does not stretch "Second", so the last stretched line is still "First".
+      expect(lastBreak(softBreakThenPageBreak, 15)).toMatchObject({ breakCount: 2, lastBreakIndex: 0 });
+      expect(lastBreak(softBreakThenPageBreak, 14)).toMatchObject({ breakCount: 2, lastBreakIndex: 0 });
+      expect(lastBreak(pageBreakThenSoftBreak, 15)).toMatchObject({ breakCount: 2, lastBreakIndex: 1 });
+      expect(lastBreak(continuedPageBreak, 14)).toEqual({ breakCount: 1, lastBreakIndex: 0, text: "Before\n" });
+      expect(lastBreak(continuedPageBreak, 15)).toBeUndefined();
     });
 
     it("treats breaks as line breaks when the retained XML no longer matches the text", async () => {
@@ -270,8 +304,8 @@ describe("pagination-breaks", () => {
         children: [...paragraph.children, { type: "text" as const, text: "typed\nmore" }]
       };
 
-      expect(paragraphHasJustifiedLineBreak(edited, 15)).toBe(true);
-      expect(paragraphHasJustifiedLineBreak({ ...paragraph, children: [{ type: "text", text: "No breaks" }] }, 15)).toBe(false);
+      expect(hasStretchedLine(edited, 15)).toBe(true);
+      expect(hasStretchedLine({ ...paragraph, children: [{ type: "text", text: "No breaks" }] }, 15)).toBe(false);
     });
   });
 });

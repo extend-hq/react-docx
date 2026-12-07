@@ -1072,3 +1072,74 @@ for (const compatibilityMode of [14, 15]) {
     await expectWordSpacing();
   });
 }
+
+test("keeps the last line after a manual line break in a justified paragraph at its natural width", async ({ page }) => {
+  const justified = (content: string, indent = "") =>
+    `<w:p><w:pPr><w:jc w:val="both"/>${indent}</w:pPr>${content}</w:p>`;
+  const run = (text: string) => `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`;
+  const lineBreak = `<w:r><w:br/></w:r>`;
+  const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    ${justified(run("Separate first") + lineBreak + run("Separate second"))}
+    ${justified(run("Hanging first") + lineBreak + run("Hanging second"), '<w:ind w:left="720" w:hanging="360"/>')}
+    ${justified(run("Wrapped first") + lineBreak + run(`${"Wrapped tail text that fills whole lines. ".repeat(6)}Wrapped end`))}
+    ${justified(run("Paged first") + lineBreak + run("Paged second") + '<w:r><w:br w:type="page"/></w:r>')}
+    ${justified(run("Next page"))}
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/></w:sectPr>
+    </w:body></w:document>`;
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "line-break-tail.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: docxWithCompatibilityMode(xml, 15),
+  });
+  // Each visual line of a paragraph as its offset from the paragraph box and its ink width.
+  const paragraphLines = (text: string) => page.locator("[data-docx-paragraph-host]").filter({ hasText: text }).first()
+    .evaluate(host => {
+      const box = host.getBoundingClientRect();
+      const lines = new Map<number, { left: number; right: number }>();
+      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width <= 0) continue;
+          const key = Math.round(rect.top / 6);
+          const line = lines.get(key);
+          lines.set(key, { left: Math.min(line?.left ?? rect.left, rect.left), right: Math.max(line?.right ?? rect.right, rect.right) });
+        }
+      }
+      return {
+        width: box.width,
+        pageIndex: host.closest("[data-docx-page-wrapper]")!.getAttribute("data-docx-page-index"),
+        lines: [...lines.entries()].sort(([a], [b]) => a - b)
+          .map(([, line]) => ({ left: line.left - box.left, width: line.right - line.left })),
+      };
+    });
+  const expectWordSpacing = async () => {
+    await expect(page.getByText("Next page", { exact: true }).first()).toBeVisible();
+    for (const text of ["Separate first", "Hanging first", "Paged first"]) {
+      const paragraph = await paragraphLines(text);
+      expect(paragraph.lines).toHaveLength(2);
+      expect(paragraph.lines[0].left + paragraph.lines[0].width).toBeCloseTo(paragraph.width, 0);
+      expect(paragraph.lines[1].left).toBeCloseTo(0, 0);
+      expect(paragraph.lines[1].width).toBeLessThan(paragraph.width / 2);
+    }
+    expect((await paragraphLines("Hanging first")).lines[0].left).toBeCloseTo(-24, 0);
+    const wrapped = await paragraphLines("Wrapped first");
+    expect(wrapped.lines.length).toBeGreaterThan(3);
+    wrapped.lines.slice(0, -1).forEach(line => expect(line.width).toBeGreaterThan(wrapped.width * 0.95));
+    expect(wrapped.lines.at(-1)!.width).toBeLessThan(wrapped.width / 2);
+    expect((await paragraphLines("Paged first")).pageIndex).toBe("0");
+    expect((await paragraphLines("Next page")).pageIndex).toBe("1");
+  };
+  await expectWordSpacing();
+  const tail = await page.getByText("Separate second", { exact: true }).first().boundingBox();
+  await page.mouse.click(tail!.x + tail!.width / 2, tail!.y + tail!.height / 2);
+  await page.keyboard.type("edited");
+  await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "Separate first" }).first())
+    .toHaveText(/^Separate firstSepar\w*edited\w* second$/);
+  await expectWordSpacing();
+  await page.getByText("Read only", { exact: true }).locator("..").getByRole("switch").click();
+  await expect(page.getByText("Read-only", { exact: true }).first()).toBeVisible();
+  await expectWordSpacing();
+});
