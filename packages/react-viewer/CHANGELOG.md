@@ -1,5 +1,12 @@
 # @extend-ai/react-docx
 
+## 0.15.5
+
+### Patch Changes
+
+- ac96dd3: Keep justified text before a trailing page break at its natural width instead of stretching it across the line, matching Word. A page break inside a paragraph now only stretches the line before it in compatibility mode, when the paragraph continues after the break; manual line breaks are unchanged.
+- 0146adc: Keep the last line of a justified paragraph at its natural width when the paragraph contains a manual line break, matching Word. Lines that end at the break are still stretched.
+
 ## 0.15.4
 
 ### Patch Changes

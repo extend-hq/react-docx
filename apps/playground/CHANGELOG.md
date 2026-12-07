@@ -1,5 +1,13 @@
 # @extend-ai/react-docx-playground
 
+## 0.0.23
+
+### Patch Changes
+
+- Updated dependencies [0146adc]
+- Updated dependencies [ac96dd3]
+  - @extend-ai/react-docx@0.15.5
+
 ## 0.0.22
 
 ### Patch Changes
