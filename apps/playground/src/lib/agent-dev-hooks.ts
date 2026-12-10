@@ -7,12 +7,9 @@ import {
   type DocxAgentSession,
   type DocxChangeEvent,
   type DocxTools,
-} from "@extend-ai/react-docx-agent";
+} from "@extend-ai/react-docx/agent";
 import type { DocxEditorController } from "@extend-ai/react-docx";
-// The document store is not part of the published package yet, so it comes
-// straight from the viewer's source rather than from "@extend-ai/react-docx".
-import { getDocxEditorStore } from "../../../../packages/react-viewer/src/editor";
-import type { DocxDocumentStore } from "../../../../packages/react-viewer/src/editor-store";
+import { getDocxEditorStore, type DocxDocumentStore } from "@extend-ai/react-docx";
 
 export interface PlaygroundDocxAgentHooks {
   store: DocxDocumentStore;

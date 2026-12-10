@@ -2,7 +2,7 @@ import * as React from "react";
 import type {
   DocxBlockId,
   DocxDocumentStore,
-} from "@extend-ai/react-docx-agent";
+} from "@extend-ai/react-docx/agent";
 import {
   ArrowLeft,
   ArrowUp,
@@ -66,7 +66,7 @@ import type {
   ChatUserMessage,
 } from "./chat";
 import { createEditFollower } from "./follow";
-import type { LiveEditWriting } from "./live-edit";
+import type { LiveEditWriting } from "@extend-ai/react-docx/agent";
 import { Markdown } from "./markdown";
 import {
   PROVIDERS,
@@ -543,7 +543,7 @@ const AssistantRow = React.memo(function AssistantRow({
           part.type === "text" ? (
             <Bubble className="max-w-full" key={index} variant="ghost">
               <BubbleContent className="w-full">
-                <Markdown className="text-[13px]" text={part.text} />
+                <Markdown className="text-[13px]" text={part.text} streaming={working && part === last} />
               </BubbleContent>
             </Bubble>
           ) : part.type === "reasoning" ? (

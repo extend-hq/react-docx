@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { DocxDocumentStore } from "@extend-ai/react-docx-agent";
+import type { DocxDocumentStore } from "@extend-ai/react-docx/agent";
 import { Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";

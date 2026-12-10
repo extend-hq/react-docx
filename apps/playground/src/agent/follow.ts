@@ -1,4 +1,4 @@
-import type { DocxBlockId } from "@extend-ai/react-docx-agent";
+import type { DocxBlockId } from "@extend-ai/react-docx/agent";
 import { editedBlocks, type AgentChatState } from "./chat";
 
 /**

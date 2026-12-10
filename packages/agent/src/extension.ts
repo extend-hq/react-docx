@@ -1,0 +1,85 @@
+import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type LiveEdits } from "./live-edit";
+import { createDocxSession, type DocxSessionOptions } from "./session";
+import type { DocxDocumentStore } from "./store";
+import { callAgentTool, errorResult, listAgentTools, type AgentToolCallContext, type AgentToolResult } from "./tool";
+import { createDocxTools, type DocxTools, type DocxToolsOptions } from "./tools";
+
+export interface DocxAgentOptions extends DocxSessionOptions, DocxToolsOptions {
+  /** Consecutive edits in this turn share one undo step. */
+  turnId?: string;
+  streaming?: boolean;
+  signal?: AbortSignal;
+  /** Receives text appended to a preview after its transaction commits. */
+  onStreamText?: (addition: DocxStreamText) => void;
+}
+
+export interface DocxAgentStream extends Pick<LiveEdits, "flush" | "settle" | "getWriting" | "subscribe"> {
+  handle(event: DocxToolStreamEvent): void;
+}
+
+export interface DocxAgent extends DocxTools {
+  listTools(): ReturnType<typeof listAgentTools>;
+  callTool(name: string, input: unknown, toolCallId?: string): Promise<AgentToolResult>;
+  stream?: DocxAgentStream;
+}
+
+let nextTurn = 0;
+
+/** Creates document tools and optional live previews for a single model turn. */
+export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOptions = {}): DocxAgent {
+  const turnId = options.turnId ?? globalThis.crypto?.randomUUID?.() ?? `turn-${Date.now()}-${++nextTurn}`;
+  const session = createDocxSession(store, options);
+  const edits = options.readOnly ? "off" : options.edits ?? "apply";
+  const kit = createDocxTools(session, { ...options, edits });
+  const live = options.streaming && edits === "apply"
+    ? createLiveEdits({ store, session, tools: kit.tools, onText: options.onStreamText })
+    : undefined;
+  const calls = new Map<string, Promise<AgentToolResult>>();
+  let settled = false;
+  const settle = () => {
+    settled = true;
+    options.signal?.removeEventListener("abort", settle);
+    live?.settle();
+    calls.clear();
+  };
+  if (live && !options.signal?.aborted) {
+    options.signal?.addEventListener("abort", settle, { once: true });
+  }
+  const tools = (live?.tools ?? kit.tools).map(tool => ({
+    ...tool,
+    execute(input: unknown, context?: AgentToolCallContext) {
+      const id = context?.toolCallId;
+      const previous = id === undefined ? undefined : calls.get(id);
+      if (previous) return previous;
+      const result = Promise.resolve().then(() =>
+        settled || options.signal?.aborted
+          ? errorResult("The turn was stopped.")
+          : tool.execute(input, { ...context, turnId })
+      );
+      if (id !== undefined) calls.set(id, result);
+      return result;
+    },
+  }));
+  return {
+    ...kit,
+    tools,
+    listTools: () => listAgentTools(tools),
+    callTool: (name, input, toolCallId) => callAgentTool(tools, name, input, { toolCallId }),
+    ...(live ? {
+      stream: {
+        handle(event: DocxToolStreamEvent) {
+          if (settled || options.signal?.aborted || calls.has(event.id)) return;
+          live.handle(event, turnId);
+          if (event.type === "tool-abandoned" || event.type === "tool-result") {
+            const result = event.type === "tool-result" ? event.result : errorResult("The tool call was abandoned.");
+            calls.set(event.id, Promise.resolve(result));
+          }
+        },
+        flush: live.flush,
+        settle,
+        getWriting: live.getWriting,
+        subscribe: live.subscribe,
+      },
+    } : {}),
+  };
+}

@@ -44,6 +44,17 @@ export default defineConfig([
     dts: { resolve: true },
   },
   {
+    entry: { agent: "src/agent.ts" },
+    format: ["esm", "cjs"],
+    sourcemap: true,
+    clean: false,
+    shims: true,
+    external: ["@extend-ai/react-docx/internal"],
+    noExternal: [...bundledWorkspacePackages, "@extend-ai/react-docx-agent"],
+    esbuildPlugins: [sharedRuntimePlugin()],
+    dts: { resolve: true },
+  },
+  {
     entry: { vanilla: "src/vanilla.tsx" },
     format: ["esm", "cjs"],
     platform: "browser",

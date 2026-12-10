@@ -14,7 +14,7 @@ import {
   type DocxSessionOptions,
 } from "@extend-ai/react-docx-agent";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
-import { createLiveEdits } from "../../apps/playground/src/agent/live-edit";
+import { createLiveEdits } from "../../packages/agent/src/live-edit";
 import type { AgentToolCall } from "../../apps/playground/src/agent/types";
 import {
   getDocxEditorStore,
@@ -158,6 +158,51 @@ const FIRST = "The first new paragraph, with a few words in it.";
 const SECOND = "A second one: “quoted”, café, 🙂 and a\ttab.";
 
 describe("createLiveEdits", () => {
+  it("commits a burst of paragraphs in one preview revision", async () => {
+    const opened = await open();
+    const paragraphs = Array.from({ length: 100 }, (_, index) => ({ text: String(index) }));
+    const input = { ops: [{ op: "insertParagraphs", paragraphs }] };
+    const revision = opened.store.getRevision();
+    stream(opened, "call", "turn", input, { size: JSON.stringify(input).length });
+    expect(opened.store.getRevision()).toBe(revision + 1);
+    expect(opened.texts().slice(-100)).toEqual(paragraphs.map(p => p.text));
+    const ids = opened.live.getWriting()[0]!.blocks;
+    await finish(opened, "call", "turn", input);
+    expect(opened.store.getModel().nodes.slice(-100).map(node => node.blockId)).toEqual(ids);
+    expect(opened.store.undo()).toBe(true);
+    expect(opened.texts()).toEqual(ORIGINAL);
+  });
+
+  it("retains the user's changes to a preview when a tool finishes or is abandoned", async () => {
+    for (const complete of [true, false]) {
+      const opened = await open();
+      const input = { ops: [{ op: "insertParagraphs", paragraphs: [{ text: FIRST }, { text: SECOND }] }] };
+      stream(opened, "call", "turn", input);
+      const block = opened.live.getWriting()[0]!.blocks[0]!;
+      const session = createDocxSession(opened.store);
+      expect(session.apply([{ op: "setText", block, text: "Edited by hand" }], { origin: "user" }).ok).toBe(true);
+      if (complete) {
+        expect((await finish(opened, "call", "turn", input)).isError).toBe(true);
+      } else {
+        opened.live.settle();
+      }
+      expect(opened.texts()).toEqual([...ORIGINAL, "Edited by hand"]);
+    }
+  });
+
+  it("ignores an interrupted call after another document loads", async () => {
+    const { model } = await loadDocx(BODY);
+    const store = createDocxMemoryStore(model);
+    const opened = follow(store);
+    const input = { ops: [{ op: "insertParagraphs", paragraphs: [{ text: FIRST }] }] };
+    stream(opened, "call", "turn", input);
+    const other = (await loadDocx(p("New document"))).model;
+    store.load(other);
+    expect(opened.live.getWriting()).toEqual([]);
+    expect((await finish(opened, "call", "turn", input)).isError).toBe(true);
+    expect(store.getModel()).toBe(other);
+  });
+
   it("shows added paragraphs as their text arrives", async () => {
     const opened = await open();
     const input = {

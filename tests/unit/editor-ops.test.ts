@@ -43,6 +43,20 @@ function sampleModel(): DocModel {
 }
 
 describe("editor-ops", () => {
+  it("splits repeated text at the selected runs and preserves each side's formatting", () => {
+    const paragraph: ParagraphNode = {
+      type: "paragraph",
+      children: [
+        { type: "text", text: "same", style: { bold: true } },
+        { type: "text", text: "\n" },
+        { type: "text", text: "same", style: { italic: true }, link: "https://example.org" },
+      ],
+    };
+    const split = splitParagraphChildrenAtTextOffsets(paragraph, "same\nsame", 3, 6);
+    expect(split.beforeChildren).toMatchObject([{ text: "sam", style: { bold: true } }]);
+    expect(split.afterChildren).toMatchObject([{ text: "ame", style: { italic: true }, link: "https://example.org" }]);
+  });
+
   it("applies heading/highlight/toggle styles", () => {
     const model = sampleModel();
     const headed = setParagraphHeading(model, 0, 1);

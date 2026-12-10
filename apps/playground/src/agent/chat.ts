@@ -1,6 +1,8 @@
 import {
   createDocxSession,
-  createDocxTools,
+  createDocxAgent,
+  type LiveEditWriting,
+  type DocxStreamText,
   findDocxBlock,
   indexDocxBlocks,
   paragraphText,
@@ -8,9 +10,8 @@ import {
   type DocxBlockId,
   type DocxBlockIndex,
   type DocxDocumentStore,
-} from "@extend-ai/react-docx-agent";
+} from "@extend-ai/react-docx/agent";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
-import { createLiveEdits, type LiveEditWriting } from "./live-edit";
 import {
   AgentHarnessError,
   type AgentConversation,
@@ -137,6 +138,7 @@ export interface AgentTurnOptions {
 
 export interface AgentChat {
   getState(): AgentChatState;
+  onStreamText(listener: (addition: DocxStreamText) => void): () => void;
   subscribe(listener: () => void): () => void;
   /** Runs one turn. Resolves when it is over, however it ended. */
   send(
@@ -294,6 +296,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
   let messages: ChatMessage[] = [];
   let state: AgentChatState = { messages, running: false, writing: [] };
+  const streamListeners = new Set<(addition: DocxStreamText) => void>();
   const listeners = new Set<() => void>();
   /** The document as it was when each turn began, for taking the turn back. */
   const bases = new Map<string, DocModel>();
@@ -517,6 +520,10 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
   return {
     getState: () => state,
+    onStreamText(listener) {
+      streamListeners.add(listener);
+      return () => { streamListeners.delete(listener); };
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -534,14 +541,14 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       const mine = generation;
       const controller = new AbortController();
 
-      const session = createDocxSession(store, { readOnly: turn.readOnly });
-      const kit = createDocxTools(session, {
-        edits: turn.readOnly ? "off" : "apply",
+      const kit = createDocxAgent(store, {
+        turnId,
+        readOnly: turn.readOnly,
+        streaming: turn.streamEdits,
+        signal: controller.signal,
+        onStreamText: addition => { for (const listener of streamListeners) listener(addition); },
       });
-      const live =
-        !turn.readOnly && turn.streamEdits
-          ? createLiveEdits({ store, session, tools: kit.tools })
-          : undefined;
+      const live = kit.stream;
       // What the user is looking at goes in front of what they typed, in a
       // tag of its own so that the model can tell the two apart.
       const note = kit.getContext();
@@ -630,11 +637,13 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
           system: kit.instructions,
           prompt: text,
           ...(context === undefined ? {} : { context }),
-          tools: live?.tools ?? kit.tools,
+          tools: kit.tools,
           turnId,
           signal: controller.signal,
           onEvent(event) {
-            live?.handle(event, turnId);
+            if (event.type !== "text" && event.type !== "reasoning" && event.type !== "usage") {
+              live?.handle(event);
+            }
             if (mine !== generation) {
               return;
             }

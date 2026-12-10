@@ -1,14 +1,8 @@
-import {
-  revertDocxBlocks,
-  runDocxEdit,
-  type AgentTool,
-  type AgentToolCallContext,
-  type AgentToolResult,
-  type DocxAgentSession,
-  type DocxBlockId,
-  type DocxDocumentStore,
-  type DocxOp,
-} from "@extend-ai/react-docx-agent";
+import { diffDocxBlocks, revertDocxBlocks } from "./diff";
+import { runDocxEdit } from "./tools";
+import { errorResult, type AgentTool, type AgentToolCallContext, type AgentToolResult } from "./tool";
+import type { DocxDocumentStore } from "./store";
+import type { DocxAgentSession, DocxBlockId, DocxNewParagraph, DocxOp } from "./types";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import {
   completeNumber,
@@ -17,30 +11,20 @@ import {
   readPartialJson,
   type PartialJson,
 } from "./partial-json";
-import type { AgentTurnEvent } from "./types";
+export type DocxToolStreamEvent =
+  | { type: "tool-start"; id: string; name: string }
+  | { type: "tool-input-delta"; id: string; delta: string }
+  | { type: "tool-input"; id: string; input: unknown }
+  | { type: "tool-result"; id: string; result: AgentToolResult }
+  | { type: "tool-abandoned"; id: string };
 
-/**
- * Shows what the assistant is adding to the document while it is still
- * writing it.
- *
- * A model sends an edit as one tool call, and the call only runs once all of
- * its input has arrived. For three new paragraphs that is many seconds in
- * which nothing happens, and then all of it appears at once. This follows the
- * call's input as it streams and puts new paragraphs into the document as
- * their text arrives, growing a few words at a time.
- *
- * What is shown is a preview, and the edit tool stays the one thing that
- * decides what an edit does. When the call runs, the tool's own code works
- * the edit out for real on the document as it would be without the preview,
- * and the document goes from the preview to that result in one step. So the
- * outcome, and what the model is told about it, are exactly what they would
- * have been with no preview:
- * the preview can be incomplete, or even wrong, and nothing follows from it.
- * A call that never runs has its preview taken back.
- *
- * Only added paragraphs are shown early. Replacing or deleting text is not
- * something to do on half an instruction.
- */
+export interface DocxStreamText {
+  block: DocxBlockId;
+  /** Start of the new text in UTF-16 code units. */
+  start: number;
+  text: string;
+}
+
 export interface LiveEditsOptions {
   store: DocxDocumentStore;
   session: DocxAgentSession;
@@ -49,6 +33,7 @@ export interface LiveEditsOptions {
   /** Runs `run` after `delayMs`. Returns a way to call that off. */
   schedule?: (run: () => void, delayMs: number) => () => void;
   now?: () => number;
+  onText?: (addition: DocxStreamText) => void;
 }
 
 export interface LiveEditWriting {
@@ -62,7 +47,7 @@ export interface LiveEdits {
   /** The tools to hand to the harness in place of the ones passed in. */
   tools: AgentTool[];
   /** Every event of a turn goes through here, in order. */
-  handle(event: AgentTurnEvent, turnId: string): void;
+  handle(event: DocxToolStreamEvent, turnId: string): void;
   /** Shows everything that has arrived so far, without waiting. */
   flush(): void;
   /**
@@ -76,7 +61,7 @@ export interface LiveEdits {
 }
 
 const EDIT_TOOL = "docx_edit";
-const ALIGNMENTS = new Set(["left", "center", "right", "justify"]);
+const ALIGNMENTS = ["left", "center", "right", "justify"] as const;
 // Each update is a change to the document, and the page lays itself out
 // again after it. They are spaced so that the page spends most of its time
 // free: at least this far apart, and further when updates turn out slow.
@@ -89,13 +74,12 @@ type Anchor = { after: DocxBlockId } | { before: DocxBlockId } | { end: true };
 interface ShownParagraph {
   id: DocxBlockId;
   text: string;
-  heading: number | undefined;
-  align: string | undefined;
+  heading: DocxNewParagraph["heading"];
+  align: DocxNewParagraph["align"];
 }
 
 interface ShownInsert {
   anchorKey: string;
-  anchor: Anchor;
   blocks: ShownParagraph[];
   /** The preview could not keep up with the document. It is left as it is. */
   broken: boolean;
@@ -110,6 +94,9 @@ interface FollowedCall {
   behind: boolean;
   /** The document as it was before anything of this call was shown. */
   base: DocModel | undefined;
+  observed?: DocModel;
+  conflicts: Set<DocxBlockId>;
+  detached?: boolean;
   /** By the op's place in the call's list of edits. */
   inserts: Map<number, ShownInsert>;
 }
@@ -147,11 +134,27 @@ interface ParagraphSoFar {
   text: string;
   /** Whether all of the text has arrived. */
   whole: boolean;
-  heading: number | undefined;
-  align: string | undefined;
+  heading: DocxNewParagraph["heading"];
+  align: DocxNewParagraph["align"];
 }
 
-function paragraphSoFar(item: PartialJson): ParagraphSoFar | undefined {
+const wordSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "word" })
+  : undefined;
+
+/** Prefix ready to display while a provider is still delivering a string. */
+export function streamingTextPrefix(text: string, shown = 0): string {
+  if (!text || /\s$/u.test(text)) return text;
+  const last = wordSegmenter?.segment(text).containing(text.length - 1);
+  const start = last ? (last.isWordLike ? last.index : text.length)
+    : /[\p{L}\p{M}\p{N}_]+$/u.exec(text)?.index ?? text.length;
+  // Let long uninterrupted tokens progress in bounded chunks.
+  let end = start + Math.floor((text.length - start) / 48) * 48;
+  if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
+  return text.slice(0, Math.max(shown, end));
+}
+
+function paragraphSoFar(item: PartialJson, shown: number): ParagraphSoFar | undefined {
   const text = partialField(item, "text");
   if (text?.type !== "string") {
     return undefined;
@@ -159,7 +162,7 @@ function paragraphSoFar(item: PartialJson): ParagraphSoFar | undefined {
   const heading = completeNumber(partialField(item, "heading"));
   const align = completeString(partialField(item, "align"));
   return {
-    text: text.value,
+    text: text.complete ? text.value : streamingTextPrefix(text.value, shown),
     whole: text.complete,
     // 0 is how the edit tool spells "body text".
     heading:
@@ -167,9 +170,9 @@ function paragraphSoFar(item: PartialJson): ParagraphSoFar | undefined {
       Number.isInteger(heading) &&
       heading >= 1 &&
       heading <= 9
-        ? heading
+        ? heading as DocxNewParagraph["heading"]
         : undefined,
-    align: align !== undefined && ALIGNMENTS.has(align) ? align : undefined,
+    align: ALIGNMENTS.find(candidate => candidate === align),
   };
 }
 
@@ -187,6 +190,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
   const calls = new Map<string, FollowedCall>();
   const listeners = new Set<() => void>();
   let writing: readonly LiveEditWriting[] = [];
+  let stopWatching: (() => void) | undefined;
   let cancelScheduled: (() => void) | undefined;
   let lastShownAt = Number.NEGATIVE_INFINITY;
   let lastCostMs = 0;
@@ -197,7 +201,12 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     );
 
   const announce = (): void => {
+    if (!calls.size) {
+      stopWatching?.();
+      stopWatching = undefined;
+    }
     const next = [...calls.values()]
+      .filter(call => !call.detached && !call.conflicts.size)
       .map((call) => ({ toolCallId: call.id, blocks: shownIds(call) }))
       .filter((entry) => entry.blocks.length > 0);
     if (
@@ -224,22 +233,23 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
   const applyOptions = (call: FollowedCall) =>
     ({ origin: "agent", group: call.turnId, label: "Assistant edit" }) as const;
 
-  /**
-   * Makes one change for the preview. Returns the blocks it added, or nothing
-   * when the document refused the change.
-   */
-  const change = (
-    call: FollowedCall,
-    op: Record<string, unknown>
-  ): DocxBlockId[] | undefined => {
-    call.base ??= session.getModel();
-    const result = session.apply([op as unknown as DocxOp], applyOptions(call));
-    return result.ok ? (result.results[0]?.created ?? []) : undefined;
+  const checkPreview = (call: FollowedCall): void => {
+    const current = store.getModel();
+    if (call.observed && call.observed !== current) {
+      const diff = diffDocxBlocks(call.observed, current);
+      const touched = new Set([...diff.changed, ...diff.removed]);
+      for (const id of shownIds(call)) {
+        if (touched.has(id)) call.conflicts.add(id);
+      }
+    }
+    call.observed = current;
   };
 
   const takeBack = (call: FollowedCall, ids: readonly DocxBlockId[]): void => {
-    if (ids.length > 0 && call.base) {
-      session.revert(call.base, [...ids], applyOptions(call));
+    if (!call.detached && ids.length && call.base) {
+      checkPreview(call);
+      session.revert(call.base, ids.filter(id => !call.conflicts.has(id)), applyOptions(call));
+      call.observed = store.getModel();
     }
   };
 
@@ -261,87 +271,81 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       insert = undefined;
     }
     if (!insert) {
-      insert = { anchorKey: key, anchor, blocks: [], broken: false };
+      insert = { anchorKey: key, blocks: [], broken: false };
       call.inserts.set(index, insert);
     }
     if (insert.broken) {
       return;
     }
 
+    const ops: DocxOp[] = [];
+    const added: ParagraphSoFar[] = [];
+    const updates: Array<{ shown: ShownParagraph; paragraph: ParagraphSoFar }> = [];
     for (let at = 0; at < items.length; at += 1) {
-      const paragraph = paragraphSoFar(items[at]!);
-      if (!paragraph) {
-        break;
-      }
       const shown = insert.blocks[at];
+      const paragraph = paragraphSoFar(items[at]!, shown?.text.length ?? 0);
+      if (!paragraph || (!paragraph.text && !paragraph.whole)) break;
       if (!shown) {
-        if (paragraph.text === "" && !paragraph.whole) {
-          // Its text has not begun. An empty paragraph is added only once it
-          // is known to be meant as one.
-          break;
-        }
-        const previous = insert.blocks[at - 1];
-        const created = change(call, {
-          op: "insertParagraphs",
-          ...(previous
-            ? { after: previous.id }
-            : "end" in insert.anchor
-              ? {}
-              : insert.anchor),
-          paragraphs: [
-            {
-              text: paragraph.text,
-              ...(paragraph.heading === undefined
-                ? {}
-                : { heading: paragraph.heading }),
-              ...(paragraph.align === undefined ? {} : { align: paragraph.align }),
-            },
-          ],
-        });
-        const id = created?.[0];
-        if (id === undefined) {
-          insert.broken = true;
-          break;
-        }
-        insert.blocks.push({
-          id,
-          text: paragraph.text,
-          heading: paragraph.heading,
-          align: paragraph.align,
-        });
+        added.push(paragraph);
         continue;
       }
-
       if (shown.text !== paragraph.text) {
-        if (!change(call, { op: "setText", block: shown.id, text: paragraph.text })) {
-          insert.broken = true;
-          break;
-        }
-        shown.text = paragraph.text;
+        ops.push({ op: "setText", block: shown.id, text: paragraph.text });
       }
       if (shown.heading !== paragraph.heading || shown.align !== paragraph.align) {
-        const restyled = change(call, {
+        ops.push({
           op: "setParagraphStyle",
           block: shown.id,
-          ...(shown.heading === paragraph.heading
-            ? {}
-            : { heading: paragraph.heading ?? null }),
-          ...(shown.align === paragraph.align
-            ? {}
-            : { align: paragraph.align ?? null }),
+          ...(shown.heading === paragraph.heading ? {} : { heading: paragraph.heading ?? null }),
+          ...(shown.align === paragraph.align ? {} : { align: paragraph.align ?? null }),
         });
-        if (!restyled) {
-          insert.broken = true;
-          break;
-        }
-        shown.heading = paragraph.heading;
-        shown.align = paragraph.align;
+      }
+      if (shown.text !== paragraph.text || shown.heading !== paragraph.heading || shown.align !== paragraph.align) {
+        updates.push({ shown, paragraph });
+      }
+    }
+    if (added.length) {
+      const previous = insert.blocks.at(-1);
+      ops.push({
+        op: "insertParagraphs",
+        ...(previous ? { after: previous.id } : "end" in anchor ? {} : anchor),
+        paragraphs: added.map(({ text, heading, align }) => ({ text, heading, align })),
+      });
+    }
+    if (!ops.length) return;
+    call.base ??= session.getModel();
+    const result = session.apply(ops, applyOptions(call));
+    if (!result.ok) {
+      insert.broken = true;
+      return;
+    }
+    call.observed = store.getModel();
+    const additions: DocxStreamText[] = [];
+    for (const { shown, paragraph } of updates) {
+      if (paragraph.text.length > shown.text.length && paragraph.text.startsWith(shown.text)) {
+        additions.push({ block: shown.id, start: shown.text.length, text: paragraph.text.slice(shown.text.length) });
+      }
+      Object.assign(shown, { text: paragraph.text, heading: paragraph.heading, align: paragraph.align });
+    }
+    const ids = result.results.at(-1)?.created ?? [];
+    added.forEach(({ text, heading, align }, at) => {
+      const id = ids[at]!;
+      insert.blocks.push({ id, text, heading, align });
+      if (text) additions.push({ block: id, start: 0, text });
+    });
+    for (const addition of additions) {
+      try {
+        options.onText?.(addition);
+      } catch (error) {
+        queueMicrotask(() => { throw error; });
       }
     }
   };
 
   /** Brings what is showing up to `input`, as far as `input` goes. */
   const show = (call: FollowedCall, input: PartialJson | undefined): void => {
+    checkPreview(call);
+    if (call.conflicts.size || call.detached) return;
     const ops = partialField(input, "ops");
     if (ops?.type !== "array") {
       return;
@@ -417,6 +421,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
           insert.blocks.length > 0 &&
           isRecord(op) &&
           op.op === "insertParagraphs" &&
+          op.ids === undefined &&
           Array.isArray(op.paragraphs) &&
           op.paragraphs.length === insert.blocks.length
           ? { ...op, ids: insert.blocks.map((block) => block.id) }
@@ -431,12 +436,20 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     input: unknown,
     context: AgentToolCallContext | undefined
   ): Promise<AgentToolResult> => {
-    // Everything the call adds is put on show first, so that each paragraph
-    // already has the id it will keep.
+    checkPreview(call);
+    if (call.detached) return errorResult("A different document is open. Read it before editing.");
+    if (call.conflicts.size) {
+      takeBack(call, shownIds(call));
+      return errorResult("The preview was edited while this call was streaming. Read the document before retrying.");
+    }
+    let json: string | undefined;
     try {
-      show(call, readPartialJson(JSON.stringify(input) ?? ""));
+      json = JSON.stringify(input);
     } catch {
-      // Input that cannot be written back out as JSON is for the tool to refuse.
+      // Validation of non-JSON input belongs to the tool.
+    }
+    if (json && (call.behind || !call.base || json !== call.text)) {
+      show(call, readPartialJson(json));
     }
     const ids = shownIds(call);
     const base = call.base;
@@ -453,7 +466,9 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     );
 
     // One step from what is showing to what the edit made.
-    store.commit(() => made, applyOptions(call));
+    if (!store.commit(() => made, applyOptions(call)) && store.getModel() !== made) {
+      return errorResult(store.getReadOnlyReason() ?? "The document could not accept the edit.");
+    }
     // Worked out on no store, a report of edits lacks the one thing the
     // tool's own would have: the revision the document is now at.
     const report = result.structuredContent;
@@ -490,6 +505,9 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
         calls.delete(call.id);
         try {
           return await run(tool, call, input, context);
+        } catch (error) {
+          takeBack(call, shownIds(call));
+          throw error;
         } finally {
           announce();
         }
@@ -504,14 +522,25 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
         return;
       }
       if (event.type === "tool-start") {
-        if (event.name === EDIT_TOOL) {
+        if (event.name === EDIT_TOOL && !calls.has(event.id)) {
           calls.set(event.id, {
             id: event.id,
             turnId,
             text: "",
             behind: false,
             base: undefined,
+            conflicts: new Set(),
             inserts: new Map(),
+          });
+          stopWatching ??= store.subscribe(change => {
+            if (change.origin !== "load") return;
+            for (const pending of calls.values()) {
+              pending.detached = true;
+              pending.inserts.clear();
+              pending.base = undefined;
+              pending.observed = undefined;
+            }
+            announce();
           });
         }
         return;

@@ -1233,6 +1233,7 @@ export {
   useDocxParagraphStyles,
   useDocxTrackChanges,
   useDocxComments,
+  getDocxEditorStore,
   useDocxEditor,
   resolveDocxPageThumbnailResolution,
   type UseDocxEditorOptions,
@@ -1267,3 +1268,5 @@ export * from "@extend-ai/react-docx-serializer";
 export { initWasm, setWasmSource, type WasmSource } from "./wasm-source";
 
 export { resolveDocxCommentLinks, type DocxCommentLink } from "./editor";
+
+export type { DocxDocumentStore } from "./editor-store";

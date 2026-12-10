@@ -4,12 +4,12 @@
  * tool runs, the order of the tool events, and how a failure is described.
  */
 
-import { callAgentTool, errorResult } from "@extend-ai/react-docx-agent";
+import { callAgentTool, errorResult } from "@extend-ai/react-docx/agent";
 import type {
   AgentTool,
   AgentToolResult,
   JsonSchema,
-} from "@extend-ai/react-docx-agent";
+} from "@extend-ai/react-docx/agent";
 
 import { AgentHarnessError } from "../types";
 import type {

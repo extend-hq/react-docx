@@ -52,3 +52,5 @@ export {
   type DocxToolsOptions,
 } from "./tools";
 export { locateQuote, paragraphText } from "./text";
+export { createDocxAgent, type DocxAgent, type DocxAgentOptions, type DocxAgentStream } from "./extension";
+export { streamingTextPrefix, type DocxStreamText, type DocxToolStreamEvent, type LiveEditWriting } from "./live-edit";

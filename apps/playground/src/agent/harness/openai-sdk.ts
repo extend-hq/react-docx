@@ -38,7 +38,7 @@
 
 import OpenAI from "openai";
 import { toResponseInputItem } from "openai/lib/responses/ResponseInputItems";
-import type { AgentToolResult } from "@extend-ai/react-docx-agent";
+import type { AgentToolResult } from "@extend-ai/react-docx/agent";
 
 import { AgentHarnessError } from "../types";
 import type {

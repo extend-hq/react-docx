@@ -1043,15 +1043,30 @@ export function splitParagraphChildrenAtTextOffsets(
   );
 
   if (!hasNonTextRuns) {
+    const runs = textRuns(paragraph);
+    if (runs.map((run) => run.text).join("") === normalizedText) {
+      const { left, right } = splitRunsAtOffset(runs, safeStart);
+      const suffix = safeEnd === safeStart
+        ? right
+        : splitRunsAtOffset(right, safeEnd - safeStart).right;
+      return {
+        beforeChildren: left.length ? left : distributeTextAcrossRuns("", runs, {
+          insertedStyle: options?.beforeInsertedStyle,
+        }),
+        afterChildren: suffix.length ? suffix : distributeTextAcrossRuns("", runs, {
+          insertedStyle: options?.afterInsertedStyle,
+        }),
+      };
+    }
     return {
       beforeChildren: distributeTextAcrossRuns(
         normalizedText.slice(0, safeStart),
-        textRuns(paragraph),
+        runs,
         { insertedStyle: options?.beforeInsertedStyle }
       ),
       afterChildren: distributeTextAcrossRuns(
         normalizedText.slice(safeEnd),
-        textRuns(paragraph),
+        runs,
         { insertedStyle: options?.afterInsertedStyle }
       ),
     };

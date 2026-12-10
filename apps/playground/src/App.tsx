@@ -8,6 +8,7 @@ import {
   type DocxCommentCardRenderProps,
   type DocxEditorController,
   DocxEditorViewer,
+  getDocxEditorStore,
   type DocxSelectedFormField,
   type DocxTableContextMenuActionId,
   type DocxTableContextMenuRenderProps,
@@ -97,8 +98,9 @@ import {
 import { useTheme } from "next-themes";
 
 import { AgentPanel } from "@/agent/agent-panel";
+import { agentChatFor } from "@/agent/use-agent-chat";
+import { createStreamPaint } from "@/agent/stream-paint";
 import { AgentToggle } from "@/agent/agent-toggle";
-import { getDocxEditorStore } from "@/agent/store";
 import { BlockInspector } from "@/components/block-inspector";
 import {
   keepSelection,
@@ -1919,6 +1921,15 @@ function PlaygroundApp(): React.JSX.Element {
   const closeAgent = React.useCallback(() => setShowAgent(false), []);
   const [showBlocks, setShowBlocks] = React.useState(false);
   const blockViewerRootRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    const root = blockViewerRootRef.current;
+    if (!root) return;
+    const paint = createStreamPaint(root, block => root.querySelectorAll<HTMLElement>(
+      `[data-docx-paragraph-host][data-docx-source-id="${CSS.escape(block)}"]`
+    ));
+    const unsubscribe = agentChatFor(agentStore).onStreamText(paint.add);
+    return () => { unsubscribe(); paint.dispose(); };
+  }, [agentStore]);
   const { documentTheme, setDocumentTheme } = useDocxDocumentTheme(editor);
   const { layout: pageLayout } = useDocxPageLayout(editor);
   const [navigationPaneOpen, setNavigationPaneOpen] = React.useState(false);
@@ -2132,10 +2143,9 @@ function PlaygroundApp(): React.JSX.Element {
     });
   }, []);
 
+  const importDocxFile = editor.importDocxFile;
   React.useEffect(() => {
     if (!isReadOnly || typeof window === "undefined") {
-      fileDragDepthRef.current = 0;
-      setIsImportDragOver(false);
       return;
     }
 
@@ -2191,7 +2201,7 @@ function PlaygroundApp(): React.JSX.Element {
       }
 
       event.preventDefault();
-      void editor.importDocxFile(file);
+      void importDocxFile(file);
     };
 
     window.addEventListener("dragenter", onWindowDragEnter);
@@ -2207,7 +2217,7 @@ function PlaygroundApp(): React.JSX.Element {
       fileDragDepthRef.current = 0;
       setIsImportDragOver(false);
     };
-  }, [editor, extractDroppedDocxFile, hasFilePayload, isReadOnly]);
+  }, [importDocxFile, extractDroppedDocxFile, hasFilePayload, isReadOnly]);
 
   React.useEffect(() => {
     if (!import.meta.env.DEV || typeof window === "undefined") {

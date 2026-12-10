@@ -95,6 +95,38 @@ view-only use or `mode="edit"` for editing.
 
 It also re-exports lower-level document/model/layout/serializer APIs, so you can work below the UI layer when needed.
 
+## Agent tools and streaming
+
+Use `@extend-ai/react-docx/agent` on the backend to open DOCX bytes, run document tools from your own model harness, and export the result. It works independently of React and provider SDKs. Open one document per editing session and create one agent per model turn.
+
+```ts
+import { createDocxAgent, openDocxAgentDocument } from "@extend-ai/react-docx/agent";
+
+const document = await openDocxAgentDocument(bytes);
+const agent = createDocxAgent(document, { streaming: true, signal });
+
+try {
+  await runTurn({
+    instructions: agent.instructions,
+    tools: agent.listTools().tools,
+    onToolStart: (id, name) => agent.stream?.handle({ type: "tool-start", id, name }),
+    onToolInputDelta: (id, delta) => agent.stream?.handle({ type: "tool-input-delta", id, delta }),
+    onToolAbandoned: (id) => agent.stream?.handle({ type: "tool-abandoned", id }),
+    execute: (id, name, input) => agent.callTool(name, input, id),
+  });
+} finally {
+  agent.stream?.settle();
+}
+
+const editedBytes = await document.getDocxBytes();
+```
+
+`runTurn` represents your harness. Pass its original tool-call ID through every callback and execute the complete parsed arguments once. The tool list uses JSON Schema. Each result has text `content`, optional `structuredContent`, and an `isError` flag for failures. Harnesses that accept executable tools can take `agent.tools` directly. Harnesses that supply only complete calls can omit `streaming` and the stream callbacks.
+
+During streaming, new paragraphs appear as words arrive. Completion preserves their block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews. Use `onStreamText` for transient visual feedback and `document.subscribe` to observe document revisions.
+
+To use the same tools with a live viewer, pass `getDocxEditorStore(editor)` from the main entry point to `createDocxAgent`. Its `getContext()` provides the current selection and visible blocks. Set `edits: "propose"` to review edits through `getProposal()`, or `edits: "off"` for a read-only tool list.
+
 ## Supported formats
 
 The parser decides the format from the file's bytes, not its name. The file name is only checked against the extensions below when a file is opened through `editor.importDocxFile` or dropped on the viewer.

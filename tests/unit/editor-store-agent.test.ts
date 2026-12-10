@@ -15,7 +15,7 @@ import {
   type DocxEditorController,
 } from "../../packages/react-viewer/src/editor";
 import type { DocxDocumentStore } from "../../packages/react-viewer/src/editor-store";
-import { bodyTexts, idAt, loadDocx, p } from "./agent-fixtures";
+import { bodyTexts, idAt, loadDocx, p, PORTRAIT } from "./agent-fixtures";
 
 // The agent package and the editor are written against the same store
 // interface without either importing the other. These tests run the agent's
@@ -59,6 +59,61 @@ function record(session: DocxAgentSession): DocxChangeEvent[] {
 const texts = (model: DocModel): string[] => bodyTexts(model);
 
 describe("agent session over the editor's store", () => {
+  it("replaces a multi-paragraph selection with a paragraph break in one undo step", async () => {
+    const { editor, store } = await openEditor(
+      p("untouched") + p("before") + p("middle") + p("after", PORTRAIT) + p("last")
+    );
+    const original = store.getModel();
+    const start = { kind: "paragraph", nodeIndex: 1 } as const;
+    const end = { kind: "paragraph", nodeIndex: 3 } as const;
+    expect(editor.splitParagraphAtSelection("before", 4, 2, start, end))
+      .toEqual({ paragraphIndex: 2, caretOffset: 0 });
+    const edited = store.getModel();
+    expect(texts(edited)).toEqual(["untouched", "befo", "ter", "last"]);
+    expect(edited.nodes[0]).toBe(original.nodes[0]);
+    expect(edited.nodes[2]!.blockId).toBe(original.nodes[3]!.blockId);
+    expect(edited.nodes[3]).toBe(original.nodes[4]);
+    expect(edited.metadata.sections?.map(section => section.startNodeIndex)).toEqual([0, 3]);
+    expect(store.undo()).toBe(true);
+    expect(texts(store.getModel())).toEqual(texts(original));
+    expect(store.canUndo()).toBe(false);
+    expect(store.redo()).toBe(true);
+    expect(texts(store.getModel())).toEqual(texts(edited));
+  });
+
+  it("replaces a selection within a table cell without changing adjacent cells", async () => {
+    const { editor, store } = await openEditor(
+      "<w:tbl><w:tr><w:tc>" + p("first") + p("middle") + p("last") +
+      "</w:tc><w:tc>" + p("other") + "</w:tc></w:tr></w:tbl>"
+    );
+    const original = store.getModel().nodes[0]!;
+    const start = { kind: "table-cell", tableIndex: 0, rowIndex: 0, cellIndex: 0, paragraphIndex: 0 } as const;
+    expect(editor.splitParagraphAtSelection("first", 2, 1, start, { ...start, paragraphIndex: 2 }))
+      .toEqual({ paragraphIndex: 1, caretOffset: 0 });
+    const table = store.getModel().nodes[0]!;
+    if (table.type !== "table" || original.type !== "table") throw Error("Expected a table");
+    expect(table.rows[0]!.cells[0]!.nodes).toMatchObject([
+      { children: [{ text: "fi" }] }, { children: [{ text: "ast" }] },
+    ]);
+    expect(table.rows[0]!.cells[1]).toBe(original.rows[0]!.cells[1]);
+    expect(store.undo()).toBe(true);
+    expect(store.getModel().nodes[0]).toBe(original);
+  });
+
+  it("pastes lines as paragraphs and keeps the suffix after the final caret", async () => {
+    const { editor, store } = await openEditor(THREE);
+    const from = { kind: "paragraph", nodeIndex: 0 } as const;
+    const to = { kind: "paragraph", nodeIndex: 1 } as const;
+    const before = store.getModel();
+    expect(editor.splitParagraphAtSelection("Alpha one", 6, 5, from, to, ["first", "", "last"]))
+      .toEqual({ paragraphIndex: 2, caretOffset: 4 });
+    expect(texts(store.getModel())).toEqual(["Alpha first", "", "last two", "Charlie three"]);
+    expect(store.getModel().nodes[3]).toBe(before.nodes[2]);
+    expect(store.undo()).toBe(true);
+    expect(texts(store.getModel())).toEqual(texts(before));
+    expect(store.canUndo()).toBe(false);
+  });
+
   it("edits the document the editor has open", async () => {
     const { store, session, ids } = await openEditor(THREE);
 

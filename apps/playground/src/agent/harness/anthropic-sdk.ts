@@ -13,7 +13,7 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
-import type { AgentToolResult } from "@extend-ai/react-docx-agent";
+import type { AgentToolResult } from "@extend-ai/react-docx/agent";
 
 import { AgentHarnessError } from "../types";
 import type {

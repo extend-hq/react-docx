@@ -248,6 +248,26 @@ export function revertDocxBlocks(
   let nodes: DocNode[] = current.nodes;
   let sections = current.metadata.sections;
 
+  if (ids.length > 1 && ids.every(id => !findDocxBlock(baseIndex, id))) {
+    const index = indexDocxBlocks(current);
+    const entries = ids.map(id => findDocxBlock(index, id));
+    if (entries.every(entry => !entry || entry.depth === 0)) {
+      const removed = new Set(entries.flatMap(entry => entry ? [entry.bodyIndex] : []));
+      if (!removed.size) return current;
+      nodes = nodes.filter((_, at) => !removed.has(at));
+      if (!sections?.length) return { ...current, nodes };
+      const removedBefore = new Uint32Array(current.nodes.length + 1);
+      for (let at = 0; at < current.nodes.length; at++) {
+        removedBefore[at + 1] = removedBefore[at]! + Number(removed.has(at));
+      }
+      sections = sections.map(section => {
+        const shift = removedBefore[Math.min(current.nodes.length, section.startNodeIndex)] ?? 0;
+        return shift ? { ...section, startNodeIndex: section.startNodeIndex - shift } : section;
+      });
+      return { ...current, nodes, metadata: { ...current.metadata, sections } };
+    }
+  }
+
   for (const id of ids) {
     const nowIndex = indexDocxBlocks({ ...current, nodes });
     const now = findDocxBlock(nowIndex, id);

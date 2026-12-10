@@ -5,7 +5,7 @@ import {
   partialField,
   readPartialJson,
   type PartialJson,
-} from "../../apps/playground/src/agent/partial-json";
+} from "../../packages/agent/src/partial-json";
 
 /** The plain value a reading stands for, whether or not it is complete. */
 function toValue(partial: PartialJson | undefined): unknown {

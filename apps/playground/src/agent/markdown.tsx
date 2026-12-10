@@ -1,4 +1,6 @@
 import * as React from "react";
+import { createStreamPaint } from "./stream-paint";
+import { streamingTextPrefix } from "@extend-ai/react-docx/agent";
 import { cn } from "@/lib/utils";
 
 /**
@@ -220,13 +222,40 @@ const HEADING_CLASSES = [
 export const Markdown = React.memo(function Markdown({
   text,
   className,
+  streaming = false,
 }: {
   text: string;
   className?: string;
+  streaming?: boolean;
 }): React.ReactElement {
-  const blocks = React.useMemo(() => parseBlocks(text), [text]);
+  const previousSource = React.useRef("");
+  const wasStreaming = React.useRef(streaming);
+  const visibleText = streaming
+    ? streamingTextPrefix(text, text.startsWith(previousSource.current) ? previousSource.current.length : 0)
+    : text;
+  const blocks = React.useMemo(() => parseBlocks(visibleText), [visibleText]);
+  const rootRef = React.useRef<HTMLDivElement>(null);
+  const painter = React.useRef<ReturnType<typeof createStreamPaint>>(undefined);
+  const previous = React.useRef("");
+  React.useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const visible = root.textContent ?? "";
+    if ((streaming || wasStreaming.current) && visible.startsWith(previous.current) && visible.length > previous.current.length) {
+      painter.current ??= createStreamPaint(root, () => [root]);
+      painter.current.add({ block: "", start: previous.current.length, text: visible.slice(previous.current.length) });
+    }
+    previous.current = visible;
+    previousSource.current = visibleText;
+    wasStreaming.current = streaming;
+  }, [visibleText, streaming]);
+  React.useEffect(() => () => {
+    painter.current?.dispose();
+    painter.current = undefined;
+  }, []);
   return (
     <div
+      ref={rootRef}
       className={cn(
         "flex min-w-0 flex-col gap-2.5 text-sm leading-relaxed wrap-break-word",
         className

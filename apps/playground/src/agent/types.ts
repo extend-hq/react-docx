@@ -1,8 +1,8 @@
 import type {
   AgentTool,
   AgentToolCallContext,
-  AgentToolResult,
-} from "@extend-ai/react-docx-agent";
+  DocxToolStreamEvent,
+} from "@extend-ai/react-docx/agent";
 
 /**
  * The seam between the chat panel and the code that talks to a model.
@@ -95,23 +95,7 @@ export type AgentTurnEvent =
   | { type: "text"; delta: string }
   /** More of the model's reasoning, where the provider shows any. */
   | { type: "reasoning"; delta: string }
-  /** The model has begun a tool call. Its input may still be arriving. */
-  | { type: "tool-start"; id: string; name: string }
-  /**
-   * The next piece of the tool call's input, as the model writes it: raw JSON
-   * text. All the pieces of a call, joined, are the JSON its complete input is
-   * parsed from. A provider that does not stream tool input sends none, or one
-   * piece with all of it.
-   */
-  | { type: "tool-input-delta"; id: string; delta: string }
-  /** The tool call's complete input, parsed. The tool runs next. */
-  | { type: "tool-input"; id: string; input: unknown }
-  /**
-   * The call will never run. Anything done while following its input is to
-   * be taken back.
-   */
-  | { type: "tool-abandoned"; id: string }
-  | { type: "tool-result"; id: string; result: AgentToolResult }
+  | DocxToolStreamEvent
   /** Tokens used so far in this turn, summed over its model calls. */
   | { type: "usage"; inputTokens: number; outputTokens: number };
 

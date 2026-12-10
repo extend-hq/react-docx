@@ -35,7 +35,7 @@ import type {
   StopCondition,
   ToolSet,
 } from "ai";
-import type { AgentToolResult } from "@extend-ai/react-docx-agent";
+import type { AgentToolResult } from "@extend-ai/react-docx/agent";
 
 import { AgentHarnessError } from "../types";
 import type {

@@ -92,6 +92,7 @@ export default defineConfig({
   resolve: {
     dedupe: ["react", "react-dom"],
     alias: [
+      { find: /^@extend-ai\/react-docx\/agent$/, replacement: path.resolve(workspaceRoot, "packages/react-viewer/src/agent.ts") },
       { find: /^@extend-ai\/react-docx\/vanilla$/, replacement: path.resolve(workspaceRoot, "packages/react-viewer/dist/vanilla.js") },
       { find: /^@extend-ai\/react-docx\/internal$/, replacement: path.resolve(workspaceRoot, "packages/react-viewer/dist/internal.js") },
       { find: "@", replacement: path.resolve(__dirname, "./src") },

@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { DocxDocumentStore } from "@extend-ai/react-docx-agent";
+import type { DocxDocumentStore } from "@extend-ai/react-docx/agent";
 import { createAgentChat, type AgentChat, type AgentChatState } from "./chat";
 import { loadHarness } from "./harness";
 import { harnessInfo, modelLabel } from "./settings";

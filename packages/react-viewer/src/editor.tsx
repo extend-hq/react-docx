@@ -1524,7 +1524,7 @@ function placeCaretInsideElementDom(element: HTMLElement): void {
   selection.addRange(range);
 }
 
-function selectionOffsetsWithinElementDom(
+function selectionOffsetsWithinElement(
   element: HTMLElement
 ): { start: number; end: number } | undefined {
   const selection = window.getSelection();
@@ -1532,43 +1532,7 @@ function selectionOffsetsWithinElementDom(
     return undefined;
   }
 
-  const selectedRange = selection.getRangeAt(0);
-  if (
-    !element.contains(selectedRange.startContainer) ||
-    !element.contains(selectedRange.endContainer)
-  ) {
-    return undefined;
-  }
-
-  try {
-    const textLengthWithoutNumberingLabels = (range: Range): number => {
-      const fragment = range.cloneContents();
-      fragment
-        .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
-        .forEach((label) => {
-          label.remove();
-        });
-      return fragment.textContent?.length ?? 0;
-    };
-
-    const startRange = document.createRange();
-    startRange.setStart(element, 0);
-    startRange.setEnd(selectedRange.startContainer, selectedRange.startOffset);
-
-    const endRange = document.createRange();
-    endRange.setStart(element, 0);
-    endRange.setEnd(selectedRange.endContainer, selectedRange.endOffset);
-
-    const startOffset = textLengthWithoutNumberingLabels(startRange);
-    const endOffset = textLengthWithoutNumberingLabels(endRange);
-
-    return {
-      start: Math.min(startOffset, endOffset),
-      end: Math.max(startOffset, endOffset),
-    };
-  } catch {
-    return undefined;
-  }
+  return staticRangeOffsetsWithinElementDom(element, selection.getRangeAt(0));
 }
 
 function staticRangeOffsetsWithinElementDom(
@@ -1588,16 +1552,6 @@ function staticRangeOffsetsWithinElementDom(
   }
 
   try {
-    const textLengthWithoutNumberingLabels = (range: Range): number => {
-      const fragment = range.cloneContents();
-      fragment
-        .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
-        .forEach((label) => {
-          label.remove();
-        });
-      return fragment.textContent?.length ?? 0;
-    };
-
     const startRange = document.createRange();
     startRange.setStart(element, 0);
     startRange.setEnd(staticRange.startContainer, staticRange.startOffset);
@@ -1606,8 +1560,8 @@ function staticRangeOffsetsWithinElementDom(
     endRange.setStart(element, 0);
     endRange.setEnd(staticRange.endContainer, staticRange.endOffset);
 
-    const startOffset = textLengthWithoutNumberingLabels(startRange);
-    const endOffset = textLengthWithoutNumberingLabels(endRange);
+    const startOffset = textLengthFromRange(startRange);
+    const endOffset = textLengthFromRange(endRange);
 
     return {
       start: Math.min(startOffset, endOffset),
@@ -1618,7 +1572,32 @@ function staticRangeOffsetsWithinElementDom(
   }
 }
 
-function setSelectionWithinElementByTextOffsetsDom(
+function resolveDomPositionFromTextOffset(element: HTMLElement, offset: number): { node: Node; offset: number } {
+  let remaining = Math.max(0, Math.round(offset));
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    acceptNode(node) {
+      if (node instanceof Element) {
+        if (node.matches("[data-docx-numbering-label='true'],[data-docx-image-location]")) return NodeFilter.FILTER_REJECT;
+        return node.tagName === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node instanceof Text) {
+      if (remaining <= node.length) return { node, offset: remaining };
+      remaining -= node.length;
+    } else {
+      if (remaining <= 1 && node.parentNode) {
+        return { node: node.parentNode, offset: Array.prototype.indexOf.call(node.parentNode.childNodes, node) + remaining };
+      }
+      remaining -= 1;
+    }
+  }
+  return { node: element, offset: element.childNodes.length };
+}
+
+function setSelectionWithinElementByTextOffsets(
   element: HTMLElement,
   startOffset: number,
   endOffset: number
@@ -1628,47 +1607,6 @@ function setSelectionWithinElementByTextOffsetsDom(
     return;
   }
 
-  const resolveDomPosition = (
-    container: HTMLElement,
-    targetOffset: number
-  ): {
-    node: Node;
-    offset: number;
-  } => {
-    const safeOffset = Math.max(0, Math.round(targetOffset));
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    let traversed = 0;
-    let currentTextNode: Node | null = walker.nextNode();
-
-    while (currentTextNode) {
-      if (
-        currentTextNode instanceof Text &&
-        currentTextNode.parentElement?.closest(
-          "[data-docx-numbering-label='true'],[data-docx-image-location]"
-        )
-      ) {
-        currentTextNode = walker.nextNode();
-        continue;
-      }
-
-      const textLength = currentTextNode.textContent?.length ?? 0;
-      if (traversed + textLength >= safeOffset) {
-        return {
-          node: currentTextNode,
-          offset: Math.max(0, safeOffset - traversed),
-        };
-      }
-
-      traversed += textLength;
-      currentTextNode = walker.nextNode();
-    }
-
-    return {
-      node: container,
-      offset: container.childNodes.length,
-    };
-  };
-
   try {
     const range = document.createRange();
     const normalizedStart = Math.max(0, Math.min(startOffset, endOffset));
@@ -1676,8 +1614,8 @@ function setSelectionWithinElementByTextOffsetsDom(
       normalizedStart,
       Math.max(startOffset, endOffset)
     );
-    const start = resolveDomPosition(element, normalizedStart);
-    const end = resolveDomPosition(element, normalizedEnd);
+    const start = resolveDomPositionFromTextOffset(element, normalizedStart);
+    const end = resolveDomPositionFromTextOffset(element, normalizedEnd);
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
     selection.removeAllRanges();
@@ -4098,7 +4036,7 @@ function textLengthFromRange(range: Range): number {
     .forEach((label) => {
       label.remove();
     });
-  return fragment.textContent?.length ?? 0;
+  return (fragment.textContent?.length ?? 0) + fragment.querySelectorAll("br").length;
 }
 
 function compareParagraphLocations(
@@ -4155,6 +4093,8 @@ function compareTextRangeBoundaries(
 
   return Math.sign(a.offset - b.offset);
 }
+
+const PARAGRAPH_BREAK = ["", ""] as const;
 
 function normalizeTextRange(range: DocxTextRange): DocxTextRange {
   if (compareTextRangeBoundaries(range.start, range.end) <= 0) {
@@ -4588,7 +4528,9 @@ export interface DocxEditorController {
     draftText: string,
     startOffset: number,
     endOffset?: number,
-    targetLocation?: ParagraphLocation
+    targetLocation?: ParagraphLocation,
+    endLocation?: ParagraphLocation,
+    insertedLines?: readonly string[]
   ) =>
     | {
         paragraphIndex: number;
@@ -5253,7 +5195,7 @@ function holdDocxViewport(root: HTMLElement): void {
 
 /**
  * The editor's document store: a stable object for driving the document from
- * code. Not part of the public API yet.
+ * code.
  */
 export function getDocxEditorStore(
   editor: Pick<DocxEditorController, "syncPaginationInfo">
@@ -12192,6 +12134,21 @@ function resolveMeasureFontForFamily(
     cssFontFamily(DEFAULT_UNSPECIFIED_DOCX_FONT_FAMILY) ??
     '"Times New Roman", serif';
   return `${fontStyle} ${fontVariant} ${fontWeight} ${fontSizePx}px ${resolvedFontFamily}`;
+}
+
+function fragmentFontStyle(font: string | undefined, lineHeightPx: number): React.CSSProperties {
+  const lineHeight = `${lineHeightPx}px`;
+  if (!font) return { lineHeight };
+  const parts = /^(normal|italic) (normal|small-caps) (400|700) ([\d.]+px) (.+)$/.exec(font);
+  if (!parts) return { font: font.replace(/(\d+(?:\.\d+)?)px(?=\s)/, `$1px/${lineHeight}`) };
+  return {
+    fontStyle: parts[1],
+    fontVariantCaps: parts[2] === "small-caps" ? "small-caps" : "normal",
+    fontWeight: Number(parts[3]),
+    fontSize: parts[4],
+    fontFamily: parts[5],
+    lineHeight,
+  };
 }
 
 function resolveMeasureFont(
@@ -29657,6 +29614,16 @@ function normalizeRangeBoundaryParagraphOffset(
   return Math.max(0, Math.min(Math.max(0, length), Math.round(offset)));
 }
 
+function documentRangeSlices(model: DocModel, range: DocxTextRange) {
+  return paragraphRangeForMutate(model, range.start.location, range.end.location)
+    .flatMap(({ location }) => {
+      const { paragraph } = getParagraphAtLocation(model, location);
+      if (!paragraph) return [];
+      const [start, end] = resolveRangeBoundaryOffsetsForParagraph(location, range.start, range.end, paragraph);
+      return [{ paragraph, start, end, text: paragraphText(paragraph).slice(start, end) }];
+    });
+}
+
 function rangeCoversEntireDocument(
   model: DocModel,
   range: DocxTextRange
@@ -32447,9 +32414,7 @@ export function useDocxEditor(
         }
 
         activeTextRangeRef.current = undefined;
-        React.startTransition(() => {
-          setActiveTextRangeState(undefined);
-        });
+        setActiveTextRangeState(undefined);
         setPendingRunStyle(undefined);
         return;
       }
@@ -32480,9 +32445,7 @@ export function useDocxEditor(
       const nextRange = cloneTextRange(normalized);
       activeTextRangeRef.current = nextRange;
       lastInViewerActiveTextRangeRef.current = cloneTextRange(nextRange);
-      React.startTransition(() => {
-        setActiveTextRangeState(cloneTextRange(nextRange));
-      });
+      setActiveTextRangeState(nextRange);
       // Pending typing style should only survive while the caret stays in the
       // same spot immediately after a toolbar style toggle.
       setPendingRunStyle(undefined);
@@ -33004,7 +32967,9 @@ export function useDocxEditor(
 
       applyModelChange(
         (current) => {
-          let next = cloneDocModel(current);
+          let next = normalizedRange.start.location.kind === "paragraph" && normalizedRange.end.location.kind === "paragraph"
+            ? copyModelForParagraphEdits(current, [normalizedRange.start.location, normalizedRange.end.location])
+            : cloneDocModel(current);
           const clearNumberingIfParagraphEmpty = (
             location: ParagraphLocation
           ): void => {
@@ -34358,7 +34323,9 @@ export function useDocxEditor(
       draftText: string,
       startOffset: number,
       endOffset?: number,
-      targetLocationOverride?: ParagraphLocation
+      targetLocationOverride?: ParagraphLocation,
+      endLocationOverride?: ParagraphLocation,
+      insertedLines: readonly string[] = PARAGRAPH_BREAK
     ):
       | {
           paragraphIndex: number;
@@ -34368,17 +34335,25 @@ export function useDocxEditor(
       const targetLocation =
         targetLocationOverride ??
         resolveSelectedParagraphLocation(selection, activeTextRangeRef.current);
-
+      const endLocation = endLocationOverride ?? targetLocation;
+      if (insertedLines.length < 2) return undefined;
+      if (targetLocation.kind !== endLocation.kind ||
+        (targetLocation.kind === "table-cell" && endLocation.kind === "table-cell" &&
+          (targetLocation.tableIndex !== endLocation.tableIndex ||
+           targetLocation.rowIndex !== endLocation.rowIndex ||
+           targetLocation.cellIndex !== endLocation.cellIndex))) return undefined;
       const normalizedDraftText = draftText ?? "";
       const normalizedStartOffset = Math.max(0, Math.round(startOffset));
-      const normalizedEndOffset = Math.max(
-        normalizedStartOffset,
-        Math.round(endOffset ?? normalizedStartOffset)
-      );
       const targetParagraphIndex = targetLocation.kind === "paragraph"
         ? targetLocation.nodeIndex
         : targetLocation.paragraphIndex;
+      const endIndex = endLocation.kind === "paragraph" ? endLocation.nodeIndex : endLocation.paragraphIndex;
+      if (endIndex < targetParagraphIndex) return undefined;
+      const sameParagraph = endIndex === targetParagraphIndex;
       const insertionIndex = targetParagraphIndex + 1;
+      const caretParagraphIndex = targetParagraphIndex + insertedLines.length - 1;
+      const firstLine = insertedLines[0]!;
+      const lastLine = insertedLines.at(-1)!;
 
       let splitResult:
         | {
@@ -34388,7 +34363,7 @@ export function useDocxEditor(
         | undefined;
 
       applyModelChange((current) => {
-        const next = cloneDocModel(current);
+        const next = copyModelForParagraphEdits(current, [targetLocation, endLocation]);
         let containingNodes = next.nodes;
         let containingTable: TableNode | undefined;
         if (targetLocation.kind === "table-cell") {
@@ -34406,7 +34381,8 @@ export function useDocxEditor(
           containingTable = table;
         }
         const paragraphNode = containingNodes[targetParagraphIndex];
-        if (!paragraphNode || paragraphNode.type !== "paragraph") {
+        const endParagraph = containingNodes[endIndex];
+        if (paragraphNode?.type !== "paragraph" || endParagraph?.type !== "paragraph") {
           return current;
         }
 
@@ -34414,10 +34390,8 @@ export function useDocxEditor(
           0,
           Math.min(normalizedStartOffset, normalizedDraftText.length)
         );
-        const safeEnd = Math.max(
-          safeStart,
-          Math.min(normalizedEndOffset, normalizedDraftText.length)
-        );
+        const endText = sameParagraph ? normalizedDraftText : paragraphText(endParagraph);
+        const safeEnd = clampNumber(Math.round(endOffset ?? safeStart), sameParagraph ? safeStart : 0, endText.length);
         const splitParagraphStyle = targetLocation.kind === "table-cell"
           ? cloneParagraphStyle(paragraphNode.style)
           : splitParagraphStyleWithDefaultSpacing(
@@ -34432,52 +34406,82 @@ export function useDocxEditor(
         const inheritedRunStyle =
           cloneTextStyle(
             pendingRunStyle ??
-              firstTextStyleAtOffset(paragraphNode, safeEnd, false) ??
-              firstRunStyle(paragraphNode)
+              firstTextStyleAtOffset(endParagraph, safeEnd, false) ??
+              firstRunStyle(endParagraph)
           ) ?? {};
         const splitChildren = splitParagraphChildrenAtTextOffsets(
           paragraphNode,
           normalizedDraftText,
           safeStart,
-          safeEnd,
+          sameParagraph ? safeEnd : normalizedDraftText.length,
           {
             beforeInsertedStyle,
             afterInsertedStyle: inheritedRunStyle,
           }
         );
 
-        const originalEnding = paragraphMarkPropertiesFromTemplate(
-          paragraphNode,
-          true
-        );
+        const afterChildren = sameParagraph
+          ? splitChildren.afterChildren
+          : splitParagraphChildrenAtTextOffsets(endParagraph, endText, 0, safeEnd, {
+              afterInsertedStyle: inheritedRunStyle,
+            }).afterChildren;
+        const insertedRun = (text: string): TextRunNode => ({
+          type: "text", text, style: cloneTextStyle(beforeInsertedStyle),
+        });
+        const originalEnding = paragraphMarkPropertiesFromTemplate(endParagraph, true);
         Object.assign(
           paragraphNode,
           paragraphMarkPropertiesFromTemplate(paragraphNode)
         );
         paragraphNode.style = cloneParagraphStyle(splitParagraphStyle);
-        paragraphNode.children = splitChildren.beforeChildren;
+        paragraphNode.children = firstLine
+          ? [...splitChildren.beforeChildren, insertedRun(firstLine)]
+          : splitChildren.beforeChildren;
         paragraphNode.sourceXml = undefined;
 
-        // The before-half keeps the paragraph's block id; the after-half is a
-        // new block and gets a fresh one.
-        containingNodes.splice(insertionIndex, 0, {
+        const middle = insertedLines.slice(1, -1).map((line): ParagraphNode => ({
           type: "paragraph",
           blockId: allocateBlockId(),
           style: cloneParagraphStyle(splitParagraphStyle),
+          children: [insertedRun(line)],
+        }));
+        const suffix: ParagraphNode = {
+          ...(sameParagraph ? {} : endParagraph),
+          type: "paragraph",
+          blockId: sameParagraph ? allocateBlockId() : endParagraph.blockId ?? allocateBlockId(),
+          style: cloneParagraphStyle(sameParagraph ? splitParagraphStyle : endParagraph.style),
           ...originalEnding,
-          children: splitChildren.afterChildren,
-        });
+          children: lastLine ? [insertedRun(lastLine), ...afterChildren] : afterChildren,
+          sourceXml: undefined,
+        };
+        if (middle.length) {
+          const tail = containingNodes.slice(endIndex + 1);
+          containingNodes.length = insertionIndex;
+          for (const paragraph of middle) containingNodes.push(paragraph);
+          containingNodes.push(suffix);
+          for (const node of tail) containingNodes.push(node);
+        } else {
+          containingNodes.splice(insertionIndex, endIndex - targetParagraphIndex, suffix);
+        }
         if (containingTable) {
           containingTable.sourceXml = undefined;
+        } else if (next.metadata.sections?.some(section => section.startNodeIndex > targetParagraphIndex)) {
+          const delta = caretParagraphIndex - endIndex;
+          const sections = next.metadata.sections
+            .filter(section => section.startNodeIndex <= targetParagraphIndex || section.startNodeIndex >= endIndex)
+            .map(section => section.startNodeIndex > targetParagraphIndex
+              ? { ...section, startNodeIndex: section.startNodeIndex + delta }
+              : section);
+          next.metadata = { ...next.metadata, sections };
         }
 
         splitResult = {
-          paragraphIndex: insertionIndex,
-          caretOffset: 0,
+          paragraphIndex: caretParagraphIndex,
+          caretOffset: lastLine.length,
         };
 
         return next;
-      }, "Split paragraph");
+      }, insertedLines === PARAGRAPH_BREAK ? "Split paragraph" : "Pasted paragraphs");
 
       if (!splitResult) {
         return undefined;
@@ -39221,7 +39225,7 @@ function renderHeaderNode(
                   (activeElement instanceof Element &&
                     element.contains(activeElement));
                 const selectionOffsets = shouldRestoreSelection
-                  ? selectionOffsetsWithinElementDom(element)
+                  ? selectionOffsetsWithinElement(element)
                   : undefined;
                 element.innerHTML = draftHtml;
                 if (shouldRestoreSelection) {
@@ -39235,7 +39239,7 @@ function renderHeaderNode(
                       safeStart,
                       Math.min(selectionOffsets.end, textLength)
                     );
-                    setSelectionWithinElementByTextOffsetsDom(
+                    setSelectionWithinElementByTextOffsets(
                       element,
                       safeStart,
                       safeEnd
@@ -39309,7 +39313,7 @@ function renderHeaderNode(
                 (activeElement instanceof Element &&
                   element.contains(activeElement));
               const selectionOffsets = shouldRestoreSelection
-                ? selectionOffsetsWithinElementDom(element)
+                ? selectionOffsetsWithinElement(element)
                 : undefined;
               element.innerHTML = draftHtml;
               if (shouldRestoreSelection) {
@@ -39323,7 +39327,7 @@ function renderHeaderNode(
                     safeStart,
                     Math.min(selectionOffsets.end, textLength)
                   );
-                  setSelectionWithinElementByTextOffsetsDom(
+                  setSelectionWithinElementByTextOffsets(
                     element,
                     safeStart,
                     safeEnd
@@ -46291,77 +46295,6 @@ export function DocxEditorViewer({
     });
   }, [activeHeaderFooterEdit, placeCaretInsideElement]);
 
-  const setSelectionWithinElementByTextOffsets = React.useCallback(
-    (element: HTMLElement, startOffset: number, endOffset: number): void => {
-      const selection = window.getSelection();
-      if (!selection) {
-        return;
-      }
-
-      const resolveDomPosition = (
-        container: HTMLElement,
-        targetOffset: number
-      ): {
-        node: Node;
-        offset: number;
-      } => {
-        const safeOffset = Math.max(0, Math.round(targetOffset));
-        const walker = document.createTreeWalker(
-          container,
-          NodeFilter.SHOW_TEXT
-        );
-        let traversed = 0;
-        let currentTextNode: Node | null = walker.nextNode();
-
-        while (currentTextNode) {
-          if (
-            currentTextNode instanceof Text &&
-            currentTextNode.parentElement?.closest(
-              "[data-docx-numbering-label='true'],[data-docx-image-location]"
-            )
-          ) {
-            currentTextNode = walker.nextNode();
-            continue;
-          }
-
-          const textLength = currentTextNode.textContent?.length ?? 0;
-          if (traversed + textLength >= safeOffset) {
-            return {
-              node: currentTextNode,
-              offset: Math.max(0, safeOffset - traversed),
-            };
-          }
-
-          traversed += textLength;
-          currentTextNode = walker.nextNode();
-        }
-
-        return {
-          node: container,
-          offset: container.childNodes.length,
-        };
-      };
-
-      try {
-        const range = document.createRange();
-        const normalizedStart = Math.max(0, Math.min(startOffset, endOffset));
-        const normalizedEnd = Math.max(
-          normalizedStart,
-          Math.max(startOffset, endOffset)
-        );
-        const start = resolveDomPosition(element, normalizedStart);
-        const end = resolveDomPosition(element, normalizedEnd);
-        range.setStart(start.node, start.offset);
-        range.setEnd(end.node, end.offset);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      } catch {
-        placeCaretInsideElement(element);
-      }
-    },
-    [placeCaretInsideElement]
-  );
-
   const paragraphTextLengthFromElement = React.useCallback(
     (element: HTMLElement): number => {
       const range = document.createRange();
@@ -46456,46 +46389,6 @@ export function DocxEditorViewer({
     [paragraphElementsRef]
   );
 
-  const resolveDomPositionFromTextOffset = React.useCallback(
-    (
-      element: HTMLElement,
-      targetOffset: number
-    ): { node: Node; offset: number } => {
-      const safeOffset = Math.max(0, Math.round(targetOffset));
-      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      let traversed = 0;
-      let currentTextNode: Node | null = walker.nextNode();
-
-      while (currentTextNode) {
-        if (
-          currentTextNode instanceof Text &&
-          currentTextNode.parentElement?.closest(
-            "[data-docx-numbering-label='true'],[data-docx-image-location]"
-          )
-        ) {
-          currentTextNode = walker.nextNode();
-          continue;
-        }
-
-        const textLength = currentTextNode.textContent?.length ?? 0;
-        if (traversed + textLength >= safeOffset) {
-          return {
-            node: currentTextNode,
-            offset: Math.max(0, safeOffset - traversed),
-          };
-        }
-        traversed += textLength;
-        currentTextNode = walker.nextNode();
-      }
-
-      return {
-        node: element,
-        offset: element.childNodes.length,
-      };
-    },
-    []
-  );
-
   const resolveParagraphHostElementForOffset = React.useCallback(
     (paragraphIndex: number, offset: number): HTMLElement | undefined => {
       const rootElement = viewerRootRef.current;
@@ -46573,6 +46466,7 @@ export function DocxEditorViewer({
     ]
   );
 
+  const rootSelectionIsBackwardRef = React.useRef(false);
   const setSelectionFromDocxBoundaries = React.useCallback(
     (
       rawStartBoundary: DocxTextRangeBoundary,
@@ -46659,6 +46553,9 @@ export function DocxEditorViewer({
           }
         }
 
+        if (document.activeElement === viewerRootRef.current) {
+          rootSelectionIsBackwardRef.current = !isForwardSelection;
+        }
         editor.setActiveTextRange(normalizedRange);
       } catch {
         const fallbackElement = resolveParagraphHostElement(
@@ -47326,7 +47223,7 @@ export function DocxEditorViewer({
     const activeElement = document.activeElement;
     const editorHasFocus = Boolean(
       activeElement instanceof HTMLElement &&
-        activeElement.isContentEditable &&
+        (activeElement.isContentEditable || activeElement === rootElement) &&
         rootElement &&
         rootElement.contains(activeElement)
     );
@@ -47393,7 +47290,7 @@ export function DocxEditorViewer({
     if (!range) {
       // Don't wipe the model selection during transient churn while the editor
       // still holds focus; only clear once focus has actually left the editor.
-      if (editorHasFocus && editor.activeTextRange) {
+      if (editorHasFocus) {
         return;
       }
       editor.setActiveTextRange(undefined);
@@ -47466,6 +47363,15 @@ export function DocxEditorViewer({
       return;
     }
     const activeElement = document.activeElement;
+    if (activeElement === rootElement) {
+      const range = editor.activeTextRange;
+      if (range && !sameParagraphLocation(range.start.location, range.end.location) &&
+          window.getSelection()?.isCollapsed) {
+        const backward = rootSelectionIsBackwardRef.current;
+        setSelectionFromDocxBoundaries(backward ? range.end : range.start, backward ? range.start : range.end);
+      }
+      return;
+    }
     if (
       !(activeElement instanceof HTMLElement) ||
       !activeElement.isContentEditable ||
@@ -49443,52 +49349,40 @@ export function DocxEditorViewer({
     ]
   );
 
-  const replaceExpandedSelectionWithText = React.useCallback(
-    (rawText: string): boolean => {
-      if (isReadOnly) {
-        return false;
-      }
+  const currentViewerRange = React.useCallback(() => {
+    const domRange = resolveActiveRangeFromDomSelection();
+    if (document.activeElement === viewerRootRef.current &&
+        (!domRange || compareTextRangeBoundaries(domRange.start, domRange.end) === 0)) {
+      return editor.activeTextRange ?? domRange;
+    }
+    return domRange ?? editor.activeTextRange;
+  }, [editor.activeTextRange, resolveActiveRangeFromDomSelection]);
 
-      let activeRange = editor.activeTextRange;
-      if (!activeRange) {
-        const selection = window.getSelection();
-        if (selection && selection.rangeCount > 0) {
-          const domRange = selection.getRangeAt(0);
-          const startBoundary = resolveParagraphBoundaryFromSelectionPoint(
-            domRange.startContainer,
-            domRange.startOffset
-          );
-          const endBoundary = resolveParagraphBoundaryFromSelectionPoint(
-            domRange.endContainer,
-            domRange.endOffset
-          );
-          if (startBoundary && endBoundary) {
-            activeRange = normalizeTextRange({
-              start: startBoundary,
-              end: endBoundary,
-            });
-          }
-        }
-      }
-      if (!activeRange) {
-        return false;
-      }
+  const replaceViewerSelection = React.useCallback(
+    (replacement: string | readonly string[], acrossParagraphsOnly = false): boolean => {
+      if (isReadOnly) return false;
+      const range = currentViewerRange();
+      if (!range) return false;
+      const { start, end } = normalizeTextRange(range);
+      if ((typeof replacement === "string" && compareTextRangeBoundaries(start, end) >= 0) ||
+        (acrossParagraphsOnly && sameParagraphLocation(start.location, end.location))) return false;
 
-      const normalizedRange = normalizeTextRange(activeRange);
-      if (
-        compareTextRangeBoundaries(
-          normalizedRange.start,
-          normalizedRange.end
-        ) >= 0
-      ) {
-        return false;
+      let collapsedRange: DocxTextRange | undefined;
+      if (typeof replacement === "string") {
+        collapsedRange = editor.replaceExpandedSelection(replacement, { start, end });
+      } else {
+        const paragraph = getParagraphAtLocation(editor.model, start.location).paragraph;
+        if (!paragraph) return false;
+        const split = editor.splitParagraphAtSelection(
+          paragraphText(paragraph), start.offset, end.offset, start.location, end.location, replacement
+        );
+        if (!split) return false;
+        const location: ParagraphLocation = start.location.kind === "paragraph"
+          ? { ...start.location, nodeIndex: split.paragraphIndex }
+          : { ...start.location, paragraphIndex: split.paragraphIndex };
+        const caret = { location, offset: split.caretOffset };
+        collapsedRange = { start: caret, end: caret };
       }
-
-      const replacementText = rawText.replace(/\r\n?/g, "\n");
-      const collapsedRange = editor.replaceExpandedSelection(
-        replacementText,
-        normalizedRange
-      );
       if (!collapsedRange) {
         return false;
       }
@@ -49502,7 +49396,7 @@ export function DocxEditorViewer({
     [
       editor,
       isReadOnly,
-      resolveParagraphBoundaryFromSelectionPoint,
+      currentViewerRange,
       syncSelectionFromDocxRange,
     ]
   );
@@ -49513,8 +49407,8 @@ export function DocxEditorViewer({
       const replacementText =
         event.key.length === 1
           ? event.key
-          : event.key === "Enter" && event.shiftKey
-          ? "\n"
+          : event.key === "Enter"
+          ? event.shiftKey ? "\n" : PARAGRAPH_BREAK
           : undefined;
       if (
         !isReadOnly &&
@@ -49524,9 +49418,9 @@ export function DocxEditorViewer({
         !event.altKey &&
         !isCompositionKeyboardEvent(event) &&
         !compositionActiveRef.current &&
-        event.target === event.currentTarget &&
+        !eventTargetIsInteractiveControl(event.target) &&
         replacementText !== undefined &&
-        replaceExpandedSelectionWithText(replacementText)
+        replaceViewerSelection(replacementText, event.target !== event.currentTarget)
       ) {
         cancelPendingPointerSelectionReconcile();
         event.preventDefault();
@@ -49660,7 +49554,7 @@ export function DocxEditorViewer({
       extendSelectionVertically,
       handleDeleteAcrossTableCellSelection,
       isReadOnly,
-      replaceExpandedSelectionWithText,
+      replaceViewerSelection,
       resolveParagraphBoundaryFromSelectionPoint,
       selectAllDocumentText,
       syncSelectionFromDocxRange,
@@ -50040,24 +49934,7 @@ export function DocxEditorViewer({
           return "";
         }
 
-        const textSegments = paragraphRangeForMutate(
-          editor.model,
-          normalizedRange.start.location,
-          normalizedRange.end.location
-        ).map(({ location }) => {
-          const { paragraph } = getParagraphAtLocation(editor.model, location);
-          if (!paragraph) {
-            return "";
-          }
-          const [safeStart, safeEnd] = resolveRangeBoundaryOffsetsForParagraph(
-            location,
-            normalizedRange.start,
-            normalizedRange.end,
-            paragraph
-          );
-          return paragraphText(paragraph).slice(safeStart, safeEnd);
-        });
-        return textSegments.join("\n");
+        return documentRangeSlices(editor.model, normalizedRange).map(slice => slice.text).join("\n");
       };
 
       const deleteExpandedRange = (): boolean => {
@@ -50570,7 +50447,7 @@ export function DocxEditorViewer({
       focusWrappedParagraphRange,
       focusWrappedParagraphTextarea,
       isReadOnly,
-      replaceExpandedSelectionWithText,
+      replaceViewerSelection,
       resolveActiveRangeFromDomSelection,
       runTableContextMenuAction,
       setActiveRangeFromSelection,
@@ -51077,57 +50954,6 @@ export function DocxEditorViewer({
         selection.removeAllRanges();
         selection.addRange(range);
       });
-    },
-    []
-  );
-
-  const selectionOffsetsWithinElement = React.useCallback(
-    (element: HTMLElement): { start: number; end: number } | undefined => {
-      const selection = window.getSelection();
-      if (!selection || selection.rangeCount === 0) {
-        return undefined;
-      }
-
-      const selectedRange = selection.getRangeAt(0);
-      if (
-        !element.contains(selectedRange.startContainer) ||
-        !element.contains(selectedRange.endContainer)
-      ) {
-        return undefined;
-      }
-
-      try {
-        const textLengthWithoutNumberingLabels = (range: Range): number => {
-          const fragment = range.cloneContents();
-          fragment
-            .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
-            .forEach((label) => {
-              label.remove();
-            });
-          return fragment.textContent?.length ?? 0;
-        };
-
-        const startRange = document.createRange();
-        startRange.setStart(element, 0);
-        startRange.setEnd(
-          selectedRange.startContainer,
-          selectedRange.startOffset
-        );
-
-        const endRange = document.createRange();
-        endRange.setStart(element, 0);
-        endRange.setEnd(selectedRange.endContainer, selectedRange.endOffset);
-
-        const startOffset = textLengthWithoutNumberingLabels(startRange);
-        const endOffset = textLengthWithoutNumberingLabels(endRange);
-
-        return {
-          start: Math.min(startOffset, endOffset),
-          end: Math.max(startOffset, endOffset),
-        };
-      } catch {
-        return undefined;
-      }
     },
     []
   );
@@ -52153,6 +51979,95 @@ export function DocxEditorViewer({
     [editor]
   );
 
+  const selectRangeFromWrappedParagraph = React.useCallback(
+    (anchor: DocxTextRangeBoundary, focus: DocxTextRangeBoundary): void => {
+      wrappedParagraphPendingSelectionRef.current = undefined;
+      if (activeWrappedParagraphSessionRef.current) {
+        flushSync(() => setActiveWrappedParagraphSession(undefined));
+      }
+      viewerRootRef.current?.focus({ preventScroll: true });
+      setSelectionFromDocxBoundaries(anchor, focus);
+    },
+    [setSelectionFromDocxBoundaries]
+  );
+
+  const splitWrappedParagraph = React.useCallback(
+    (location: ParagraphLocation, text: string, start: number, end: number, lines?: readonly string[]): boolean => {
+      const paragraph = getParagraphAtLocation(editor.model, location).paragraph;
+      if (!paragraph) return false;
+      const split = !lines && location.kind === "paragraph" && paragraphIsList(paragraph, text)
+        ? editor.insertListItemAfterSelection(text, start, end, location)
+        : editor.splitParagraphAtSelection(text, start, end, location, location, lines);
+      if (!split) return false;
+      setActiveWrappedParagraphSession(undefined);
+      focusParagraphLocationAtOffset(
+        location.kind === "paragraph"
+          ? { ...location, nodeIndex: split.paragraphIndex }
+          : { ...location, paragraphIndex: split.paragraphIndex },
+        split.caretOffset
+      );
+      return true;
+    },
+    [editor, focusParagraphLocationAtOffset]
+  );
+
+  const handleViewerPaste = (event: React.ClipboardEvent<HTMLDivElement>): void => {
+    if (isReadOnly || event.defaultPrevented || compositionActiveRef.current) return;
+    const target = event.target;
+    const text = event.clipboardData.getData("text/plain");
+    if (!(target instanceof HTMLElement) || !text) return;
+    const lines = text.split(/\r\n?|\n/);
+    const root = event.currentTarget;
+    const wrapped = activeWrappedParagraphSessionRef.current;
+    let handled = false;
+    if (lines.length > 1 && wrapped && target instanceof HTMLTextAreaElement &&
+        target === wrappedParagraphTextareaRef.current) {
+      handled = splitWrappedParagraph(
+        wrapped.location, wrapped.text,
+        textareaOffsetToSourceOffset(wrapped.text, target.selectionStart),
+        textareaOffsetToSourceOffset(wrapped.text, target.selectionEnd), lines
+      );
+    } else if (target === root || (lines.length > 1 && target.isContentEditable &&
+        target.closest("[data-docx-paragraph-host]") && !target.closest("[data-docx-header-footer-region]"))) {
+      handled = replaceViewerSelection(lines.length > 1 ? lines : text);
+    }
+    if (handled) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  const handleViewerCopyOrCut = (event: React.ClipboardEvent<HTMLDivElement>): void => {
+    if (event.defaultPrevented || event.target !== event.currentTarget) return;
+    const range = currentViewerRange();
+    if (!range || compareTextRangeBoundaries(range.start, range.end) >= 0) return;
+    const cut = event.type === "cut";
+    if (cut && isReadOnly) return;
+    const slices = documentRangeSlices(editor.model, range);
+    const text = slices.map(slice => slice.text).join("\n");
+    if (!text || (cut && !replaceViewerSelection(""))) return;
+    event.clipboardData.setData("text/plain", text);
+    const html = renderStaticHtml(<div>{slices.map(({ paragraph, start, end, text }, index) => {
+      let offset = 0;
+      const content = paragraph.children.every(run => run.type === "text")
+        ? paragraph.children.map((run, at) => {
+            const from = Math.max(0, start - offset);
+            const to = Math.min(run.text.length, end - offset);
+            offset += run.text.length;
+            if (to <= from) return null;
+            const value = run.text.slice(from, to);
+            const style = runStyleToCss(run.style, "light");
+            return run.link
+              ? <a key={at} href={run.link} style={style}>{value}</a>
+              : <span key={at} style={style}>{value}</span>;
+          })
+        : text;
+      return <p key={index} style={{ whiteSpace: "pre-wrap" }}>{content}</p>;
+    })}</div>);
+    event.clipboardData.setData("text/html", html);
+    event.preventDefault();
+  };
+
   // Intent capture for the beforeinput-driven hosts (body paragraph hosts and
   // table-cell hosts without nested tables). Cancelable input events are
   // preventDefault-ed and converted into offset-based model commits; the
@@ -52179,6 +52094,20 @@ export function DocxEditorViewer({
       if (!targetElement) {
         return;
       }
+      const wrapped = activeWrappedParagraphSessionRef.current;
+      if (event.inputType === "insertParagraph" && wrapped &&
+          targetElement instanceof HTMLTextAreaElement &&
+          targetElement === wrappedParagraphTextareaRef.current) {
+        if (splitWrappedParagraph(
+          wrapped.location, wrapped.text,
+          textareaOffsetToSourceOffset(wrapped.text, targetElement.selectionStart),
+          textareaOffsetToSourceOffset(wrapped.text, targetElement.selectionEnd)
+        )) {
+          event.preventDefault();
+          cancelPendingPointerSelectionReconcile();
+        }
+        return;
+      }
       if (
         targetElement.closest("textarea, input, [data-docx-textbox-editor='true']") ||
         targetElement.closest("[data-docx-header-footer-region]")
@@ -52192,6 +52121,17 @@ export function DocxEditorViewer({
         dataTransferText: event.dataTransfer?.getData("text/plain"),
       });
       if (!intent) {
+        return;
+      }
+
+      const replacement = intent.kind === "insertParagraph" ? PARAGRAPH_BREAK
+        : intent.kind === "insertLineBreak" ? "\n"
+        : intent.kind === "insertText" || intent.kind === "replaceText" ? intent.text
+        : intent.kind === "deleteContent" || intent.kind === "deleteRange" ? "" : undefined;
+      if (replacement !== undefined &&
+          replaceViewerSelection(replacement, targetElement !== viewerRootRef.current)) {
+        event.preventDefault();
+        cancelPendingPointerSelectionReconcile();
         return;
       }
 
@@ -52625,20 +52565,21 @@ export function DocxEditorViewer({
         }
       }
 
-      // Enter inside a table cell inserts an in-paragraph line break, matching
-      // the keydown handler's plain-Enter behavior for cells.
-      const effectiveIntent: typeof intent =
-        intent.kind === "insertParagraph"
-          ? { kind: "insertLineBreak" }
-          : intent;
+      if (intent.kind === "insertParagraph") {
+        const offsets = resolveTargetRangeOffsets(paragraphElement) ?? selectionOffsets;
+        editingIntentContinuationRef.current = undefined;
+        const split = editor.splitParagraphAtSelection(currentText, offsets.start, offsets.end, cellLocation);
+        if (split) focusParagraphLocationAtOffset({ ...cellLocation, paragraphIndex: split.paragraphIndex }, split.caretOffset);
+        return;
+      }
 
       const rangeOffsets =
         !continuationActive &&
-        (effectiveIntent.kind === "insertText" ||
-          effectiveIntent.kind === "replaceText" ||
-          effectiveIntent.kind === "insertLineBreak" ||
-          effectiveIntent.kind === "deleteContent" ||
-          effectiveIntent.kind === "deleteRange")
+        (intent.kind === "insertText" ||
+          intent.kind === "replaceText" ||
+          intent.kind === "insertLineBreak" ||
+          intent.kind === "deleteContent" ||
+          intent.kind === "deleteRange")
           ? resolveTargetRangeOffsets(paragraphElement) ?? selectionOffsets
           : selectionOffsets;
 
@@ -52646,11 +52587,11 @@ export function DocxEditorViewer({
         currentText,
         rangeOffsets.start,
         rangeOffsets.end,
-        effectiveIntent
+        intent
       );
       if (!applied) {
         if (
-          effectiveIntent.kind === "deleteContent" &&
+          intent.kind === "deleteContent" &&
           rangeOffsets.start === rangeOffsets.end
         ) {
           const paragraphTexts = cellParagraphNodes.map(
@@ -52660,9 +52601,9 @@ export function DocxEditorViewer({
                 : paragraphText(cellParagraph)
           );
           const mergeBoundaryIndex =
-            effectiveIntent.direction === "backward" && rangeOffsets.start === 0
+            intent.direction === "backward" && rangeOffsets.start === 0
               ? paragraphIndex
-              : effectiveIntent.direction === "forward" &&
+              : intent.direction === "forward" &&
                 rangeOffsets.start >= currentText.length
               ? paragraphIndex + 1
               : undefined;
@@ -52689,7 +52630,7 @@ export function DocxEditorViewer({
         return;
       }
 
-      const coalesceClass = editingIntentCoalesceClass(effectiveIntent);
+      const coalesceClass = editingIntentCoalesceClass(intent);
       editor.commitParagraphTextAtRange(
         cellLocation,
         applied.text,
@@ -52715,6 +52656,9 @@ export function DocxEditorViewer({
       cancelPendingPointerSelectionReconcile,
       editor,
       focusParagraphAtOffset,
+      focusParagraphLocationAtOffset,
+      splitWrappedParagraph,
+      replaceViewerSelection,
       isReadOnly,
       schedulePaginationMeasurementResume,
       selectionOffsetsWithinElement,
@@ -55670,10 +55614,6 @@ export function DocxEditorViewer({
       lineIndex: number
     ): React.ReactNode => {
       const fragmentLineHeightPx = fragment.lineHeightPx ?? lineHeightPx;
-      const fragmentFont = (fragment.strutFont ?? fragment.font)?.replace(
-        /(\d+(?:\.\d+)?)px(?=\s)/,
-        `$1px/${fragmentLineHeightPx}px`
-      );
       const textPiecesKey = `${fragment.startOffset}|${fragment.endOffset}|${fragment.discretionaryHyphenOffset ?? ""}|${fragment.horizontalScale ?? 1}|${fragment.strutFont ?? fragment.font ?? layout.font}|${baseTextStyle?.fontSizePt ?? ""}`;
       const cachedPieces = canReuseTextPieces
         ? wrappedTextPiecesBySource.get(source)
@@ -55913,9 +55853,7 @@ export function DocxEditorViewer({
                 layout.lines[lineIndex]?.ascent ??
                 0),
             display: "inline-block",
-            ...(fragmentFont
-              ? { font: fragmentFont }
-              : { lineHeight: `${fragmentLineHeightPx}px` }),
+            ...fragmentFontStyle(fragment.strutFont ?? fragment.font, fragmentLineHeightPx),
             fontKerning: fragment.fontKerning,
             fontFeatureSettings: fragment.fontFeatureSettings,
             whiteSpace: "pre",
@@ -56183,13 +56121,7 @@ export function DocxEditorViewer({
             return;
           }
 
-          wrappedParagraphPendingSelectionRef.current = undefined;
-          if (activeWrappedParagraphSessionRef.current) {
-            // Remove the editing surface before attaching the selection to its text.
-            flushSync(() => setActiveWrappedParagraphSession(undefined));
-          }
-          viewerRootRef.current?.focus({ preventScroll: true });
-          setSelectionFromDocxBoundaries(dragState.anchorBoundary, endBoundary);
+          selectRangeFromWrappedParagraph(dragState.anchorBoundary, endBoundary);
         }}
         onPointerUp={(event) => {
           if (
@@ -56386,6 +56318,7 @@ export function DocxEditorViewer({
               }}
               onChange={(event) => {
                 cancelPendingPointerSelectionReconcile();
+                const before = wrappedParagraphInputHintRef.current;
                 const edit = wrappedTextareaEdit(event.currentTarget);
                 wrappedParagraphInputHintRef.current = undefined;
                 const nextText = edit.source;
@@ -56410,7 +56343,21 @@ export function DocxEditorViewer({
                 editor.beginSelectionSession("keyboard", {
                   settleAfterMs: 220,
                 });
-                commitWrappedParagraphTextAtLocation(location, nextText);
+                const intentClass = nativeInputEvent?.inputType === "insertText" ? "insert"
+                  : nativeInputEvent?.inputType === "deleteContentBackward" || nativeInputEvent?.inputType === "deleteContentForward" ? "delete"
+                  : undefined;
+                const table = location.kind === "table-cell" ? editor.model.nodes[location.tableIndex] : undefined;
+                const hasDirectParagraphs = location.kind === "paragraph" ||
+                  (table?.type === "table" && table.rows[location.rowIndex]?.cells[location.cellIndex]?.nodes.every(isParagraphCellContentNode));
+                if (hasDirectParagraphs && before?.locationKey === locationKey && intentClass && before.hint.start === before.hint.end) {
+                  editor.suppressNextDomSelectionRestore();
+                  editor.commitParagraphTextAtRange(location, nextText, { start: nextStart, end: nextEnd }, {
+                    insertionOffset: textareaOffsetToSourceOffset(before.source, before.hint.start),
+                    coalesceKey: `${locationKey}:${intentClass}`,
+                  });
+                } else {
+                  commitWrappedParagraphTextAtLocation(location, nextText);
+                }
                 syncWrappedParagraphRange(location, nextStart, nextEnd, {
                   textOverride: nextText,
                   textLength: nextText.length,
@@ -56498,14 +56445,8 @@ export function DocxEditorViewer({
                         offset: paragraphText(lastParagraph).length,
                       },
                     };
-                    setActiveWrappedParagraphSession(undefined);
                     clearTableCellSelection();
-                    viewerRootRef.current?.focus({ preventScroll: true });
-                    editor.setActiveTextRange(range);
-                    window.requestAnimationFrame(() => {
-                      setSelectionFromDocxBoundaries(range.start, range.end);
-                      editor.setActiveTextRange(range);
-                    });
+                    selectRangeFromWrappedParagraph(range.start, range.end);
                   }
                   return;
                 }
@@ -56514,16 +56455,21 @@ export function DocxEditorViewer({
                 });
                 const textarea = event.currentTarget;
                 const currentText = wrappedTextareaEdit(textarea).source;
-                const nextParagraph = getParagraphAtLocation(
-                  editor.model,
-                  location
-                ).paragraph;
                 const selectionStart = textareaOffsetToSourceOffset(
                   currentText, textarea.selectionStart
                 );
                 const selectionEnd = textareaOffsetToSourceOffset(
                   currentText, textarea.selectionEnd
                 );
+                if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey &&
+                    splitWrappedParagraph(location, currentText, selectionStart, selectionEnd)) {
+                  event.preventDefault();
+                  return;
+                }
+                const nextParagraph = getParagraphAtLocation(
+                  editor.model,
+                  location
+                ).paragraph;
                 wrappedParagraphInputHintRef.current = {
                   locationKey,
                   source: currentText,
@@ -56567,11 +56513,6 @@ export function DocxEditorViewer({
                   selectionEnd,
                   { affinity: activeSession?.caretAffinity ?? "downstream" }
                 );
-                const isPlainEnterKey =
-                  event.key === "Enter" &&
-                  !event.metaKey &&
-                  !event.ctrlKey &&
-                  !event.altKey;
                 const isListParagraph =
                   location.kind === "paragraph" && nextParagraph
                     ? paragraphIsList(nextParagraph, currentText)
@@ -56671,10 +56612,7 @@ export function DocxEditorViewer({
                         location: cloneTextRangeLocation(target),
                         offset: backwards ? paragraphText(targetParagraph).length : 0,
                       };
-                      setActiveWrappedParagraphSession(undefined);
-                      viewerRootRef.current?.focus({ preventScroll: true });
-                      editor.setActiveTextRange(normalizeTextRange({ start: anchor, end: focus }));
-                      window.requestAnimationFrame(() => setSelectionFromDocxBoundaries(anchor, focus));
+                      selectRangeFromWrappedParagraph(anchor, focus);
                       return;
                     }
                   }
@@ -56848,7 +56786,6 @@ export function DocxEditorViewer({
                             affinity: "downstream" as const,
                           };
                       const targetOffset = targetCaret.offset;
-                      setActiveWrappedParagraphSession(undefined);
                       if (event.shiftKey) {
                         const anchor: DocxTextRangeBoundary = {
                           location: cloneTextRangeLocation(location),
@@ -56858,10 +56795,9 @@ export function DocxEditorViewer({
                           location: cloneTextRangeLocation(target),
                           offset: targetOffset,
                         };
-                        viewerRootRef.current?.focus({ preventScroll: true });
-                        editor.setActiveTextRange(normalizeTextRange({ start: anchor, end: focus }));
-                        window.requestAnimationFrame(() => setSelectionFromDocxBoundaries(anchor, focus));
+                        selectRangeFromWrappedParagraph(anchor, focus);
                       } else if (targetSurface?.element.isConnected) {
+                        setActiveWrappedParagraphSession(undefined);
                         focusWrappedParagraphRange(
                           target,
                           targetOffset,
@@ -56870,6 +56806,7 @@ export function DocxEditorViewer({
                           targetCaret.affinity
                         );
                       } else {
+                        setActiveWrappedParagraphSession(undefined);
                         const sourceSurface = textarea.closest<HTMLElement>(
                           "[data-docx-wrapped-paragraph-root='true']"
                         );
@@ -57003,52 +56940,6 @@ export function DocxEditorViewer({
                   return;
                 }
 
-                if (
-                  isPlainEnterKey &&
-                  !event.shiftKey &&
-                  location.kind === "paragraph" &&
-                  isListParagraph
-                ) {
-                  event.preventDefault();
-                  const inserted = editor.insertListItemAfterSelection(
-                    currentText,
-                    selectionStart,
-                    selectionEnd,
-                    location
-                  );
-                  if (inserted) {
-                    setActiveWrappedParagraphSession(undefined);
-                    focusParagraphAtOffset(
-                      inserted.paragraphIndex,
-                      inserted.caretOffset
-                    );
-                  }
-                  return;
-                }
-
-                if (
-                  isPlainEnterKey &&
-                  !event.shiftKey &&
-                  !isListParagraph
-                ) {
-                  event.preventDefault();
-                  const split = editor.splitParagraphAtSelection(
-                    currentText,
-                    selectionStart,
-                    selectionEnd,
-                    location
-                  );
-                  if (split) {
-                    setActiveWrappedParagraphSession(undefined);
-                    focusParagraphLocationAtOffset(
-                      location.kind === "paragraph"
-                        ? { ...location, nodeIndex: split.paragraphIndex }
-                        : { ...location, paragraphIndex: split.paragraphIndex },
-                      split.caretOffset
-                    );
-                  }
-                  return;
-                }
               }}
               onBlur={(event) => {
                 if (compositionActiveRef.current) {
@@ -62058,7 +61949,7 @@ export function DocxEditorViewer({
               return;
             }
 
-            const replaced = replaceExpandedSelectionWithText(pastedText);
+            const replaced = replaceViewerSelection(pastedText);
             if (!replaced) {
               return;
             }
@@ -62102,7 +61993,7 @@ export function DocxEditorViewer({
               !event.ctrlKey &&
               !event.altKey;
             if (isPlainTextInsertKey) {
-              const replaced = replaceExpandedSelectionWithText(event.key);
+              const replaced = replaceViewerSelection(event.key);
               if (replaced) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -62115,8 +62006,8 @@ export function DocxEditorViewer({
               !event.metaKey &&
               !event.ctrlKey &&
               !event.altKey;
-            if (isPlainEnterKey && event.shiftKey) {
-              const replaced = replaceExpandedSelectionWithText("\n");
+            if (isPlainEnterKey) {
+              const replaced = replaceViewerSelection(event.shiftKey ? "\n" : PARAGRAPH_BREAK, !event.shiftKey);
               if (replaced) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -64498,7 +64389,7 @@ export function DocxEditorViewer({
                                     }
 
                                     const replaced =
-                                      replaceExpandedSelectionWithText(
+                                      replaceViewerSelection(
                                         pastedText
                                       );
                                     if (!replaced) {
@@ -64644,7 +64535,7 @@ export function DocxEditorViewer({
                                       !event.altKey;
                                     if (isPlainTextInsertKey) {
                                       const replaced =
-                                        replaceExpandedSelectionWithText(
+                                        replaceViewerSelection(
                                           event.key
                                         );
                                       if (replaced) {
@@ -64664,7 +64555,7 @@ export function DocxEditorViewer({
                                       !event.altKey
                                     ) {
                                       const replaced =
-                                        replaceExpandedSelectionWithText("\n");
+                                        replaceViewerSelection(event.shiftKey || cellUsesLegacyDraftEditing ? "\n" : PARAGRAPH_BREAK);
                                       if (replaced) {
                                         event.preventDefault();
                                         event.stopPropagation();
@@ -64710,6 +64601,18 @@ export function DocxEditorViewer({
                                       !event.metaKey &&
                                       !event.ctrlKey &&
                                       !event.altKey;
+                                    if (isPlainEnterKey && !event.shiftKey && !cellUsesLegacyDraftEditing) {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      editingIntentContinuationRef.current = undefined;
+                                      const start = selectionOffsets?.start ?? currentText.length;
+                                      const split = editor.splitParagraphAtSelection(
+                                        currentText, start, selectionOffsets?.end ?? start,
+                                        { kind: "table-cell", tableIndex: nodeIndex, rowIndex, cellIndex, paragraphIndex: activeParagraphIndex }
+                                      );
+                                      if (split) focusTableCellParagraphAtOffset(cellDraftKey, split.paragraphIndex, split.caretOffset);
+                                      return;
+                                    }
                                     if (isPlainEnterKey && !isListParagraph) {
                                       event.preventDefault();
                                       event.stopPropagation();
@@ -66602,6 +66505,9 @@ export function DocxEditorViewer({
       onPointerUp={flushActiveRangeFromSelection}
       onKeyUp={onViewerKeyUp}
       onKeyDownCapture={onViewerKeyDown}
+      onPasteCapture={handleViewerPaste}
+      onCopy={handleViewerCopyOrCut}
+      onCut={handleViewerCopyOrCut}
       onContextMenu={onViewerContextMenu}
     >
       {hideDocumentUntilPaginationSettled ? (
