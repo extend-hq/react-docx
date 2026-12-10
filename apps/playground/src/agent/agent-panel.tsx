@@ -72,12 +72,9 @@ import { Markdown } from "./markdown";
 import {
   PROVIDERS,
   harnessInfo,
-  loadKeys,
   loadSettings,
   modelConfig,
   modelLabel,
-  rememberKeys,
-  saveKey,
   saveSettings,
   type AgentKeys,
   type AgentSettings,
@@ -727,8 +724,8 @@ function EmptyState({
       ) : (
         <div className="flex w-full max-w-80 flex-col items-center gap-3 rounded-xl border bg-background px-4 py-4 shadow-xs/5">
           <p className="text-pretty text-[13px] text-muted-foreground leading-relaxed">
-            Bring your own key: pick a harness and a model, and paste in your{" "}
-            {providerLabel} API key. It stays in this browser.
+            Pick a harness and a model, then enter your{" "}
+            {providerLabel} API key for this page session.
           </p>
           <Button className={BRAND_BUTTON} onClick={onOpenSettings} size="sm">
             Set up a model
@@ -911,6 +908,8 @@ function HeaderButton({
 }
 
 export interface AgentPanelProps {
+  keys: AgentKeys;
+  onKeyChange(provider: AgentProviderId, key: string): void;
   /** The editor's document, as the assistant's tools reach it. */
   store: DocxDocumentStore;
   /** The element the document is drawn in, for pointing at blocks. */
@@ -925,6 +924,8 @@ export interface AgentPanelProps {
  * model the user picks, with their own key.
  */
 export const AgentPanel = React.memo(function AgentPanel({
+  keys,
+  onKeyChange,
   store,
   viewerRootRef,
   readOnly,
@@ -933,7 +934,6 @@ export const AgentPanel = React.memo(function AgentPanel({
   const chat = agentChatFor(store);
   const state = useAgentChatState(chat);
   const [settings, setSettings] = React.useState<AgentSettings>(loadSettings);
-  const [keys, setKeys] = React.useState<AgentKeys>(loadKeys);
   const [view, setView] = React.useState<"chat" | "settings">("chat");
 
   const config = React.useMemo(
@@ -945,15 +945,8 @@ export const AgentPanel = React.memo(function AgentPanel({
   const modelName = modelLabel(settings.provider, config.model);
 
   const changeSettings = (next: AgentSettings): void => {
-    if (next.rememberKeys !== settings.rememberKeys) {
-      rememberKeys(keys, next.rememberKeys);
-    }
     setSettings(next);
     saveSettings(next);
-  };
-  const changeKey = (id: AgentProviderId, key: string): void => {
-    setKeys((current) => ({ ...current, [id]: key }));
-    saveKey(id, key, settings.rememberKeys);
   };
 
   const openSettings = React.useCallback(() => setView("settings"), []);
@@ -1056,7 +1049,7 @@ export const AgentPanel = React.memo(function AgentPanel({
         <AgentSettingsView
           keys={keys}
           onDone={() => setView("chat")}
-          onKeyChange={changeKey}
+          onKeyChange={onKeyChange}
           onSettingsChange={changeSettings}
           settings={settings}
         />

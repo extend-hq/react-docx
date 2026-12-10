@@ -257,9 +257,8 @@ export function AgentSettingsView({
         <Section
           hint={
             <>
-              Kept in this browser and sent only to{" "}
-              {baseURL.trim() ? "the address below" : provider.label}, straight
-              from this page. Use a key you can revoke.{" "}
+              Cleared when you refresh or close this page. Sent directly to{" "}
+              {baseURL.trim() ? "the address below" : provider.label}. Use a key you can revoke.{" "}
               <a
                 className="inline-flex items-center gap-0.5 text-foreground underline underline-offset-3 hover:no-underline"
                 href={provider.keysUrl}
@@ -301,26 +300,16 @@ export function AgentSettingsView({
               {showKey ? <HugeiconsIcon icon={ViewOffIcon} aria-hidden="true" /> : <HugeiconsIcon icon={ViewIcon} aria-hidden="true" />}
             </Button>
           </div>
-          <div className="flex items-center justify-between gap-3">
-            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
-              <Switch
-                checked={settings.rememberKeys}
-                className="data-checked:bg-brand"
-                onCheckedChange={(checked) => change({ rememberKeys: checked })}
-              />
-              Remember on this device
-            </label>
-            {key ? (
-              <Button
-                className="text-muted-foreground"
-                onClick={() => onKeyChange(settings.provider, "")}
-                size="xs"
-                variant="ghost"
-              >
-                Forget key
-              </Button>
-            ) : null}
-          </div>
+          {key ? (
+            <Button
+              className="self-end text-muted-foreground"
+              onClick={() => onKeyChange(settings.provider, "")}
+              size="xs"
+              variant="ghost"
+            >
+              Clear key
+            </Button>
+          ) : null}
         </Section>
 
         <section className="flex flex-col gap-4">

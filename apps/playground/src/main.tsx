@@ -3,8 +3,11 @@ import { Analytics } from "@vercel/analytics/react";
 import { ThemeProvider } from "next-themes";
 import { createRoot } from "react-dom/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { clearLegacyAgentKeys } from "./agent/settings";
 import { App } from "./App";
 import "./index.css";
+
+clearLegacyAgentKeys();
 
 // StrictMode double-invokes render work in dev, which skews editor perf
 // profiling; opt back in with ?strict=1 or VITE_STRICT_MODE=1.

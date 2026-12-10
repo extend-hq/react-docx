@@ -46,6 +46,37 @@ function smokeDocx(): Buffer {
   );
 }
 
+test("keeps an agent key across panel toggles and forgets it on reload", async ({ page }) => {
+  await page.addInitScript(() => {
+    const key = "react-docx-playground.agent.key.anthropic";
+    localStorage.setItem(key, "previous-local-key");
+    sessionStorage.setItem(key, "previous-session-key");
+  });
+  await page.goto("/");
+  const openSettings = async () => {
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+  };
+  const keyInput = page.getByLabel("Anthropic API key", { exact: true });
+  await openSettings();
+  await expect(keyInput).toHaveValue("");
+  await expect(page.getByRole("switch", { name: /remember/i })).toHaveCount(0);
+  await keyInput.fill("temporary-playground-key");
+  await page.getByRole("button", { name: "Close agent" }).click();
+  await openSettings();
+  await expect(keyInput).toHaveValue("temporary-playground-key");
+  const storedValues = await page.evaluate(() => [
+    ...Object.values(localStorage),
+    ...Object.values(sessionStorage),
+  ]);
+  for (const key of ["previous-local-key", "previous-session-key", "temporary-playground-key"]) {
+    expect(JSON.stringify(storedValues)).not.toContain(key);
+  }
+  await page.reload();
+  await openSettings();
+  await expect(keyInput).toHaveValue("");
+});
+
 test("reveals a buffered paragraph on the page with a fading foreground", async ({ page }) => {
   const server = await startMockLlmServer({ chunkDelayMs: 0 });
   try {
@@ -55,7 +86,6 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
         harness: "ai-sdk", provider: "google", models: { google: "gemini-4-neon" },
         baseURLs: { google: url + "/v1beta" }, streamEdits: true,
       }));
-      sessionStorage.setItem("react-docx-playground.agent.key.google", "mock-key");
     }, server.url);
     await page.goto("/");
     await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
@@ -65,6 +95,9 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
     const anchor = "Fidelity smoke page one";
     await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: anchor }).first()).toBeVisible();
     await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByLabel("Google Gemini API key", { exact: true }).fill("mock-key");
+    await page.getByRole("button", { name: "Back to the conversation" }).click();
     const text = "New words appear one at a time while the document is being edited.";
     await page.getByRole("textbox", { name: "Message the assistant" }).fill(`insert "${text}" after "${anchor}"`);
     const [result] = await Promise.all([

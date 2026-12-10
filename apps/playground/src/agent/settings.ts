@@ -8,8 +8,8 @@ import type {
 /**
  * What the user chooses in the assistant's settings, and where it is kept.
  *
- * The playground has no server of its own, so the key the user pastes stays
- * in their browser and requests go straight from the page to the provider.
+ * The playground has no server of its own, so requests go straight from the page
+ * to the configured provider.
  */
 
 export interface HarnessInfo {
@@ -119,8 +119,6 @@ export interface AgentSettings {
    * Responses at OpenAI's own, Chat Completions at a custom one.
    */
   openaiApi: "auto" | AgentOpenAIApi;
-  /** Keep keys after the browser is closed. Otherwise only for this tab. */
-  rememberKeys: boolean;
   /** Show paragraphs in the document while the assistant is writing them. */
   streamEdits: boolean;
   /**
@@ -140,13 +138,12 @@ export const DEFAULT_SETTINGS: AgentSettings = {
   },
   baseURLs: { anthropic: "", openai: "", google: "" },
   openaiApi: "auto",
-  rememberKeys: false,
   streamEdits: true,
   followEdits: false,
 };
 
 const SETTINGS_KEY = "react-docx-playground.agent.settings";
-const KEY_PREFIX = "react-docx-playground.agent.key.";
+const LEGACY_KEY_PREFIX = "react-docx-playground.agent.key.";
 
 function storage(kind: "local" | "session"): Storage | undefined {
   try {
@@ -215,13 +212,11 @@ export function loadSettings(): AgentSettings {
       stored.openaiApi === "responses" || stored.openaiApi === "chat"
         ? stored.openaiApi
         : "auto",
-    rememberKeys: stored.rememberKeys === true,
     streamEdits: stored.streamEdits !== false,
     followEdits: stored.followEdits === true,
   });
 }
 
-/** Saves everything except the keys, which are kept apart. */
 export function saveSettings(settings: AgentSettings): void {
   try {
     storage("local")?.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -232,51 +227,16 @@ export function saveSettings(settings: AgentSettings): void {
 
 export type AgentKeys = Record<AgentProviderId, string>;
 
-export function loadKeys(): AgentKeys {
-  const keys: AgentKeys = { anthropic: "", openai: "", google: "" };
-  for (const provider of PROVIDER_IDS) {
+export function clearLegacyAgentKeys(): void {
+  for (const kind of ["local", "session"] as const) {
+    const store = storage(kind);
     try {
-      keys[provider] =
-        storage("session")?.getItem(KEY_PREFIX + provider) ??
-        storage("local")?.getItem(KEY_PREFIX + provider) ??
-        "";
+      for (const provider of PROVIDER_IDS) {
+        store?.removeItem(LEGACY_KEY_PREFIX + provider);
+      }
     } catch {
-      keys[provider] = "";
+      // The other storage area may still be available.
     }
-  }
-  return keys;
-}
-
-/**
- * Keeps a key in this browser: for this tab only, or until it is forgotten
- * when `remember` is set. An empty key forgets it in both places.
- */
-export function saveKey(
-  provider: AgentProviderId,
-  key: string,
-  remember: boolean
-): void {
-  const name = KEY_PREFIX + provider;
-  try {
-    if (key) {
-      storage("session")?.setItem(name, key);
-    } else {
-      storage("session")?.removeItem(name);
-    }
-    if (key && remember) {
-      storage("local")?.setItem(name, key);
-    } else {
-      storage("local")?.removeItem(name);
-    }
-  } catch {
-    // Nothing to do: the key stays in memory for this page.
-  }
-}
-
-/** Applies a change of "remember keys" to the keys already held. */
-export function rememberKeys(keys: AgentKeys, remember: boolean): void {
-  for (const provider of PROVIDER_IDS) {
-    saveKey(provider, keys[provider], remember);
   }
 }
 

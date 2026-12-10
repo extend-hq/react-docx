@@ -4,13 +4,11 @@ import {
   HARNESSES,
   PROVIDERS,
   PROVIDER_IDS,
-  loadKeys,
+  clearLegacyAgentKeys,
   loadSettings,
   modelConfig,
   modelLabel,
   normalizeSettings,
-  rememberKeys,
-  saveKey,
   saveSettings,
   type AgentSettings,
 } from "../../apps/playground/src/agent/settings";
@@ -82,18 +80,11 @@ describe("the assistant's settings", () => {
       models: { anthropic: "a-model", openai: "o-model", google: "g-model" },
       baseURLs: { anthropic: "", openai: "http://localhost:1/v1", google: "" },
       openaiApi: "responses",
-      rememberKeys: true,
       streamEdits: false,
       followEdits: true,
     };
     saveSettings(chosen);
     expect(loadSettings()).toEqual(chosen);
-  });
-
-  it("does not put a key in with the settings", () => {
-    saveKey("openai", "sk-secret", true);
-    saveSettings({ ...DEFAULT_SETTINGS, rememberKeys: true });
-    expect(local.getItem(SETTINGS_KEY)).not.toContain("sk-secret");
   });
 
   it("fills in what a stored copy lacks or has wrong", () => {
@@ -122,9 +113,8 @@ describe("the assistant's settings", () => {
   it("works where the browser gives no storage at all", () => {
     delete (globalThis as { window?: unknown }).window;
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
-    expect(loadKeys()).toEqual({ anthropic: "", openai: "", google: "" });
+    expect(clearLegacyAgentKeys).not.toThrow();
     expect(() => saveSettings(DEFAULT_SETTINGS)).not.toThrow();
-    expect(() => saveKey("anthropic", "a-key", true)).not.toThrow();
   });
 
   it("moves to a provider the chosen harness can talk to", () => {
@@ -206,38 +196,17 @@ describe("what a harness is given", () => {
   });
 });
 
-describe("the keys", () => {
-  it("stay in the tab unless they are to be remembered", () => {
-    saveKey("anthropic", "tab-only", false);
-    expect(session.getItem(`${KEY_PREFIX}anthropic`)).toBe("tab-only");
-    expect(local.getItem(`${KEY_PREFIX}anthropic`)).toBeNull();
-    expect(loadKeys().anthropic).toBe("tab-only");
-
-    saveKey("openai", "kept", true);
-    expect(local.getItem(`${KEY_PREFIX}openai`)).toBe("kept");
-    // A new tab has no session storage of its own yet.
-    session.clear();
-    expect(loadKeys()).toEqual({ anthropic: "", openai: "kept", google: "" });
-  });
-
-  it("are gone from both places once forgotten", () => {
-    saveKey("google", "a-key", true);
-    saveKey("google", "", true);
-    expect(session.getItem(`${KEY_PREFIX}google`)).toBeNull();
-    expect(local.getItem(`${KEY_PREFIX}google`)).toBeNull();
-    expect(loadKeys().google).toBe("");
-  });
-
-  it("follow a change of mind about remembering them", () => {
-    const keys = { anthropic: "a-key", openai: "", google: "g-key" };
-    rememberKeys(keys, true);
-    expect(local.getItem(`${KEY_PREFIX}anthropic`)).toBe("a-key");
-    expect(local.getItem(`${KEY_PREFIX}google`)).toBe("g-key");
-    expect(local.getItem(`${KEY_PREFIX}openai`)).toBeNull();
-
-    rememberKeys(keys, false);
-    expect(local.getItem(`${KEY_PREFIX}anthropic`)).toBeNull();
-    expect(local.getItem(`${KEY_PREFIX}google`)).toBeNull();
-    expect(session.getItem(`${KEY_PREFIX}anthropic`)).toBe("a-key");
+describe("legacy key cleanup", () => {
+  it("removes every previously saved provider key and preserves unrelated entries", () => {
+    for (const area of [local, session]) {
+      area.setItem("theme", "dark");
+      for (const provider of PROVIDER_IDS) {
+        area.setItem(KEY_PREFIX + provider, "old-key");
+      }
+    }
+    clearLegacyAgentKeys();
+    for (const area of [local, session]) {
+      expect([...area.entries]).toEqual([["theme", "dark"]]);
+    }
   });
 });

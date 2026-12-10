@@ -95,6 +95,7 @@ import {
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useTheme } from "next-themes";
 
+import type { AgentKeys } from "@/agent/settings";
 import { AgentPanel } from "@/agent/agent-panel";
 import { agentChatFor } from "@/agent/use-agent-chat";
 import { createStreamPaint } from "@/agent/stream-paint";
@@ -1915,6 +1916,14 @@ function PlaygroundApp(): React.JSX.Element {
   });
   useDocxAgentDevHooks(editor);
   const agentStore = getDocxEditorStore(editor);
+  const [agentKeys, setAgentKeys] = React.useState<AgentKeys>({
+    anthropic: "",
+    openai: "",
+    google: "",
+  });
+  const changeAgentKey = React.useCallback((provider: keyof AgentKeys, key: string) => {
+    setAgentKeys(current => ({ ...current, [provider]: key }));
+  }, []);
   const [showAgent, setShowAgent] = React.useState(false);
   const closeAgent = React.useCallback(() => setShowAgent(false), []);
   const [showBlocks, setShowBlocks] = React.useState(false);
@@ -3859,6 +3868,8 @@ function PlaygroundApp(): React.JSX.Element {
         ) : null}
         {showAgent ? (
           <AgentPanel
+            keys={agentKeys}
+            onKeyChange={changeAgentKey}
             store={agentStore}
             viewerRootRef={blockViewerRootRef}
             readOnly={isReadOnly}
