@@ -1,3 +1,4 @@
+import { editParagraphSourceText } from "./source-text";
 import { decodeXmlText, directChildElements, escapeXmlText, scanBalancedXml, setXmlAttribute } from "./xml";
 import type {
   DocModel,
@@ -478,6 +479,17 @@ function updatedParagraphNodeText(
   };
   paragraph.sourceTextPatch = sourceTextPatchForUpdate(source, paragraph);
   if (!paragraph.sourceTextPatch) {
+    // Without its original markup the paragraph is written out afresh, and
+    // everything the document model does not hold is gone from the file:
+    // bookmarks, comment anchors, a page or section break. The text is changed
+    // inside that markup first, wherever that can be done.
+    const kept = editParagraphSourceText(
+      source,
+      paragraph.children,
+      text,
+      options?.insertedStyle
+    );
+    if (kept) return kept;
     paragraph.sourceXml = undefined;
   }
   return paragraph;
@@ -531,6 +543,57 @@ function retainTableSourceTextPatch(
           index === existingIndex ? nextPatch : patch
         );
   return true;
+}
+
+/**
+ * A paragraph whose text was changed inside its own markup is written into the
+ * table's markup in place of what stood there, so that the table is still
+ * saved as the file had it. The table's markup is what gets saved while the
+ * table has one, so it must not be left holding the old paragraph.
+ */
+function retainTableSourceEdit(
+  table: TableNode,
+  sourceParagraph: ParagraphNode,
+  paragraph: ParagraphNode
+): boolean {
+  const tableSourceXml = table.sourceXml;
+  const before = sourceParagraph.sourceXml;
+  const after = paragraph.sourceXml;
+  if (
+    !tableSourceXml ||
+    !before ||
+    !after ||
+    paragraph.sourceTextPatch ||
+    exactSubstringOccurrenceCount(tableSourceXml, before) !== 1 ||
+    // The new markup must not read like another paragraph of the table: a
+    // later edit, or a patch held for that paragraph, could not tell the two
+    // apart.
+    exactSubstringOccurrenceCount(tableSourceXml, after) !== 0
+  ) {
+    return false;
+  }
+  const at = tableSourceXml.indexOf(before);
+  table.sourceXml =
+    tableSourceXml.slice(0, at) +
+    after +
+    tableSourceXml.slice(at + before.length);
+  // A patch held for the old markup is part of the new markup now.
+  const patches = table.sourceTextPatches?.filter(
+    (patch) => patch.sourceParagraphXml !== before
+  );
+  table.sourceTextPatches = patches?.length ? patches : undefined;
+  return true;
+}
+
+function retainTableSource(
+  table: TableNode,
+  sourceParagraph: ParagraphNode,
+  paragraph: ParagraphNode
+): boolean {
+  return (
+    retainTableSourceTextPatch(table, sourceParagraph, paragraph) ||
+    retainTableSourceEdit(table, sourceParagraph, paragraph)
+  );
 }
 
 function discardTableSourceXml(table: TableNode): void {
@@ -1373,7 +1436,7 @@ export function updateTableCellText(
     changed = true;
     cell.nodes[nodeIndex] = updatedParagraph;
     retainedEverySourcePatch =
-      retainTableSourceTextPatch(tableNode, paragraph, updatedParagraph) &&
+      retainTableSource(tableNode, paragraph, updatedParagraph) &&
       retainedEverySourcePatch;
   });
 
@@ -1449,9 +1512,7 @@ export function updateTableCellParagraphText(
     options
   );
   cell.nodes[sourceParagraphNodeIndex] = updatedParagraph;
-  if (
-    !retainTableSourceTextPatch(tableNode, sourceParagraph, updatedParagraph)
-  ) {
+  if (!retainTableSource(tableNode, sourceParagraph, updatedParagraph)) {
     discardTableSourceXml(tableNode);
   }
 
@@ -1493,7 +1554,7 @@ export function updateTableCellParagraphTextRecursive(
     options
   );
   const retainSource = (table: TableNode): void => {
-    if (!retainTableSourceTextPatch(table, sourceParagraph, updatedParagraph)) {
+    if (!retainTableSource(table, sourceParagraph, updatedParagraph)) {
       discardTableSourceXml(table);
     }
   };
