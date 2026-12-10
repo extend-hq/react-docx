@@ -1,0 +1,1137 @@
+import {
+  allocateBlockId,
+  type DocModel,
+  type DocNode,
+  type DocumentSection,
+  type HeadingLevel,
+  type ParagraphAlignment,
+  type ParagraphNode,
+  type ParagraphStyle,
+  type TextRunNode,
+  type TextStyle,
+} from "@extend-ai/react-docx-doc-model";
+import {
+  updateParagraphText,
+  updateTableCellParagraphTextRecursive,
+} from "@extend-ai/react-docx-editor-ops";
+import {
+  findDocxBlock,
+  isStaleDocxBlockId,
+  indexDocxBlocks,
+  paragraphAtCellPath,
+  shortDocxBlockId,
+  type DocxBlockEntry,
+  type DocxBlockIndex,
+} from "./blocks";
+import {
+  describeProtectedKinds,
+  openRangeKinds,
+  protectedKindsInParagraph,
+  protectedKindsInTableFrame,
+  withoutAllowed,
+} from "./protect";
+import { anchoredChildren, locateQuote, paragraphText } from "./text";
+import type {
+  DocxBlockId,
+  DocxLossPolicy,
+  DocxNewParagraph,
+  DocxOp,
+  DocxOpError,
+  DocxOpErrorCode,
+  DocxOpResult,
+  DocxProtectedKind,
+  DocxRefusalMode,
+} from "./types";
+
+export interface DocxApplyOpsOptions extends DocxLossPolicy {
+  onRefusal?: DocxRefusalMode;
+}
+
+/** A run of body blocks added or taken away, for remapping a caret. */
+export interface DocxBodyEdit {
+  /** Index in `model.nodes`, as it was just before this edit. */
+  index: number;
+  inserted: number;
+  removed: number;
+}
+
+export type DocxApplyOpsResult =
+  | {
+      ok: true;
+      /** The edited document. The model passed in is never changed. */
+      model: DocModel;
+      /** One entry per edit that was made, in order. */
+      results: DocxOpResult[];
+      touched: DocxBlockId[];
+      rewritten: DocxBlockId[];
+      bodyEdits: DocxBodyEdit[];
+      /** Edits left out under `onRefusal: "skip"`. Otherwise empty. */
+      refused: DocxOpError[];
+    }
+  | { ok: false; error: DocxOpError };
+
+class OpFailure extends Error {
+  constructor(
+    readonly code: DocxOpErrorCode,
+    message: string,
+    readonly detail: { block?: DocxBlockId; protected?: DocxProtectedKind[] } = {}
+  ) {
+    super(message);
+  }
+}
+
+interface Step {
+  model: DocModel;
+  result: Omit<DocxOpResult, "index">;
+  rewritten?: DocxBlockId[];
+  bodyEdit?: DocxBodyEdit;
+}
+
+const OP_NAMES = [
+  "replaceText",
+  "setText",
+  "insertParagraphs",
+  "deleteBlock",
+  "setParagraphStyle",
+] as const;
+const ALIGNMENTS = ["left", "center", "right", "justify"] as const;
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+const MESSAGE_TEXT_LIMIT = 240;
+
+function invalid(message: string): OpFailure {
+  return new OpFailure("invalid_op", message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function quoted(text: string): string {
+  return JSON.stringify(
+    text.length > MESSAGE_TEXT_LIMIT
+      ? `${text.slice(0, MESSAGE_TEXT_LIMIT)}…`
+      : text
+  );
+}
+
+function blockId(
+  source: Record<string, unknown>,
+  key: string,
+  required: true
+): string;
+function blockId(
+  source: Record<string, unknown>,
+  key: string,
+  required: false
+): string | undefined;
+function blockId(
+  source: Record<string, unknown>,
+  key: string,
+  required: boolean
+): string | undefined {
+  const value = source[key];
+  if ((value === undefined || value === null) && !required) {
+    return undefined;
+  }
+  if (typeof value !== "string" || value.length === 0) {
+    throw invalid(
+      `"${key}" must be a block id, copied from a read or find result.`
+    );
+  }
+  return value;
+}
+
+function documentText(source: Record<string, unknown>, key: string): string {
+  const value = source[key];
+  if (typeof value !== "string") {
+    throw invalid(`"${key}" must be a string.`);
+  }
+  const text = value.replace(/\r\n?/g, "\n");
+  if (CONTROL_CHARACTERS.test(text)) {
+    throw invalid(
+      `"${key}" contains control characters, which a document cannot hold.`
+    );
+  }
+  return text;
+}
+
+function headingLevel(value: unknown): HeadingLevel {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > 9
+  ) {
+    throw invalid('"heading" must be a whole number from 1 to 9.');
+  }
+  return value as HeadingLevel;
+}
+
+function alignment(value: unknown): ParagraphAlignment {
+  if (!ALIGNMENTS.includes(value as ParagraphAlignment)) {
+    throw invalid(`"align" must be one of ${ALIGNMENTS.join(", ")}.`);
+  }
+  return value as ParagraphAlignment;
+}
+
+function newParagraphSpec(value: unknown): DocxNewParagraph {
+  if (!isRecord(value)) {
+    throw invalid(
+      'Each entry of "paragraphs" must be an object with a "text" field.'
+    );
+  }
+  return {
+    text: documentText(value, "text"),
+    ...(value.heading === undefined || value.heading === null
+      ? {}
+      : { heading: headingLevel(value.heading) }),
+    ...(value.align === undefined || value.align === null
+      ? {}
+      : { align: alignment(value.align) }),
+  };
+}
+
+/** Checks an op that may have come straight from a model. */
+function parseOp(value: unknown): DocxOp {
+  if (!isRecord(value)) {
+    throw invalid('Each edit must be an object with an "op" field.');
+  }
+  switch (value.op) {
+    case "replaceText": {
+      const find = documentText(value, "find");
+      if (!find) {
+        throw invalid(
+          '"find" must quote the text to replace. To fill an empty paragraph use setText.'
+        );
+      }
+      const occurrence = value.occurrence;
+      if (
+        occurrence !== undefined &&
+        occurrence !== null &&
+        (typeof occurrence !== "number" ||
+          !Number.isInteger(occurrence) ||
+          occurrence < 1)
+      ) {
+        throw invalid('"occurrence" must be a whole number, starting at 1.');
+      }
+      return {
+        op: "replaceText",
+        block: blockId(value, "block", true),
+        find,
+        replace: documentText(value, "replace"),
+        ...(typeof occurrence === "number" ? { occurrence } : {}),
+      };
+    }
+    case "setText":
+      return {
+        op: "setText",
+        block: blockId(value, "block", true),
+        text: documentText(value, "text"),
+      };
+    case "insertParagraphs": {
+      const after = blockId(value, "after", false);
+      const before = blockId(value, "before", false);
+      if (after !== undefined && before !== undefined) {
+        throw invalid('Give "after" or "before", not both.');
+      }
+      if (!Array.isArray(value.paragraphs) || value.paragraphs.length === 0) {
+        throw invalid('"paragraphs" must list at least one paragraph.');
+      }
+      const paragraphs = value.paragraphs.map(newParagraphSpec);
+      const ids = value.ids;
+      if (
+        ids !== undefined &&
+        (!Array.isArray(ids) ||
+          ids.length !== paragraphs.length ||
+          new Set(ids).size !== ids.length ||
+          ids.some((id) => typeof id !== "string" || id.length === 0))
+      ) {
+        throw invalid('"ids" must give one distinct id for each paragraph.');
+      }
+      return {
+        op: "insertParagraphs",
+        ...(after === undefined ? {} : { after }),
+        ...(before === undefined ? {} : { before }),
+        paragraphs,
+        ...(ids === undefined ? {} : { ids: ids as string[] }),
+      };
+    }
+    case "deleteBlock":
+      return { op: "deleteBlock", block: blockId(value, "block", true) };
+    case "setParagraphStyle": {
+      const hasHeading = value.heading !== undefined;
+      const hasAlign = value.align !== undefined;
+      if (!hasHeading && !hasAlign) {
+        throw invalid('Give "heading", "align" or both.');
+      }
+      return {
+        op: "setParagraphStyle",
+        block: blockId(value, "block", true),
+        ...(hasHeading
+          ? {
+              heading:
+                value.heading === null ? null : headingLevel(value.heading),
+            }
+          : {}),
+        ...(hasAlign
+          ? { align: value.align === null ? null : alignment(value.align) }
+          : {}),
+      };
+    }
+    default:
+      throw invalid(
+        `Unknown op ${JSON.stringify(value.op)}. Use one of ${OP_NAMES.join(", ")}.`
+      );
+  }
+}
+
+function requireBlock(index: DocxBlockIndex, ref: DocxBlockId): DocxBlockEntry {
+  const entry = findDocxBlock(index, ref);
+  if (!entry) {
+    throw new OpFailure(
+      "block_not_found",
+      isStaleDocxBlockId(index, ref)
+        ? `No block has the id ${JSON.stringify(ref)}. It was given out for an earlier copy of this document, and ids do not carry over from one copy to the next. Read the document again and use the ids from that read.`
+        : `No block has the id ${JSON.stringify(ref)}. Ids come from the read and find tools. Only blocks in the document body can be edited, and a deleted block's id is gone.`,
+      { block: ref }
+    );
+  }
+  return entry;
+}
+
+function requireParagraph(
+  index: DocxBlockIndex,
+  ref: DocxBlockId
+): DocxBlockEntry & { node: ParagraphNode } {
+  const entry = requireBlock(index, ref);
+  if (entry.node.type !== "paragraph") {
+    throw new OpFailure(
+      "unsupported_target",
+      `${shortDocxBlockId(index, entry.id)} is a table. Name a paragraph inside one of its cells; the read tool lists them.`,
+      { block: entry.id }
+    );
+  }
+  return entry as DocxBlockEntry & { node: ParagraphNode };
+}
+
+function refuseLoss(
+  kinds: readonly DocxProtectedKind[],
+  options: DocxApplyOpsOptions,
+  index: DocxBlockIndex,
+  entry: DocxBlockEntry
+): void {
+  const blocked = withoutAllowed(kinds, options.allowLoss);
+  if (blocked.length === 0) {
+    return;
+  }
+  throw new OpFailure(
+    "protected_content",
+    `Changing ${shortDocxBlockId(index, entry.id)} would remove ${describeProtectedKinds(blocked)} from the document, so the edit was refused. Leave this block as it is, and tell the user it was not changed and why.`,
+    { block: entry.id, protected: blocked }
+  );
+}
+
+function unchanged(op: DocxOp["op"], model: DocModel): Step {
+  return { model, result: { op, changed: [], created: [], removed: [] } };
+}
+
+function editText(
+  model: DocModel,
+  index: DocxBlockIndex,
+  entry: DocxBlockEntry & { node: ParagraphNode },
+  op: "replaceText" | "setText",
+  nextText: string,
+  range: { start: number; end: number } | undefined,
+  options: DocxApplyOpsOptions
+): Step {
+  const paragraph = entry.node;
+  const name = shortDocxBlockId(index, entry.id);
+  if (nextText === paragraphText(paragraph)) {
+    return unchanged(op, model);
+  }
+
+  const anchors = anchoredChildren(paragraph);
+  if (anchors.length > 0 && !range) {
+    throw new OpFailure(
+      "unsupported_target",
+      `${name} holds ${anchors[0]!.kind === "image" ? "an image" : `a ${anchors[0]!.kind}`}, and setText would have to guess where it goes. Use replaceText on the text around it.`,
+      { block: entry.id }
+    );
+  }
+  for (const anchor of anchors) {
+    const crosses =
+      range !== undefined &&
+      (anchor.length === 0
+        ? range.start < anchor.offset && anchor.offset < range.end
+        : range.start < anchor.offset + anchor.length &&
+          anchor.offset < range.end);
+    if (crosses) {
+      throw new OpFailure(
+        "unsupported_target",
+        `The quoted text in ${name} runs across ${anchor.kind === "image" ? "an image" : `a ${anchor.kind}`}. Quote only the text on one side of it.`,
+        { block: entry.id }
+      );
+    }
+  }
+
+  const next = entry.cellPath
+    ? updateTableCellParagraphTextRecursive(
+        model,
+        entry.bodyIndex,
+        entry.cellPath.rowIndex,
+        entry.cellPath.cellIndex,
+        entry.cellPath.paragraphIndex,
+        nextText
+      )
+    : updateParagraphText(model, entry.bodyIndex, nextText);
+  if (next === model) {
+    // The edit functions hand back the same model when they refuse to touch a
+    // paragraph whose text Word computes. No setting overrides that.
+    throw new OpFailure(
+      "protected_content",
+      `${name} holds ${describeProtectedKinds(["field"])}, whose text Word works out itself, so the edit was refused. Leave this block as it is, and tell the user it was not changed and why.`,
+      { block: entry.id, protected: ["field"] }
+    );
+  }
+
+  const bodyNode = next.nodes[entry.bodyIndex];
+  const edited = entry.cellPath
+    ? paragraphAtCellPath(next, entry.bodyIndex, entry.cellPath)
+    : bodyNode?.type === "paragraph"
+      ? bodyNode
+      : undefined;
+  if (
+    !edited ||
+    paragraphText(edited) !== nextText ||
+    anchoredChildren(edited).length !== anchors.length
+  ) {
+    throw new OpFailure(
+      "unsupported_target",
+      `${name} could not be changed without disturbing an image, field or note reference in it. Leave this block as it is, and tell the user it was not changed and why.`,
+      { block: entry.id }
+    );
+  }
+
+  const lost: DocxProtectedKind[] = [];
+  const rewritten: DocxBlockId[] = [];
+  if (paragraph.sourceXml && !edited.sourceXml) {
+    lost.push(...protectedKindsInParagraph(paragraph));
+    rewritten.push(entry.id);
+  }
+  const tableBefore = model.nodes[entry.bodyIndex];
+  if (
+    entry.cellPath &&
+    tableBefore?.type === "table" &&
+    bodyNode?.type === "table" &&
+    tableBefore.sourceXml &&
+    !bodyNode.sourceXml
+  ) {
+    lost.push(...protectedKindsInTableFrame(tableBefore));
+    if (tableBefore.blockId) {
+      rewritten.push(tableBefore.blockId);
+    }
+  }
+  refuseLoss(lost, options, index, entry);
+
+  return {
+    model: next,
+    result: { op, changed: [entry.id], created: [], removed: [] },
+    rewritten,
+  };
+}
+
+function replaceText(
+  model: DocModel,
+  op: Extract<DocxOp, { op: "replaceText" }>,
+  options: DocxApplyOpsOptions
+): Step {
+  const index = indexDocxBlocks(model);
+  const entry = requireParagraph(index, op.block);
+  const name = shortDocxBlockId(index, entry.id);
+  const text = paragraphText(entry.node);
+  const located = locateQuote(text, op.find, op.occurrence);
+  if (!located.ok) {
+    if (located.code === "text_ambiguous") {
+      throw new OpFailure(
+        "text_ambiguous",
+        `The text ${quoted(op.find)} occurs ${located.count} times in ${name}. Quote more of the text around it so that it matches once, or pass "occurrence" (1 to ${located.count}).`,
+        { block: entry.id }
+      );
+    }
+    throw new OpFailure(
+      "text_not_found",
+      located.count > 0
+        ? `The text ${quoted(op.find)} occurs only ${located.count} time${located.count === 1 ? "" : "s"} in ${name}, so there is no occurrence ${op.occurrence}.`
+        : `The text ${quoted(op.find)} is not in ${name}, whose text is now ${quoted(text)}. Quote from that.`,
+      { block: entry.id }
+    );
+  }
+  return editText(
+    model,
+    index,
+    entry,
+    "replaceText",
+    text.slice(0, located.start) + op.replace + text.slice(located.end),
+    located,
+    options
+  );
+}
+
+function setText(
+  model: DocModel,
+  op: Extract<DocxOp, { op: "setText" }>,
+  options: DocxApplyOpsOptions
+): Step {
+  const index = indexDocxBlocks(model);
+  const entry = requireParagraph(index, op.block);
+  return editText(model, index, entry, "setText", op.text, undefined, options);
+}
+
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** The paragraph's own text: not note marks, not what a field shows. */
+function textRuns(paragraph: ParagraphNode): TextRunNode[] {
+  return paragraph.children.filter(
+    (child): child is TextRunNode =>
+      child.type === "text" &&
+      !child.noteReference &&
+      child.fieldInstruction === undefined
+  );
+}
+
+/** The formatting every piece of text in the paragraph has in common. */
+function sharedRunStyle(paragraph: ParagraphNode): TextStyle | undefined {
+  const runs = textRuns(paragraph);
+  const written = runs.some((run) => run.text)
+    ? runs.filter((run) => run.text)
+    : runs;
+  const first = written[0]?.style as Record<string, unknown> | undefined;
+  if (!first) {
+    return undefined;
+  }
+  const shared: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(first)) {
+    const encoded = JSON.stringify(value);
+    const everywhere = written.every(
+      (run) =>
+        JSON.stringify((run.style as Record<string, unknown> | undefined)?.[key]) ===
+        encoded
+    );
+    if (value !== undefined && everywhere) {
+      shared[key] = clonePlain(value);
+    }
+  }
+  return Object.keys(shared).length > 0 ? (shared as TextStyle) : undefined;
+}
+
+function styleDefinition(model: DocModel, styleId: string | undefined) {
+  return styleId === undefined
+    ? undefined
+    : model.metadata.paragraphStyles.find((style) => style.id === styleId);
+}
+
+/** The style fields the editor's own heading command sets. */
+function headingStyle(
+  model: DocModel,
+  current: ParagraphStyle | undefined,
+  heading: HeadingLevel | undefined
+): ParagraphStyle {
+  const styleId = heading
+    ? `Heading${heading}`
+    : model.metadata.defaultParagraphStyleId;
+  return {
+    ...(current ?? {}),
+    headingLevel: heading,
+    styleId,
+    styleName:
+      styleDefinition(model, styleId)?.name ??
+      (heading ? `Heading ${heading}` : current?.styleName),
+  };
+}
+
+/** How most of the body's text is set: what a heading stands out from. */
+interface BodyLook {
+  size: number | undefined;
+  bold: boolean;
+  underline: boolean;
+  caps: boolean;
+}
+
+// A heading is short. A line set apart from the text around it that is longer
+// than this is something else: a notice, a quotation, a disclaimer.
+const HEADING_MAX_CHARS = 100;
+// How much of a line has to be set apart for the line to count as set apart.
+// Most of it, so that a heading whose full stop is not in bold still counts.
+const HEADING_SHARE = 0.8;
+
+function visibleLength(text: string): number {
+  return text.replace(/\s/g, "").length;
+}
+
+function isListItem(paragraph: ParagraphNode): boolean {
+  return (paragraph.style?.numbering?.numId ?? 0) !== 0;
+}
+
+function bodyLook(model: DocModel): BodyLook {
+  const sizes = new Map<number, number>();
+  let total = 0;
+  let bold = 0;
+  let underline = 0;
+  let caps = 0;
+  for (const node of model.nodes) {
+    if (node.type !== "paragraph" || node.style?.headingLevel) {
+      continue;
+    }
+    for (const run of textRuns(node)) {
+      const length = visibleLength(run.text);
+      const style = run.style;
+      total += length;
+      bold += style?.bold ? length : 0;
+      underline += style?.underline ? length : 0;
+      caps += style?.allCaps || style?.smallCaps ? length : 0;
+      if (length > 0 && style?.fontSizePt !== undefined) {
+        sizes.set(style.fontSizePt, (sizes.get(style.fontSizePt) ?? 0) + length);
+      }
+    }
+  }
+  let size: number | undefined;
+  let most = 0;
+  for (const [candidate, count] of sizes) {
+    if (count > most) {
+      size = candidate;
+      most = count;
+    }
+  }
+  return {
+    size,
+    bold: bold * 2 > total,
+    underline: underline * 2 > total,
+    caps: caps * 2 > total,
+  };
+}
+
+/**
+ * Whether a paragraph without a heading style is set out as a heading all the
+ * same: one short line, most of it in bold, underlined, in capitals or in
+ * larger type, where most of the document's text is not. Real documents are
+ * full of these. A list item never counts: its look is what a new item in the
+ * list should have.
+ */
+function looksLikeHeading(paragraph: ParagraphNode, body: BodyLook): boolean {
+  if (paragraph.style?.headingLevel || isListItem(paragraph)) {
+    return false;
+  }
+  const text = paragraphText(paragraph).trim();
+  if (
+    text.length === 0 ||
+    text.length > HEADING_MAX_CHARS ||
+    text.includes("\n")
+  ) {
+    return false;
+  }
+  let total = 0;
+  let bold = 0;
+  let underline = 0;
+  let caps = 0;
+  let larger = 0;
+  for (const run of textRuns(paragraph)) {
+    const length = visibleLength(run.text);
+    const style = run.style;
+    total += length;
+    bold += style?.bold ? length : 0;
+    underline += style?.underline ? length : 0;
+    caps += style?.allCaps || style?.smallCaps ? length : 0;
+    larger +=
+      body.size !== undefined &&
+      style?.fontSizePt !== undefined &&
+      style.fontSizePt > body.size
+        ? length
+        : 0;
+  }
+  const most = (count: number): boolean =>
+    total > 0 && count >= total * HEADING_SHARE;
+  return (
+    (most(bold) && !body.bold) ||
+    (most(underline) && !body.underline) ||
+    (most(caps) && !body.caps) ||
+    most(larger)
+  );
+}
+
+/**
+ * Whether a new paragraph may take after this block: it is a paragraph of
+ * body text, and pressing Enter at its end would not switch to another style,
+ * as it does after a title.
+ */
+function passesLookOn(
+  model: DocModel,
+  paragraph: ParagraphNode,
+  body: () => BodyLook
+): boolean {
+  if (paragraph.style?.headingLevel) {
+    return false;
+  }
+  const styleId = paragraph.style?.styleId;
+  const next = styleDefinition(model, styleId)?.nextStyleId;
+  if (next !== undefined && next !== styleId) {
+    return false;
+  }
+  return !looksLikeHeading(paragraph, body());
+}
+
+/** A paragraph to copy, or else the paragraph style to start from. */
+type NewParagraphLook =
+  | { paragraph: ParagraphNode }
+  | { styleId: string | undefined };
+
+/**
+ * What new paragraphs placed next to `named` take after. `across` is the
+ * block on their other side, and `after` says whether they follow `named`.
+ *
+ * By default a new paragraph is formatted the way pressing Enter at the end
+ * of `named` would format it: same paragraph style, list and indent, and the
+ * formatting its text has throughout. A heading does not pass its look on,
+ * nor does a line set out as one, a paragraph whose style hands over to
+ * another at Enter, or a table. The new paragraphs are body text, and the
+ * body text on their other side shows how body text is set here; failing
+ * that, they get the style Enter would switch to, or the normal style.
+ */
+function newParagraphLook(
+  model: DocModel,
+  named: DocNode | undefined,
+  across: DocNode | undefined,
+  after: boolean
+): NewParagraphLook {
+  let look: BodyLook | undefined;
+  const body = (): BodyLook => (look ??= bodyLook(model));
+  if (named?.type === "paragraph" && passesLookOn(model, named, body)) {
+    return { paragraph: named };
+  }
+  if (
+    across?.type === "paragraph" &&
+    !isListItem(across) &&
+    paragraphText(across).trim().length > 0 &&
+    passesLookOn(model, across, body)
+  ) {
+    return { paragraph: across };
+  }
+  const next =
+    after && named?.type === "paragraph"
+      ? styleDefinition(model, named.style?.styleId)?.nextStyleId
+      : undefined;
+  return {
+    styleId:
+      next !== undefined && !styleDefinition(model, next)?.headingLevel
+        ? next
+        : model.metadata.defaultParagraphStyleId,
+  };
+}
+
+function newParagraph(
+  model: DocModel,
+  look: NewParagraphLook,
+  spec: DocxNewParagraph,
+  id: DocxBlockId
+): ParagraphNode {
+  let style: ParagraphStyle | undefined;
+  let runStyle: TextStyle | undefined;
+  if (spec.heading) {
+    style = headingStyle(model, undefined, spec.heading);
+    runStyle = styleDefinition(model, style.styleId)?.runStyle;
+  } else if ("paragraph" in look) {
+    style = look.paragraph.style ? clonePlain(look.paragraph.style) : undefined;
+    runStyle = sharedRunStyle(look.paragraph);
+  } else {
+    const definition = styleDefinition(model, look.styleId);
+    // A paragraph with no style named is in the normal style.
+    if (
+      look.styleId !== undefined &&
+      look.styleId !== model.metadata.defaultParagraphStyleId
+    ) {
+      style = {
+        styleId: look.styleId,
+        ...(definition ? { styleName: definition.name } : {}),
+      };
+    }
+    runStyle = definition?.runStyle;
+  }
+  if (spec.align) {
+    style = { ...(style ?? {}), align: spec.align };
+  }
+  return {
+    type: "paragraph",
+    blockId: id,
+    children: [
+      {
+        type: "text",
+        text: spec.text,
+        ...(runStyle ? { style: clonePlain(runStyle) } : {}),
+      },
+    ],
+    ...(style ? { style } : {}),
+  };
+}
+
+/**
+ * Sections are recorded by the index of their first block. A section that
+ * starts exactly where blocks are added keeps its start, so the new blocks
+ * join it: that is where they land in the saved file too, after the previous
+ * section's closing paragraph.
+ */
+function shiftSections(
+  model: DocModel,
+  position: number,
+  delta: number
+): DocumentSection[] | undefined {
+  const sections = model.metadata.sections;
+  if (!sections?.some((section) => section.startNodeIndex > position)) {
+    return sections;
+  }
+  return sections.map((section) =>
+    section.startNodeIndex > position
+      ? { ...section, startNodeIndex: section.startNodeIndex + delta }
+      : section
+  );
+}
+
+function withBody(
+  model: DocModel,
+  nodes: DocNode[],
+  sections: DocumentSection[] | undefined
+): DocModel {
+  return sections === model.metadata.sections
+    ? { ...model, nodes }
+    : { ...model, nodes, metadata: { ...model.metadata, sections } };
+}
+
+function requireBodyBlock(
+  index: DocxBlockIndex,
+  ref: DocxBlockId,
+  refusal: string
+): DocxBlockEntry {
+  const entry = requireBlock(index, ref);
+  if (entry.depth > 0) {
+    throw new OpFailure(
+      "unsupported_target",
+      `${shortDocxBlockId(index, entry.id)} is inside a table. ${refusal}`,
+      { block: entry.id }
+    );
+  }
+  return entry;
+}
+
+function insertParagraphs(
+  model: DocModel,
+  op: Extract<DocxOp, { op: "insertParagraphs" }>
+): Step {
+  const index = indexDocxBlocks(model);
+  const anchorRef = op.after ?? op.before;
+  const anchor =
+    anchorRef === undefined
+      ? undefined
+      : requireBodyBlock(
+          index,
+          anchorRef,
+          "Paragraphs cannot be added inside table cells yet."
+        );
+  const position = !anchor
+    ? model.nodes.length
+    : op.after !== undefined
+      ? anchor.bodyIndex + 1
+      : anchor.bodyIndex;
+  // With no block named, the paragraphs go after the last one.
+  const look = newParagraphLook(
+    model,
+    anchor?.node ?? model.nodes[model.nodes.length - 1],
+    anchor && model.nodes[op.after !== undefined ? position : position - 1],
+    op.before === undefined
+  );
+
+  const taken = op.ids?.find(
+    (id, at) => findDocxBlock(index, id) || op.ids!.indexOf(id) !== at
+  );
+  if (taken !== undefined) {
+    throw invalid(`The id ${JSON.stringify(taken)} already names a block.`);
+  }
+  // A document rebuilt from a stored list of edits holds ids this process has
+  // not counted past yet, so a new id is checked against the ones in use.
+  const used = new Set<DocxBlockId>(op.ids);
+  const freshId = (): DocxBlockId => {
+    let id = allocateBlockId();
+    while (index.byId.has(id) || used.has(id)) {
+      id = allocateBlockId();
+    }
+    used.add(id);
+    return id;
+  };
+  const created = op.paragraphs.map((spec, at) =>
+    newParagraph(model, look, spec, op.ids?.[at] ?? freshId())
+  );
+
+  const nodes = [
+    ...model.nodes.slice(0, position),
+    ...created,
+    ...model.nodes.slice(position),
+  ];
+  return {
+    model: withBody(model, nodes, shiftSections(model, position, created.length)),
+    result: {
+      op: "insertParagraphs",
+      changed: [],
+      created: created.map((paragraph) => paragraph.blockId!),
+      removed: [],
+    },
+    bodyEdit: { index: position, inserted: created.length, removed: 0 },
+  };
+}
+
+function deleteBlock(
+  model: DocModel,
+  op: Extract<DocxOp, { op: "deleteBlock" }>,
+  options: DocxApplyOpsOptions
+): Step {
+  const index = indexDocxBlocks(model);
+  const entry = requireBodyBlock(
+    index,
+    op.block,
+    "Blocks inside tables cannot be deleted yet; to empty a paragraph, set its text to an empty string."
+  );
+  const name = shortDocxBlockId(index, entry.id);
+  const position = entry.bodyIndex;
+  const lastSectionStart = Math.max(
+    0,
+    ...(model.metadata.sections ?? []).map((section) => section.startNodeIndex)
+  );
+  const onlyBlock = model.nodes.length === 1;
+  if (
+    onlyBlock ||
+    (position === lastSectionStart && position === model.nodes.length - 1)
+  ) {
+    throw new OpFailure(
+      "unsupported_target",
+      `${name} is the only block in the ${onlyBlock ? "document" : "last section"}, which cannot be left empty. Set its text to an empty string instead.`,
+      { block: entry.id }
+    );
+  }
+
+  // Deleting a block is meant to remove what is in it. What must not happen is
+  // a side effect somewhere else: sections merging, or a range that reaches
+  // into another paragraph being left with one end.
+  const sideEffects = openRangeKinds(entry.node.sourceXml);
+  if (
+    entry.node.type === "paragraph" &&
+    /<w:sectPr\b/.test(entry.node.sourceXml ?? "")
+  ) {
+    sideEffects.push("sectionBreak");
+  }
+  refuseLoss(sideEffects, options, index, entry);
+
+  const nodes = model.nodes.filter((_, at) => at !== position);
+  return {
+    model: withBody(model, nodes, shiftSections(model, position, -1)),
+    result: {
+      op: "deleteBlock",
+      changed: [],
+      created: [],
+      removed: [entry.id],
+    },
+    bodyEdit: { index: position, inserted: 0, removed: 1 },
+  };
+}
+
+function setParagraphStyle(
+  model: DocModel,
+  op: Extract<DocxOp, { op: "setParagraphStyle" }>,
+  options: DocxApplyOpsOptions
+): Step {
+  const index = indexDocxBlocks(model);
+  const entry = requireParagraph(index, op.block);
+  if (entry.depth > 0) {
+    throw new OpFailure(
+      "unsupported_target",
+      `${shortDocxBlockId(index, entry.id)} is inside a table. Paragraph styles inside tables cannot be changed yet.`,
+      { block: entry.id }
+    );
+  }
+  const paragraph = entry.node;
+  let style = paragraph.style;
+  if (op.heading !== undefined) {
+    const heading = op.heading ?? undefined;
+    if (style?.headingLevel !== heading) {
+      style = headingStyle(model, style, heading);
+    }
+  }
+  if (op.align !== undefined) {
+    const align = op.align ?? undefined;
+    if (style?.align !== align) {
+      style = { ...(style ?? {}), align };
+    }
+  }
+  if (style === paragraph.style) {
+    return unchanged("setParagraphStyle", model);
+  }
+
+  // A style change always writes the paragraph out afresh.
+  refuseLoss(protectedKindsInParagraph(paragraph), options, index, entry);
+  const nodes = [...model.nodes];
+  nodes[entry.bodyIndex] = {
+    ...paragraph,
+    style,
+    sourceXml: undefined,
+    sourceTextPatch: undefined,
+  };
+  return {
+    model: { ...model, nodes },
+    result: {
+      op: "setParagraphStyle",
+      changed: [entry.id],
+      created: [],
+      removed: [],
+    },
+    rewritten: paragraph.sourceXml ? [entry.id] : [],
+  };
+}
+
+function runOp(
+  model: DocModel,
+  op: DocxOp,
+  options: DocxApplyOpsOptions
+): Step {
+  switch (op.op) {
+    case "replaceText":
+      return replaceText(model, op, options);
+    case "setText":
+      return setText(model, op, options);
+    case "insertParagraphs":
+      return insertParagraphs(model, op);
+    case "deleteBlock":
+      return deleteBlock(model, op, options);
+    case "setParagraphStyle":
+      return setParagraphStyle(model, op, options);
+  }
+}
+
+/**
+ * Applies a batch of edits to a document and returns the edited copy. Nothing
+ * here knows about React, the DOM or a selection: the same call serves an open
+ * editor and a server with no editor at all.
+ *
+ * Each op sees the result of the ones before it, so an op may name a block an
+ * earlier op created. The batch is all-or-nothing unless `onRefusal` is
+ * "skip", in which case an op that cannot be applied is left out and listed.
+ */
+export function applyDocxOps(
+  model: DocModel,
+  ops: readonly unknown[],
+  options: DocxApplyOpsOptions = {}
+): DocxApplyOpsResult {
+  if (!Array.isArray(ops)) {
+    return {
+      ok: false,
+      error: { index: 0, code: "invalid_op", message: '"ops" must be a list.' },
+    };
+  }
+
+  let current = model;
+  const results: DocxOpResult[] = [];
+  const touched = new Set<DocxBlockId>();
+  const rewritten = new Set<DocxBlockId>();
+  const bodyEdits: DocxBodyEdit[] = [];
+  const refused: DocxOpError[] = [];
+  for (let at = 0; at < ops.length; at += 1) {
+    try {
+      const step = runOp(current, parseOp(ops[at]), options);
+      current = step.model;
+      results.push({ index: at, ...step.result });
+      for (const id of [
+        ...step.result.changed,
+        ...step.result.created,
+        ...step.result.removed,
+      ]) {
+        touched.add(id);
+      }
+      step.rewritten?.forEach((id) => rewritten.add(id));
+      if (step.bodyEdit) {
+        bodyEdits.push(step.bodyEdit);
+      }
+    } catch (error) {
+      if (!(error instanceof OpFailure)) {
+        throw error;
+      }
+      const failure: DocxOpError = {
+        index: at,
+        code: error.code,
+        message: error.message,
+        ...error.detail,
+      };
+      if (options.onRefusal !== "skip") {
+        return { ok: false, error: failure };
+      }
+      refused.push(failure);
+    }
+  }
+  return {
+    ok: true,
+    model: current,
+    results,
+    touched: [...touched],
+    rewritten: [...rewritten],
+    bodyEdits,
+    refused,
+  };
+}
+
+/**
+ * The edits of a batch that were made, each insert with the ids its new blocks
+ * were given written into it. Applying the list again to the document the
+ * batch started from gives the same document with the same ids, which is how a
+ * server that keeps no document between requests rebuilds one: the file, plus
+ * every list recorded so far, in order.
+ */
+export function pinDocxOps(
+  ops: readonly unknown[],
+  results: readonly DocxOpResult[]
+): DocxOp[] {
+  return results.map((result) => {
+    const op = ops[result.index] as DocxOp;
+    return result.created.length > 0
+      ? ({ ...op, ids: result.created } as DocxOp)
+      : op;
+  });
+}
+
+/**
+ * What stops this paragraph's text from being changed, if anything. Works by
+ * trying a harmless edit, so the answer cannot drift from what `applyDocxOps`
+ * would do.
+ */
+export function textEditBlockers(
+  model: DocModel,
+  index: DocxBlockIndex,
+  entry: DocxBlockEntry,
+  options: DocxApplyOpsOptions = {}
+): DocxProtectedKind[] {
+  if (entry.node.type !== "paragraph") {
+    return [];
+  }
+  const text = paragraphText(entry.node);
+  try {
+    editText(
+      model,
+      index,
+      entry as DocxBlockEntry & { node: ParagraphNode },
+      "replaceText",
+      `${text} `,
+      { start: text.length, end: text.length },
+      options
+    );
+    return [];
+  } catch (error) {
+    if (error instanceof OpFailure) {
+      return error.detail.protected ?? [];
+    }
+    throw error;
+  }
+}

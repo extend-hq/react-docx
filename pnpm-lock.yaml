@@ -182,6 +182,15 @@ importers:
         specifier: ^5.1.4
         version: 5.1.4(typescript@5.9.3)(vite@6.4.5(@types/node@22.19.11)(jiti@2.6.1)(lightningcss@1.31.1))
 
+  packages/agent:
+    dependencies:
+      '@extend-ai/react-docx-doc-model':
+        specifier: workspace:*
+        version: link:../doc-model
+      '@extend-ai/react-docx-editor-ops':
+        specifier: workspace:*
+        version: link:../editor-ops
+
   packages/doc-model:
     dependencies:
       '@extend-ai/react-docx-ooxml-core':

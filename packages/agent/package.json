@@ -1,0 +1,30 @@
+{
+  "name": "@extend-ai/react-docx-agent",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Harness-neutral agent operations and tools for the DOCX doc model",
+  "type": "module",
+  "main": "dist/index.cjs",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": ["dist"],
+  "publishConfig": {
+    "access": "restricted"
+  },
+  "dependencies": {
+    "@extend-ai/react-docx-doc-model": "workspace:*",
+    "@extend-ai/react-docx-editor-ops": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --sourcemap --clean",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  }
+}
