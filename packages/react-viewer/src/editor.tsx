@@ -45,6 +45,19 @@ import {
   useViewerZoom,
 } from "./viewer-zoom";
 import { copyModelForParagraphEdits, imageDropPositionAtTextOffset, insertImageAtDropPosition } from "./image-drop";
+import { revealDocxSource } from "./block-geometry";
+import {
+  createDocxStoreChangeHub,
+  docxBlockAtLocation,
+  indexDocxCursorTargets,
+  remapDocxCursor,
+  type DocxCursor,
+  type DocxDocumentStore,
+  type DocxStoreChangeOrigin,
+  type DocxStoreCommitOptions,
+  type DocxStoreRange,
+  type DocxStoreViewContext,
+} from "./editor-store";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useVirtualizer, useWindowVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -4203,6 +4216,13 @@ interface DocxEditorTransactionPatch
   status?: string;
   clearSelectedFormField?: boolean;
   pushHistory?: boolean;
+  /** Commits that share a key collapse into one undo step. */
+  historyGroup?: string;
+  /**
+   * Set false to leave the browser's selection and focus alone even though the
+   * model's cursor moved: for changes the person at the keyboard did not make.
+   */
+  restoreDomSelection?: boolean;
   textInput?: boolean;
 }
 
@@ -4699,6 +4719,550 @@ function viewerZoomControllerKey(
   editor: Pick<DocxEditorController, "syncPaginationInfo">
 ): object {
   return editor.syncPaginationInfo as object;
+}
+
+/**
+ * What the document store needs from a mounted viewer. The hook that owns the
+ * store has no DOM; the viewer registers this while it is mounted.
+ */
+interface ViewerStoreBridge {
+  root(): HTMLElement | null;
+  /** Whether the caret is in the document, as opposed to elsewhere on the page. */
+  hasFocus(): boolean;
+  /**
+   * The selection as the page has it at this moment, where the page can be
+   * ahead of the model. Only reads: asking where the caret is never moves it.
+   */
+  liveRange(): DocxTextRange | undefined;
+  /**
+   * Commits text the user has typed that the model does not hold yet and
+   * brings the model's caret up to date with the page, then drops every
+   * in-DOM draft, so a change from outside starts from what the user sees and
+   * is not overwritten by a stale draft afterwards.
+   */
+  settlePendingInput(): void;
+  /**
+   * Carries the caret across a change from outside, while that change is
+   * being committed. `keepsCaret` says the viewer has moved its own typing
+   * state along with it, so the page's caret must not be restored from the
+   * model afterwards.
+   */
+  carryCursor(
+    previous: DocModel,
+    next: DocModel,
+    cursor: DocxCursor
+  ): { cursor: DocxCursor; keepsCaret: boolean };
+  /**
+   * After a change the viewer carried the caret across has rendered: makes
+   * sure the keyboard is still attached to where the caret is drawn. `range`
+   * is the model's caret, for when the paragraph being typed in is gone.
+   */
+  settleCaret(range: DocxTextRange | undefined): void;
+  /**
+   * Called before a change from outside: keeps what is on screen where it is
+   * while the change settles into the layout.
+   */
+  holdViewport(): void;
+}
+
+/**
+ * The typing session of the layout-drawn paragraphs, carried across a change
+ * to the document that the person typing did not make. The session names its
+ * paragraph by position and holds a copy of its text, and both can be out of
+ * date after such a change: it follows its paragraph by id, takes the new
+ * text, and keeps the caret on the characters it was on.
+ *
+ * Returns the session it was given when nothing about it has to change, and
+ * nothing when its paragraph is gone.
+ */
+function carryWrappedParagraphSession(
+  session: WrappedParagraphEditingSession | undefined,
+  previous: DocModel,
+  next: DocModel,
+  textOf: (paragraph: ParagraphNode) => string
+): WrappedParagraphEditingSession | undefined {
+  if (!session) {
+    return undefined;
+  }
+  const source = docxBlockAtLocation(previous, session.location);
+  if (!source) {
+    // A paragraph without an id cannot be followed: leave the session as it is.
+    return getParagraphAtLocation(previous, session.location).paragraph
+      ? session
+      : undefined;
+  }
+  const moved = remapDocxCursor(
+    previous,
+    next,
+    {
+      selection: selectionFromTextRangeLocation(session.location),
+      activeTextRange: {
+        start: { location: session.location, offset: session.selectionStart },
+        end: { location: session.location, offset: session.selectionEnd },
+      },
+    },
+    textOf
+  ).activeTextRange;
+  const target = moved
+    ? docxBlockAtLocation(next, moved.start.location)
+    : undefined;
+  if (!moved || !target || target.block !== source.block) {
+    return undefined;
+  }
+
+  const location = cloneTextRangeLocation(moved.start.location);
+  const locationKey = paragraphLocationKey(location);
+  const text = textOf(target.paragraph);
+  const selectionStart = clampNumber(moved.start.offset, 0, text.length);
+  const selectionEnd = clampNumber(
+    moved.end.offset,
+    selectionStart,
+    text.length
+  );
+  if (
+    locationKey === session.locationKey &&
+    text === session.text &&
+    selectionStart === session.selectionStart &&
+    selectionEnd === session.selectionEnd
+  ) {
+    return session;
+  }
+  const anchorAtEnd =
+    session.anchorOffset === session.selectionEnd &&
+    session.selectionStart !== session.selectionEnd;
+  return {
+    location,
+    locationKey,
+    text,
+    selectionStart,
+    selectionEnd,
+    anchorOffset: anchorAtEnd ? selectionEnd : selectionStart,
+    // Text that was still being composed went into the model before the
+    // change, so what is here now is ordinary text.
+    isComposing: false,
+    caretAffinity: session.caretAffinity,
+    // The remembered column belongs to the lines as they were.
+    preferredCaretX:
+      text === session.text ? session.preferredCaretX : undefined,
+  };
+}
+
+// One editor can be shown by several viewers at once: the page thumbnails,
+// for one, are drawn by a second viewer on the same controller. Each full view
+// registers here; the store talks to one of them.
+const viewerStoreBridgesByController = new WeakMap<object, ViewerStoreBridge[]>();
+const documentStoreByController = new WeakMap<object, DocxDocumentStore>();
+
+function registerViewerStoreBridge(
+  key: object,
+  bridge: ViewerStoreBridge
+): () => void {
+  const bridges = viewerStoreBridgesByController.get(key) ?? [];
+  bridges.push(bridge);
+  viewerStoreBridgesByController.set(key, bridges);
+  return () => {
+    const index = bridges.indexOf(bridge);
+    if (index >= 0) {
+      bridges.splice(index, 1);
+    }
+  };
+}
+
+/** The view the user is working in, or failing that the one mounted first. */
+function currentViewerStoreBridge(key: object): ViewerStoreBridge | undefined {
+  const bridges = viewerStoreBridgesByController.get(key);
+  if (!bridges || bridges.length === 0) {
+    return undefined;
+  }
+  return (
+    bridges.find((bridge) => bridge.hasFocus()) ??
+    bridges.find((bridge) => bridge.root()?.isConnected) ??
+    bridges[0]
+  );
+}
+
+/** Ids of every paragraph and table in the body, nested tables included. */
+function collectBodyBlockIds(model: DocModel): Set<string> {
+  const ids = new Set<string>();
+  const visit = (nodes: ReadonlyArray<DocNode | TableCellContentNode>): void => {
+    for (const node of nodes) {
+      if (node.blockId) {
+        ids.add(node.blockId);
+      }
+      if (node.type === "table") {
+        for (const row of node.rows) {
+          for (const cell of row.cells) {
+            visit(cell.nodes);
+          }
+        }
+      }
+    }
+  };
+  visit(model.nodes);
+  return ids;
+}
+
+/**
+ * Whether a block can be seen where the page stands now, from top to bottom.
+ * A block too tall for the screen counts when any of it shows, since moving
+ * the page could not show all of it, unless `whole` asks for all the same.
+ */
+function isDocxSourceOnScreen(
+  pieces: ArrayLike<HTMLElement>,
+  whole: boolean
+): boolean {
+  if (pieces.length === 0) {
+    return false;
+  }
+  let top = Number.POSITIVE_INFINITY;
+  let bottom = Number.NEGATIVE_INFINITY;
+  for (const piece of Array.from(pieces)) {
+    const box = piece.getBoundingClientRect();
+    top = Math.min(top, box.top);
+    bottom = Math.max(bottom, box.bottom);
+  }
+  // What can be seen is what every box that clips the block leaves of the
+  // window.
+  let viewTop = 0;
+  let viewBottom = window.innerHeight;
+  for (
+    let parent = pieces[0]!.parentElement;
+    parent;
+    parent = parent.parentElement
+  ) {
+    if (getComputedStyle(parent).overflowY !== "visible") {
+      const box = parent.getBoundingClientRect();
+      viewTop = Math.max(viewTop, box.top);
+      viewBottom = Math.min(viewBottom, box.bottom);
+    }
+  }
+  if (viewBottom <= viewTop) {
+    return false;
+  }
+  // Half a pixel of give, for positions that are not whole pixels.
+  if (top >= viewTop - 0.5 && bottom <= viewBottom + 0.5) {
+    return true;
+  }
+  const tooTall = bottom - top > viewBottom - viewTop;
+  return !whole && tooTall && bottom > viewTop && top < viewBottom;
+}
+
+/** Where every box around an element is scrolled sideways, to put back later. */
+function sidewaysScrollAround(start: Element): Array<[Element, number]> {
+  const held: Array<[Element, number]> = [];
+  for (
+    let element: Element | null = start;
+    element;
+    element = element.parentElement
+  ) {
+    if (element.scrollWidth > element.clientWidth) {
+      held.push([element, element.scrollLeft]);
+    }
+  }
+  return held;
+}
+
+/** A paragraph's text in the offsets the editor's selection uses. */
+function editableParagraphText(paragraph: ParagraphNode): string {
+  let text = "";
+  for (const child of paragraph.children) {
+    if (child.type === "text") {
+      text += child.text;
+    } else if (child.type === "form-field") {
+      text += formFieldDisplayValue(child);
+    }
+  }
+  return text;
+}
+
+/** Blocks at least partly inside the visible part of the viewer, top to bottom. */
+function visibleBlockIdsInViewer(root: HTMLElement, model: DocModel): string[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  const blockIds = collectBodyBlockIds(model);
+  let top = 0;
+  let bottom = window.innerHeight;
+  const clip = (element: HTMLElement | null): void => {
+    if (!element || element === document.documentElement || element === document.body) {
+      return;
+    }
+    const rect = element.getBoundingClientRect();
+    top = Math.max(top, rect.top);
+    bottom = Math.min(bottom, rect.bottom);
+  };
+  clip(root);
+  clip(nearestScrollableAncestor(root));
+
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  for (const element of root.querySelectorAll<HTMLElement>("[data-docx-source-id]")) {
+    const id = element.dataset.docxSourceId;
+    if (!id || seen.has(id) || !blockIds.has(id)) {
+      continue;
+    }
+    const rect = element.getBoundingClientRect();
+    if (rect.height === 0 && rect.width === 0) {
+      continue;
+    }
+    if (rect.bottom > top && rect.top < bottom) {
+      seen.add(id);
+      visible.push(id);
+    }
+  }
+  return visible;
+}
+
+const DOCX_VIEWPORT_HOLD_QUIET_MS = 250;
+const DOCX_VIEWPORT_HOLD_MAX_MS = 2500;
+const docxViewportHolds = new WeakMap<
+  HTMLElement,
+  { finish(): void; extend(): boolean }
+>();
+
+/**
+ * Keeps what the user is looking at where it is while a change they did not
+ * make settles into the layout.
+ *
+ * When blocks are added or removed above the visible part of the document,
+ * everything below moves. The browser's own scroll anchoring cannot make up
+ * for it: it follows elements, and the viewer's elements are reused by
+ * position, so after such a change the element it follows shows a different
+ * paragraph and it corrects the wrong way. This follows the paragraph instead,
+ * by id: it notes where the first blocks on screen are, and until the layout
+ * has gone quiet it scrolls by however far they have moved, before each paint.
+ *
+ * It lets go as soon as anything else scrolls: the user, or a call to reveal.
+ * Changes that follow one another closely, such as text arriving a few words
+ * at a time, share one hold, so the view stays where it was when they began.
+ */
+function holdDocxViewport(root: HTMLElement): void {
+  if (typeof window === "undefined" || typeof MutationObserver === "undefined") {
+    return;
+  }
+  if (docxViewportHolds.get(root)?.extend()) {
+    return;
+  }
+  const scroller = nearestScrollableAncestor(root);
+  if (!scroller || !root.isConnected) {
+    return;
+  }
+
+  let clipTop = 0;
+  let clipBottom = window.innerHeight;
+  for (const element of [root, scroller]) {
+    if (element === document.documentElement || element === document.body) {
+      continue;
+    }
+    const rect = element.getBoundingClientRect();
+    clipTop = Math.max(clipTop, rect.top);
+    clipBottom = Math.min(clipBottom, rect.bottom);
+  }
+
+  // The first few blocks that begin on screen, and failing that the block
+  // that fills it. Several, because the change may remove the first.
+  interface Anchor {
+    id: string;
+    startLine: string | undefined;
+    top: number;
+  }
+  const beginning: Anchor[] = [];
+  let covering: Anchor | undefined;
+  const pages = root.querySelectorAll<HTMLElement>("[data-docx-page-index]");
+  const regions: Iterable<HTMLElement> = pages.length > 0 ? pages : [root];
+  scan: for (const region of regions) {
+    if (pages.length > 0) {
+      const rect = region.getBoundingClientRect();
+      if (rect.bottom <= clipTop || rect.top >= clipBottom) {
+        continue;
+      }
+    }
+    for (const element of region.querySelectorAll<HTMLElement>(
+      "[data-docx-source-id]"
+    )) {
+      const id = element.dataset.docxSourceId;
+      const rect = element.getBoundingClientRect();
+      if (
+        !id ||
+        (rect.height === 0 && rect.width === 0) ||
+        rect.bottom <= clipTop ||
+        rect.top >= clipBottom
+      ) {
+        continue;
+      }
+      const anchor: Anchor = {
+        id,
+        startLine: element.dataset.docxParagraphStartLine,
+        top: rect.top,
+      };
+      if (rect.top >= clipTop - 1) {
+        beginning.push(anchor);
+        if (beginning.length >= 4) {
+          break scan;
+        }
+      } else {
+        covering ??= anchor;
+      }
+    }
+  }
+  const anchors = covering ? [...beginning, covering] : beginning;
+  if (anchors.length === 0) {
+    return;
+  }
+
+  /** How far the first anchor that is still there has moved down the screen. */
+  const drift = (): number | undefined => {
+    for (const anchor of anchors) {
+      let found: HTMLElement | undefined;
+      for (const candidate of root.querySelectorAll<HTMLElement>(
+        `[data-docx-source-id="${CSS.escape(anchor.id)}"]`
+      )) {
+        found ??= candidate;
+        if (candidate.dataset.docxParagraphStartLine === anchor.startLine) {
+          found = candidate;
+          break;
+        }
+      }
+      if (found) {
+        const rect = found.getBoundingClientRect();
+        if (rect.height !== 0 || rect.width !== 0) {
+          return rect.top - anchor.top;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  let held = true;
+  let expectedScrollTop = scroller.scrollTop;
+  let quietTimer: number | undefined;
+  let maxTimer: number | undefined;
+  /** Scrolls by however far the content has moved. False: nothing to follow. */
+  const correct = (): boolean => {
+    if (!held) {
+      return false;
+    }
+    if (Math.abs(scroller.scrollTop - expectedScrollTop) > 1) {
+      // Something else scrolled. The page is theirs now.
+      release(false);
+      return false;
+    }
+    let following = true;
+    // More than once: the scroll container can count in different pixels
+    // from the screen when it sits inside a zoomed element.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const moved = drift();
+      if (moved === undefined) {
+        following = false;
+        break;
+      }
+      if (Math.abs(moved) < 0.5) {
+        break;
+      }
+      const before = scroller.scrollTop;
+      scroller.scrollTop = before + moved;
+      if (scroller.scrollTop === before) {
+        break;
+      }
+    }
+    expectedScrollTop = scroller.scrollTop;
+    return following;
+  };
+  const restartTimers = (): void => {
+    window.clearTimeout(quietTimer);
+    window.clearTimeout(maxTimer);
+    quietTimer = window.setTimeout(finish, DOCX_VIEWPORT_HOLD_QUIET_MS);
+    maxTimer = window.setTimeout(finish, DOCX_VIEWPORT_HOLD_MAX_MS);
+  };
+  const previousOverflowAnchor = root.style.overflowAnchor;
+  const observer = new MutationObserver(() => {
+    correct();
+    if (!held) {
+      return;
+    }
+    window.clearTimeout(quietTimer);
+    quietTimer = window.setTimeout(finish, DOCX_VIEWPORT_HOLD_QUIET_MS);
+  });
+  const onUserScroll = (): void => release(false);
+  const onScroll = (): void => {
+    if (Math.abs(scroller.scrollTop - expectedScrollTop) > 1) {
+      release(false);
+    }
+  };
+  const scrollTarget: HTMLElement | Window =
+    scroller === document.documentElement || scroller === document.body
+      ? window
+      : scroller;
+  function release(finalCorrection: boolean): void {
+    if (!held) {
+      return;
+    }
+    if (finalCorrection) {
+      correct();
+    }
+    if (!held) {
+      return;
+    }
+    held = false;
+    observer.disconnect();
+    window.clearTimeout(quietTimer);
+    window.clearTimeout(maxTimer);
+    scrollTarget.removeEventListener("wheel", onUserScroll);
+    scrollTarget.removeEventListener("touchmove", onUserScroll);
+    scrollTarget.removeEventListener("scroll", onScroll);
+    root.style.overflowAnchor = previousOverflowAnchor;
+    if (docxViewportHolds.get(root) === handle) {
+      docxViewportHolds.delete(root);
+    }
+  }
+  function finish(): void {
+    release(true);
+  }
+  const handle = {
+    finish,
+    /** Another change is about to land: keeps holding the same content. */
+    extend(): boolean {
+      if (!held) {
+        return false;
+      }
+      if (!correct()) {
+        // Scrolled away from, or what was being followed is gone.
+        release(false);
+        return false;
+      }
+      restartTimers();
+      return true;
+    },
+  };
+
+  // The browser's anchoring stays out of it for as long as this holds.
+  root.style.overflowAnchor = "none";
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["style", "class"],
+  });
+  scrollTarget.addEventListener("wheel", onUserScroll, { passive: true });
+  scrollTarget.addEventListener("touchmove", onUserScroll, { passive: true });
+  scrollTarget.addEventListener("scroll", onScroll, { passive: true });
+  restartTimers();
+  docxViewportHolds.set(root, handle);
+}
+
+/**
+ * The editor's document store: a stable object for driving the document from
+ * code. Not part of the public API yet.
+ */
+export function getDocxEditorStore(
+  editor: Pick<DocxEditorController, "syncPaginationInfo">
+): DocxDocumentStore {
+  const store = documentStoreByController.get(viewerZoomControllerKey(editor));
+  if (!store) {
+    throw new Error("This controller did not come from useDocxEditor.");
+  }
+  return store;
 }
 
 function setViewerZoomBridge(
@@ -29840,6 +30404,43 @@ function normalizeEditorCursorStateForModel(
   };
 }
 
+/**
+ * Whether two models hold the same document: the very same blocks in the same
+ * order, and everything else the same. It looks no deeper than that, so it is
+ * cheap and can miss two documents that are alike, but a yes is always right.
+ */
+function isSameDocxDocument(a: DocModel, b: DocModel): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a.nodes !== b.nodes &&
+    (a.nodes.length !== b.nodes.length ||
+      a.nodes.some((node, index) => node !== b.nodes[index]))
+  ) {
+    return false;
+  }
+  if (a.metadata === b.metadata) {
+    return true;
+  }
+  const left = a.metadata as Record<string, unknown>;
+  const right = b.metadata as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+    if (left[key] === right[key]) {
+      continue;
+    }
+    // Where each section begins is written afresh whenever blocks are added
+    // or removed above it, so these are compared by what they say.
+    if (
+      key !== "sections" ||
+      JSON.stringify(left[key]) !== JSON.stringify(right[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const reduceDocxEditorState = createTransactionalEditorStateReducer<
   DocModel,
   DocxEditorSelection,
@@ -29854,6 +30455,7 @@ const reduceDocxEditorState = createTransactionalEditorStateReducer<
   samePendingStyle: (a, b) =>
     JSON.stringify(a ?? null) === JSON.stringify(b ?? null),
   normalizeCursor: normalizeEditorCursorStateForModel,
+  sameDocument: isSameDocxDocument,
 });
 
 function updateParagraphTextAtLocation(
@@ -30291,6 +30893,14 @@ export function useDocxEditor(
   const { model, selection, activeTextRange, pendingRunStyle, history } =
     editorState;
   const canonicalEditorStateRef = React.useRef<DocxEditorState>(editorState);
+  // Document-store bookkeeping: a revision that counts every model change,
+  // and the listeners that hear about each one.
+  const [storeChangeHub] = React.useState(createDocxStoreChangeHub);
+  const storeRevisionRef = React.useRef(0);
+  const storeChangeSourceRef = React.useRef<
+    { origin: DocxStoreChangeOrigin; label?: string } | undefined
+  >(undefined);
+  const storeChangeFlushScheduledRef = React.useRef(false);
   const applyCanonicalEditorStateAction = React.useCallback(
     (
       action: DocxEditorStateAction
@@ -30301,9 +30911,38 @@ export function useDocxEditor(
         canonicalEditorStateRef.current = next;
         dispatchCanonicalEditorState(action);
       }
+      if (next.model !== previous.model) {
+        storeRevisionRef.current += 1;
+        const source = storeChangeSourceRef.current;
+        storeChangeHub.push({
+          revision: storeRevisionRef.current,
+          origin:
+            source?.origin ??
+            (action.type === "undo"
+              ? "undo"
+              : action.type === "redo"
+              ? "redo"
+              : "user"),
+          ...(source?.label ? { label: source.label } : {}),
+          previous: previous.model,
+          model: next.model,
+        });
+        // Listeners run once the command that made the change has finished
+        // its own bookkeeping, never part-way through it.
+        if (
+          storeChangeHub.hasListeners() &&
+          !storeChangeFlushScheduledRef.current
+        ) {
+          storeChangeFlushScheduledRef.current = true;
+          queueMicrotask(() => {
+            storeChangeFlushScheduledRef.current = false;
+            storeChangeHub.flush();
+          });
+        }
+      }
       return { previous, next };
     },
-    []
+    [storeChangeHub]
   );
 
   const setModel = React.useCallback<
@@ -30313,11 +30952,18 @@ export function useDocxEditor(
       const currentModel = canonicalEditorStateRef.current.model;
       const nextModel =
         typeof value === "function" ? value(currentModel) : value;
-      applyCanonicalEditorStateAction({
-        type: "commit",
-        patch: { model: nextModel },
-        pushHistory: false,
-      });
+      // Only document loads replace the model this way.
+      const outerSource = storeChangeSourceRef.current;
+      storeChangeSourceRef.current = { origin: "load" };
+      try {
+        applyCanonicalEditorStateAction({
+          type: "commit",
+          patch: { model: nextModel },
+          pushHistory: false,
+        });
+      } finally {
+        storeChangeSourceRef.current = outerSource;
+      }
     },
     [applyCanonicalEditorStateAction]
   );
@@ -30443,6 +31089,12 @@ export function useDocxEditor(
     pendingRunStyle
   );
   const suppressNextDomSelectionRestoreRef = React.useRef(false);
+  // The model a change from outside the viewer produced, when the page's
+  // caret and focus are to be left exactly as they are for it. Named by the
+  // model itself, so it can only ever apply to that one change.
+  const keepDomSelectionForModelRef = React.useRef<DocModel | undefined>(
+    undefined
+  );
   const textCommitBurstRef = React.useRef<TextCommitBurst | undefined>(
     undefined
   );
@@ -30605,8 +31257,19 @@ export function useDocxEditor(
     const nextRange = normalizedCursorState.activeTextRange;
     const selectionChanged = !sameEditorSelection(selection, nextSelection);
     const rangeChanged = !sameTextRange(activeTextRange, nextRange);
+    // A change made from outside the viewer while the user's focus is
+    // elsewhere, or one whose caret the viewer has already carried over
+    // itself: putting the caret back would take focus from where they are.
+    const keepDomSelection = keepDomSelectionForModelRef.current === model;
+    if (keepDomSelection) {
+      keepDomSelectionForModelRef.current = undefined;
+      suppressNextDomSelectionRestoreRef.current = false;
+    }
 
     if (!selectionChanged && !rangeChanged) {
+      if (keepDomSelection) {
+        return;
+      }
       if (suppressNextDomSelectionRestoreRef.current) {
         suppressNextDomSelectionRestoreRef.current = false;
         return;
@@ -30644,6 +31307,9 @@ export function useDocxEditor(
     }
     if (rangeChanged) {
       setActiveTextRangeState(cloneTextRange(nextRange));
+    }
+    if (keepDomSelection) {
+      return;
     }
 
     const nextNonce = historyRestoreNonceRef.current + 1;
@@ -31079,6 +31745,7 @@ export function useDocxEditor(
         type: "commit",
         patch: canonicalPatch,
         pushHistory: patch.pushHistory,
+        historyGroup: patch.historyGroup,
       });
       const selectionChanged = !sameEditorSelection(
         previous.selection,
@@ -31116,7 +31783,11 @@ export function useDocxEditor(
         selectionSessionRef.current === "keyboard" ||
         selectionSessionRef.current === "composition";
       const shouldRequestDomSelectionRestore =
-        selectionChanged || rangeChanged
+        patch.restoreDomSelection === false
+          ? false
+          : patch.restoreDomSelection === true
+          ? true
+          : selectionChanged || rangeChanged
           ? !localSelectionSessionActive ||
             hasExplicitSelectionPatch ||
             hasExplicitRangePatch
@@ -31623,59 +32294,52 @@ export function useDocxEditor(
     setStatus(`Exported ${format.extension.toUpperCase()}`);
   }, [basePackage, fileName, getDocxBytes]);
 
-  const undo = React.useCallback((): void => {
-    textCommitBurstRef.current = undefined;
-    const { previous, next } = applyCanonicalEditorStateAction({
-      type: "undo",
-    });
-    if (next === previous) {
-      setStatus("Nothing to undo");
-      return;
-    }
+  const runHistoryStep = React.useCallback(
+    (
+      step: "undo" | "redo",
+      options?: { restoreDomSelection?: boolean }
+    ): boolean => {
+      textCommitBurstRef.current = undefined;
+      // A step can put back or take away blocks anywhere in the document,
+      // not only where the user is looking.
+      currentViewerStoreBridge(controllerKeyRef.current)?.holdViewport();
+      const { previous, next } = applyCanonicalEditorStateAction({
+        type: step,
+      });
+      if (next === previous) {
+        setStatus(step === "undo" ? "Nothing to undo" : "Nothing to redo");
+        return false;
+      }
 
-    setHistoryRevision((revision) => revision + 1);
-    suppressSelectionResetRef.current = true;
-    modelRef.current = next.model;
-    selectionRef.current = next.selection;
-    activeTextRangeRef.current = next.activeTextRange;
-    pendingRunStyleRef.current = next.pendingRunStyle;
-    setSelectedFormFieldLocation(undefined);
-    const nextNonce = historyRestoreNonceRef.current + 1;
-    historyRestoreNonceRef.current = nextNonce;
-    setHistoryRestoreRequest({
-      nonce: nextNonce,
-      selection: cloneEditorSelection(next.selection),
-      activeTextRange: cloneTextRange(next.activeTextRange),
-    });
-    setStatus("Undo");
-  }, [applyCanonicalEditorStateAction]);
+      setHistoryRevision((revision) => revision + 1);
+      suppressSelectionResetRef.current = true;
+      modelRef.current = next.model;
+      selectionRef.current = next.selection;
+      activeTextRangeRef.current = next.activeTextRange;
+      pendingRunStyleRef.current = next.pendingRunStyle;
+      setSelectedFormFieldLocation(undefined);
+      if (options?.restoreDomSelection !== false) {
+        const nextNonce = historyRestoreNonceRef.current + 1;
+        historyRestoreNonceRef.current = nextNonce;
+        setHistoryRestoreRequest({
+          nonce: nextNonce,
+          selection: cloneEditorSelection(next.selection),
+          activeTextRange: cloneTextRange(next.activeTextRange),
+        });
+      }
+      setStatus(step === "undo" ? "Undo" : "Redo");
+      return true;
+    },
+    [applyCanonicalEditorStateAction]
+  );
+
+  const undo = React.useCallback((): void => {
+    runHistoryStep("undo");
+  }, [runHistoryStep]);
 
   const redo = React.useCallback((): void => {
-    textCommitBurstRef.current = undefined;
-    const { previous, next } = applyCanonicalEditorStateAction({
-      type: "redo",
-    });
-    if (next === previous) {
-      setStatus("Nothing to redo");
-      return;
-    }
-
-    setHistoryRevision((revision) => revision + 1);
-    suppressSelectionResetRef.current = true;
-    modelRef.current = next.model;
-    selectionRef.current = next.selection;
-    activeTextRangeRef.current = next.activeTextRange;
-    pendingRunStyleRef.current = next.pendingRunStyle;
-    setSelectedFormFieldLocation(undefined);
-    const nextNonce = historyRestoreNonceRef.current + 1;
-    historyRestoreNonceRef.current = nextNonce;
-    setHistoryRestoreRequest({
-      nonce: nextNonce,
-      selection: cloneEditorSelection(next.selection),
-      activeTextRange: cloneTextRange(next.activeTextRange),
-    });
-    setStatus("Redo");
-  }, [applyCanonicalEditorStateAction]);
+    runHistoryStep("redo");
+  }, [runHistoryStep]);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -35627,6 +36291,295 @@ export function useDocxEditor(
     [applyModelChange]
   );
   tableGridResizeCommitByController.set(syncPaginationInfo as object, commitTableGridGeometry);
+
+  // The document store. One object for the life of the editor: its methods
+  // read the canonical state when called, so holding on to it across renders
+  // is safe in a way that holding on to the controller is not.
+  const storeRuntimeRef = React.useRef({ getDocxBytes });
+  storeRuntimeRef.current = { getDocxBytes };
+  // Viewers register under the controller's key as it is now. The key is a
+  // callback that never changes in a running app, but a hot reload of the
+  // component that owns the editor makes a new one while this store lives on.
+  // Looked up under the key it began with, the store would then find no
+  // viewer and carry on as if none were mounted: nothing revealed, the page
+  // not held still, the caret not carried.
+  const controllerKeyRef = React.useRef<object>(syncPaginationInfo);
+  controllerKeyRef.current = syncPaginationInfo;
+  const [documentStore] = React.useState<DocxDocumentStore>(() => {
+    const viewerBridge = (): ViewerStoreBridge | undefined =>
+      currentViewerStoreBridge(controllerKeyRef.current);
+
+    // With a viewer mounted, render before returning: the viewer's event
+    // handlers address paragraphs by position, and must never run against a
+    // tree that is one change behind the model.
+    const runAndRender = (
+      viewer: ViewerStoreBridge | undefined,
+      run: () => void
+    ): void => {
+      if (viewer) {
+        flushSync(run);
+      } else {
+        run();
+      }
+    };
+
+    const commit = (
+      update: (model: DocModel) => DocModel | undefined,
+      options: DocxStoreCommitOptions = {}
+    ): boolean => {
+      const viewer = viewerBridge();
+      // Text the user has typed that the model does not hold yet goes in
+      // first, as their own undo step, so the change starts from what they see.
+      viewer?.settlePendingInput();
+      const editorHasFocus = viewer?.hasFocus() ?? false;
+      textCommitBurstRef.current = undefined;
+      viewer?.holdViewport();
+
+      let committed = false;
+      let viewerKeepsCaret = false;
+      const outerSource = storeChangeSourceRef.current;
+      storeChangeSourceRef.current = {
+        origin: options.origin ?? "user",
+        ...(options.label ? { label: options.label } : {}),
+      };
+      try {
+        runAndRender(viewer, () => {
+          committed = dispatchEditorTransaction((current) => {
+            if (isOpenDocumentModel(current.model)) {
+              return undefined;
+            }
+            const updated = update(current.model);
+            if (!updated || updated === current.model) {
+              return undefined;
+            }
+            const nextModel = ensureDocModelBlockIds(updated);
+            const held: DocxCursor = {
+              selection: current.selection,
+              activeTextRange: current.activeTextRange,
+            };
+            const carried = viewer?.carryCursor(current.model, nextModel, held);
+            const cursor =
+              carried?.cursor ??
+              remapDocxCursor(
+                current.model,
+                nextModel,
+                held,
+                editableParagraphText
+              );
+            viewerKeepsCaret = carried?.keepsCaret ?? false;
+            // Focus in a chat box, or anywhere else outside the document,
+            // stays where it is; and a caret the viewer has carried itself is
+            // already where it belongs.
+            const leaveDomSelection = !editorHasFocus || viewerKeepsCaret;
+            if (leaveDomSelection) {
+              keepDomSelectionForModelRef.current = nextModel;
+            }
+            const cursorMoved =
+              cursor.selection !== current.selection ||
+              cursor.activeTextRange !== current.activeTextRange;
+            // Toolbar commands fall back to the last range the user held in
+            // the document; it has to follow its text as well.
+            const lastRange = lastInViewerActiveTextRangeRef.current;
+            if (lastRange) {
+              lastInViewerActiveTextRangeRef.current = remapDocxCursor(
+                current.model,
+                nextModel,
+                {
+                  selection: selectionFromTextRangeLocation(
+                    lastRange.start.location
+                  ),
+                  activeTextRange: lastRange,
+                },
+                editableParagraphText
+              ).activeTextRange;
+            }
+            return {
+              model: nextModel,
+              ...(cursorMoved
+                ? {
+                    selection: cursor.selection,
+                    activeTextRange: cursor.activeTextRange,
+                  }
+                : {}),
+              historyGroup: options.group,
+              clearSelectedFormField: true,
+              ...(options.label ? { status: options.label } : {}),
+              ...(leaveDomSelection ? { restoreDomSelection: false } : {}),
+            };
+          });
+          if (committed) {
+            setHistoryRevision((revision) => revision + 1);
+          } else {
+            keepDomSelectionForModelRef.current = undefined;
+            viewerKeepsCaret = false;
+          }
+        });
+      } finally {
+        storeChangeSourceRef.current = outerSource;
+      }
+      if (viewerKeepsCaret) {
+        viewer?.settleCaret(canonicalEditorStateRef.current.activeTextRange);
+      }
+      storeChangeHub.flush();
+      return committed;
+    };
+
+    const stepHistory = (step: "undo" | "redo"): boolean => {
+      const viewer = viewerBridge();
+      viewer?.settlePendingInput();
+      const editorHasFocus = viewer?.hasFocus() ?? false;
+      let changed = false;
+      runAndRender(viewer, () => {
+        changed = runHistoryStep(step, {
+          restoreDomSelection: editorHasFocus,
+        });
+        if (changed && !editorHasFocus) {
+          // Undo from a button outside the document: the step is taken back
+          // and focus stays on the button.
+          keepDomSelectionForModelRef.current =
+            canonicalEditorStateRef.current.model;
+        }
+      });
+      storeChangeHub.flush();
+      return changed;
+    };
+
+    const rangeForTarget = (
+      target: DocxStoreRange
+    ): DocxTextRange | undefined => {
+      const model = canonicalEditorStateRef.current.model;
+      const location = indexDocxCursorTargets(model).paragraphs.get(
+        target.block
+      );
+      const paragraph = location
+        ? docxBlockAtLocation(model, location)?.paragraph
+        : undefined;
+      if (!location || !paragraph) {
+        return undefined;
+      }
+      const length = editableParagraphText(paragraph).length;
+      const start = clampNumber(Math.round(target.start ?? 0), 0, length);
+      const end = clampNumber(Math.round(target.end ?? length), start, length);
+      return {
+        start: { location: cloneTextRangeLocation(location), offset: start },
+        end: { location: cloneTextRangeLocation(location), offset: end },
+      };
+    };
+
+    const reveal = (target: DocxStoreRange): boolean => {
+      const root = viewerBridge()?.root();
+      const model = canonicalEditorStateRef.current.model;
+      if (!root || !collectBodyBlockIds(model).has(target.block)) {
+        return false;
+      }
+      const ranged =
+        target.start !== undefined &&
+        target.end !== undefined &&
+        target.end > target.start;
+      // What can be seen already stays where it is: only a block that is cut
+      // off or out of sight moves the page. For part of a paragraph, the
+      // whole paragraph has to be showing to be sure the part is.
+      const pieces = root.querySelectorAll<HTMLElement>(
+        `[data-docx-source-id="${CSS.escape(target.block)}"]`
+      );
+      if (isDocxSourceOnScreen(pieces, ranged)) {
+        return true;
+      }
+      // A block is as wide as its page. In a window narrower than the page,
+      // bringing it into view would also line its edge up with the window's
+      // and push the page's margin out of sight, so the page is put back
+      // where it stood from side to side. Part of a line may lie off to one
+      // side, and is followed there.
+      const sideways = ranged ? [] : sidewaysScrollAround(pieces[0] ?? root);
+      revealDocxSource(
+        root,
+        ranged
+          ? {
+              documentId: model.metadata.documentId ?? "",
+              nodeId: target.block,
+              partName: "word/document.xml",
+              story: "body",
+              start: target.start,
+              end: target.end,
+              offsetEncoding: "utf-16",
+            }
+          : target.block
+      );
+      for (const [element, left] of sideways) {
+        if (element.scrollLeft !== left) {
+          element.scrollLeft = left;
+        }
+      }
+      return true;
+    };
+
+    return {
+      getModel: () => canonicalEditorStateRef.current.model,
+      getRevision: () => storeRevisionRef.current,
+      getReadOnlyReason: () =>
+        isOpenDocumentModel(canonicalEditorStateRef.current.model)
+          ? OPEN_DOCUMENT_VIEW_ONLY_REASON
+          : undefined,
+      commit,
+      undo: () => stepHistory("undo"),
+      redo: () => stepHistory("redo"),
+      canUndo: () => canonicalEditorStateRef.current.history.past.length > 0,
+      canRedo: () => canonicalEditorStateRef.current.history.future.length > 0,
+      subscribe: (listener) => storeChangeHub.subscribe(listener),
+      getDocxBytes: () => storeRuntimeRef.current.getDocxBytes(),
+      view: {
+        reveal,
+        select(target) {
+          const viewer = viewerBridge();
+          const range = rangeForTarget(target);
+          if (!viewer?.root() || !range) {
+            return false;
+          }
+          viewer.settlePendingInput();
+          lastInViewerActiveTextRangeRef.current = cloneTextRange(range);
+          runAndRender(viewer, () => {
+            dispatchEditorTransaction(() => ({
+              selection: selectionFromTextRangeLocation(range.start.location),
+              activeTextRange: range,
+              restoreDomSelection: true,
+            }));
+          });
+          reveal(target);
+          return true;
+        },
+        getContext(): DocxStoreViewContext {
+          const viewer = viewerBridge();
+          const state = canonicalEditorStateRef.current;
+          // Where the page is ahead of the model, the page is right. Failing
+          // that, the model's caret; and with focus elsewhere, the last place
+          // the user held in the document.
+          const range =
+            viewer?.liveRange() ??
+            state.activeTextRange ??
+            lastInViewerActiveTextRangeRef.current;
+          const position = (
+            boundary: DocxTextRangeBoundary
+          ): { block: string; offset: number } | undefined => {
+            const found = docxBlockAtLocation(state.model, boundary.location);
+            return found
+              ? { block: found.block, offset: boundary.offset }
+              : undefined;
+          };
+          const normalized = range ? normalizeTextRange(range) : undefined;
+          const start = normalized ? position(normalized.start) : undefined;
+          const end = normalized ? position(normalized.end) : undefined;
+          const root = viewer?.root();
+          return {
+            ...(start && end ? { selection: { start, end } } : {}),
+            visibleBlocks: root
+              ? visibleBlockIdsInViewer(root, state.model)
+              : [],
+          };
+        },
+      },
+    };
+  });
+  documentStoreByController.set(syncPaginationInfo as object, documentStore);
 
   const controller: DocxEditorController = {
     model,
@@ -50621,6 +51574,295 @@ export function DocxEditorViewer({
     [commitSectionParagraphDraft]
   );
 
+  // What the document store needs from this viewer. The closures are replaced
+  // on every render so they always see the current model and callbacks; the
+  // registered object delegates to them and stays the same.
+  const storeBridgeRef = React.useRef<ViewerStoreBridge | undefined>(undefined);
+  storeBridgeRef.current = {
+    root: () => viewerRootRef.current,
+    holdViewport: () => {
+      const rootElement = viewerRootRef.current;
+      if (rootElement) {
+        holdDocxViewport(rootElement);
+      }
+    },
+    hasFocus: () => {
+      const rootElement = viewerRootRef.current;
+      const activeElement =
+        typeof document === "undefined" ? null : document.activeElement;
+      return Boolean(
+        rootElement &&
+          activeElement &&
+          activeElement !== document.body &&
+          rootElement.contains(activeElement)
+      );
+    },
+    liveRange: () => {
+      // The layout-drawn paragraphs keep the model's caret current as the
+      // user types, so only a caret held by the browser itself, in a
+      // contenteditable host, can be ahead of the model.
+      const activeElement =
+        typeof document === "undefined" ? null : document.activeElement;
+      if (
+        isReadOnly ||
+        !(activeElement instanceof HTMLElement) ||
+        !activeElement.isContentEditable ||
+        !viewerRootRef.current?.contains(activeElement)
+      ) {
+        return undefined;
+      }
+      return resolveActiveRangeFromDomSelection();
+    },
+    settlePendingInput: () => {
+      if (!isReadOnly) {
+        // Cells that hold a nested table, and headers and footers, keep typed
+        // text in the page until focus leaves them. Commit it now.
+        tableCellDraftsRef.current.forEach((_, draftKey) => {
+          const [tableIndex, rowIndex, cellIndex] = draftKey
+            .split(":")
+            .map((part) => Number.parseInt(part, 10));
+          const element = tableCellEditorElementsRef.current.get(draftKey);
+          const tableNode =
+            tableIndex === undefined ? undefined : editor.model.nodes[tableIndex];
+          const cell =
+            tableNode?.type === "table" &&
+            rowIndex !== undefined &&
+            cellIndex !== undefined
+              ? tableNode.rows[rowIndex]?.cells[cellIndex]
+              : undefined;
+          if (
+            element &&
+            cell &&
+            tableIndex !== undefined &&
+            rowIndex !== undefined &&
+            cellIndex !== undefined
+          ) {
+            commitTableCellDraftFromElement(
+              tableIndex,
+              rowIndex,
+              cellIndex,
+              tableCellParagraphs(cell.nodes),
+              draftKey,
+              element
+            );
+          }
+        });
+        if (activeHeaderFooterEdit) {
+          const container =
+            activeHeaderFooterEdit.region === "header"
+              ? pageHeaderElementsRef.current.get(activeHeaderFooterEdit.pageIndex)
+              : pageFooterElementsRef.current.get(activeHeaderFooterEdit.pageIndex);
+          if (container) {
+            commitSectionRegionDraftsFromContainer(
+              container,
+              activeHeaderFooterEdit.region,
+              activeHeaderFooterEdit.partName
+            );
+          }
+        }
+        const textarea = wrappedParagraphTextareaRef.current;
+        const session = activeWrappedParagraphSession;
+        if (textarea && document.activeElement === textarea) {
+          // Typing in a layout-drawn paragraph goes through the hidden
+          // textarea. The page's own selection says nothing about it.
+          if (session && textarea.isConnected) {
+            const composing = session.isComposing || compositionActiveRef.current;
+            const paragraph = getParagraphAtLocation(
+              editor.model,
+              session.location
+            ).paragraph;
+            if (composing) {
+              // Text still being composed is on screen and not in the model.
+              // Put it in, so the change is made to what the user sees and
+              // cannot be written over when the composition ends.
+              if (
+                paragraph &&
+                wrappedParagraphSessionText(paragraph, typography) !==
+                  session.text
+              ) {
+                commitWrappedParagraphTextAtLocation(
+                  session.location,
+                  session.text
+                );
+              }
+            } else if (textarea.value === normalizeTextareaText(session.text)) {
+              // The textarea tells React about a moved caret a moment after
+              // it moves. Take it from the textarea itself.
+              const start = textareaOffsetToSourceOffset(
+                session.text,
+                textarea.selectionStart
+              );
+              const end = textareaOffsetToSourceOffset(
+                session.text,
+                textarea.selectionEnd
+              );
+              if (
+                start !== session.selectionStart ||
+                end !== session.selectionEnd
+              ) {
+                flushSync(() => {
+                  syncWrappedParagraphRange(session.location, start, end, {
+                    textOverride: session.text,
+                    textLength: session.text.length,
+                    anchorOffset:
+                      textarea.selectionDirection === "backward" ? end : start,
+                  });
+                });
+              }
+            }
+          }
+        } else {
+          const domRange = storeBridgeRef.current?.liveRange();
+          if (domRange) {
+            editor.setActiveTextRange(domRange);
+          }
+        }
+      }
+      // From here the model is the truth: a draft left behind would be shown
+      // in place of, or later written over, whatever changes next.
+      editingIntentContinuationRef.current = undefined;
+      tableCellDraftsRef.current.clear();
+      tableCellParagraphDraftsRef.current.clear();
+      sectionParagraphDraftsRef.current.clear();
+    },
+    carryCursor: (previous, next, cursor) => {
+      const textarea = wrappedParagraphTextareaRef.current;
+      // Typing in a layout-drawn paragraph: the hidden textarea has the
+      // keyboard, and the session below is what places the caret.
+      const typing = Boolean(
+        !isReadOnly && textarea && document.activeElement === textarea
+      );
+      // The session counts offsets in the text the layout engine draws.
+      const sessionText = (paragraph: ParagraphNode): string =>
+        wrappedParagraphSessionText(paragraph, typography);
+      // A session follows its paragraph whether or not the keyboard is
+      // attached to it yet: one that pointed at the wrong paragraph would
+      // have the next keystroke land there.
+      const held = activeWrappedParagraphSession;
+      const carried = carryWrappedParagraphSession(
+        held,
+        previous,
+        next,
+        sessionText
+      );
+      if (carried !== held) {
+        setActiveWrappedParagraphSession((current) =>
+          current === held
+            ? carried
+            : carryWrappedParagraphSession(current, previous, next, sessionText)
+        );
+        // A request to place the caret that has not been carried out yet
+        // names the old place. While typing the caret is placed as soon as
+        // the change has rendered; otherwise the request moves with it.
+        wrappedParagraphPendingSelectionRef.current =
+          carried && !typing && wrappedParagraphPendingSelectionRef.current
+            ? {
+                locationKey: carried.locationKey,
+                start: carried.selectionStart,
+                end: carried.selectionEnd,
+                text: carried.text,
+                anchorOffset: carried.anchorOffset,
+              }
+            : undefined;
+      }
+      return {
+        cursor: remapDocxCursor(
+          previous,
+          next,
+          cursor,
+          typing ? sessionText : editableParagraphText
+        ),
+        keepsCaret: typing,
+      };
+    },
+    settleCaret: (range) => {
+      if (isReadOnly) {
+        return;
+      }
+      const session = activeWrappedParagraphSession;
+      const textarea = wrappedParagraphTextareaRef.current;
+      if (!session || !textarea?.isConnected) {
+        // The paragraph being typed in is gone, or is no longer drawn by the
+        // layout engine. Put the caret where the model has it.
+        const start = range ? normalizeTextRange(range).start : undefined;
+        if (start && storeBridgeRef.current?.root()) {
+          focusParagraphLocationAtOffset(
+            paragraphLocationFromTextRangeLocation(start.location),
+            start.offset
+          );
+        }
+        return;
+      }
+      if (compositionActiveRef.current && !session.isComposing) {
+        // The paragraph changed under text that was being composed. That text
+        // is in the model; end the composition so it is not entered twice.
+        compositionActiveRef.current = false;
+        if (document.activeElement === textarea) {
+          textarea.blur();
+        }
+      }
+      if (
+        session.isComposing ||
+        textarea.value !== normalizeTextareaText(session.text)
+      ) {
+        return;
+      }
+      // The textarea may be a new element in the paragraph's new place, and a
+      // textarea whose text was replaced has its caret at the end. Attach the
+      // keyboard and place the caret now, before the next keystroke.
+      if (document.activeElement !== textarea) {
+        textarea.focus({ preventScroll: true });
+      }
+      const start = sourceOffsetToTextareaOffset(
+        session.text,
+        session.selectionStart
+      );
+      const end = Math.max(
+        start,
+        sourceOffsetToTextareaOffset(session.text, session.selectionEnd)
+      );
+      const direction =
+        session.anchorOffset === session.selectionEnd &&
+        session.selectionStart !== session.selectionEnd
+          ? "backward"
+          : "forward";
+      try {
+        if (
+          textarea.selectionStart !== start ||
+          textarea.selectionEnd !== end ||
+          textarea.selectionDirection !== direction
+        ) {
+          textarea.setSelectionRange(start, end, direction);
+        }
+      } catch {
+        // The session stays the truth; the next selection sync applies it.
+      }
+    },
+  };
+  // A view of chosen pages only is a preview of the document, not a place the
+  // user works in: it does not stand for the editor.
+  const standsForEditor = pageIndexes === undefined;
+  React.useEffect(() => {
+    if (!standsForEditor) {
+      return;
+    }
+    const key = viewerZoomControllerKey(editor);
+    const bridge: ViewerStoreBridge = {
+      root: () => storeBridgeRef.current?.root() ?? null,
+      hasFocus: () => storeBridgeRef.current?.hasFocus() ?? false,
+      liveRange: () => storeBridgeRef.current?.liveRange(),
+      settlePendingInput: () => storeBridgeRef.current?.settlePendingInput(),
+      carryCursor: (previous, next, cursor) =>
+        storeBridgeRef.current?.carryCursor(previous, next, cursor) ?? {
+          cursor: remapDocxCursor(previous, next, cursor, editableParagraphText),
+          keepsCaret: false,
+        },
+      settleCaret: (range) => storeBridgeRef.current?.settleCaret(range),
+      holdViewport: () => storeBridgeRef.current?.holdViewport(),
+    };
+    return registerViewerStoreBridge(key, bridge);
+  }, [editor.syncPaginationInfo, standsForEditor]);
+
   function closeActiveHeaderFooterEdit(activeEdit: {
     region: DocxSectionRegion;
     partName: string;
@@ -55853,7 +57095,13 @@ export function DocxEditorViewer({
                 padding: 0,
                 margin: 0,
                 resize: "none",
-                overflow: "clip",
+                // The paragraph's whole text sits in this one-pixel box, so
+                // its own caret is far below the line the user sees. A
+                // textarea that can scroll keeps that caret inside the box.
+                // One that cannot ("clip") has the browser scroll the page
+                // instead, to bring the hidden caret into view, on every
+                // keystroke.
+                overflow: "hidden",
                 outline: "none",
                 zIndex: 5,
               }}
