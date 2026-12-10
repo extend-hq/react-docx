@@ -27,6 +27,7 @@ import { tableRowHasWholeMergeGeometry } from "./table-row-measurement";
 import { TableRowHandles } from "./table-row-handles";
 import { bodyAutomaticParagraphSpacingPx } from "./paragraph-auto-spacing";
 import * as React from "react";
+import { MoveIcon } from "@hugeicons/core-free-icons";
 import type { Properties as CssProperties } from "csstype";
 import { flushSync } from "react-dom";
 import {
@@ -1127,6 +1128,15 @@ const TABLE_RESIZE_HANDLE_STYLE: React.CSSProperties = {
   boxShadow: "0 1px 2px rgba(0, 0, 0, 0.14)",
   pointerEvents: "none",
 };
+
+function MoveHandleIcon(): React.JSX.Element {
+  return (
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      {MoveIcon.map(([tag, attributes]) => React.createElement(tag, { ...attributes, strokeWidth: 2 }))}
+    </svg>
+  );
+}
+
 const TABLE_MOVE_HANDLE_STYLE: React.CSSProperties = {
   width: TABLE_MOVE_HANDLE_SIZE,
   height: TABLE_MOVE_HANDLE_SIZE,
@@ -39654,24 +39664,7 @@ function renderHeaderNode(
               ...nestedTableMoveHandleToneStyle,
             }}
           >
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 2v20" />
-              <path d="m7 7 5-5 5 5" />
-              <path d="m7 17 5 5 5-5" />
-              <path d="M2 12h20" />
-              <path d="m7 7-5 5 5 5" />
-              <path d="m17 7 5 5-5 5" />
-            </svg>
+            <MoveHandleIcon />
           </span>
         </span>
       ) : null}
@@ -62806,24 +62799,7 @@ export function DocxEditorViewer({
                       ...tableMoveHandleToneStyle,
                     }}
                   >
-                    <svg
-                      width="11"
-                      height="11"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M12 2v20" />
-                      <path d="m7 7 5-5 5 5" />
-                      <path d="m7 17 5 5 5-5" />
-                      <path d="M2 12h20" />
-                      <path d="m7 7-5 5 5 5" />
-                      <path d="m17 7 5 5-5 5" />
-                    </svg>
+                    <MoveHandleIcon />
                   </span>
                 </span>
               ) : null}
@@ -65863,24 +65839,7 @@ export function DocxEditorViewer({
                             ...TABLE_MOVE_HANDLE_STYLE,
                           }}
                         >
-                          <svg
-                            width="11"
-                            height="11"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M12 2v20" />
-                            <path d="m7 7 5-5 5 5" />
-                            <path d="m7 17 5 5 5-5" />
-                            <path d="M2 12h20" />
-                            <path d="m7 7-5 5 5 5" />
-                            <path d="m17 7 5 5-5 5" />
-                          </svg>
+                          <MoveHandleIcon />
                         </span>
                       </span>
                     ) : null}
@@ -66083,24 +66042,7 @@ export function DocxEditorViewer({
                                   }
                                 >
                                   <span style={{ ...TABLE_MOVE_HANDLE_STYLE }}>
-                                    <svg
-                                      width="11"
-                                      height="11"
-                                      viewBox="0 0 24 24"
-                                      fill="none"
-                                      stroke="currentColor"
-                                      strokeWidth="2"
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      aria-hidden="true"
-                                    >
-                                      <path d="M12 2v20" />
-                                      <path d="m7 7 5-5 5 5" />
-                                      <path d="m7 17 5 5-5 5" />
-                                      <path d="M2 12h20" />
-                                      <path d="m7 7-5 5 5 5" />
-                                      <path d="m17 7 5 5-5 5" />
-                                    </svg>
+                                    <MoveHandleIcon />
                                   </span>
                                 </span>
                               ) : null}

@@ -30,57 +30,14 @@ import {
 } from "@extend-ai/react-docx";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
-  Baseline,
-  Bold,
-  Check,
-  Code,
-  Columns2,
-  Download,
-  FileText,
-  FolderOpen,
-  Highlighter,
-  ImagePlus,
-  Italic,
-  Link2,
-  List,
-  ListChevronsUpDown,
-  ListOrdered,
-  Lock,
-  Minus,
-  Moon,
-  MoveHorizontal,
-  Plus,
-  Proportions,
-  RectangleVertical,
-  Redo2,
-  Ruler,
-  Scaling,
-  Settings2,
-  Strikethrough,
-  Subscript,
-  Sun,
-  Superscript,
-  Table2,
-  TextAlignCenter,
-  TextAlignEnd,
-  TextAlignJustify,
-  TextAlignStart,
-  Trash2,
-  Underline,
-  Undo2,
-  Upload,
-  X,
-  ZoomIn,
-  ZoomOut,
-} from "lucide-react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
+  ArrowDown02Icon,
   ArrowExpandDiagonal01Icon,
   ArrowExpandDiagonal02Icon,
+  ArrowHorizontalIcon,
+  ArrowLeft02Icon,
+  ArrowRight02Icon,
+  ArrowUp02Icon,
+  AspectRatioIcon,
   BorderAll01Icon,
   BorderBottom01Icon,
   BorderHorizontalIcon,
@@ -90,11 +47,52 @@ import {
   BorderRight01Icon,
   BorderTop01Icon,
   BorderVerticalIcon,
+  Cancel01Icon,
+  CodeIcon,
   Copy01Icon,
+  Delete02Icon,
+  Download01Icon,
+  File01Icon,
+  FileEmpty02Icon,
   FilePasteIcon,
+  FitToScreenIcon,
+  FolderOpenIcon,
+  GridTableIcon,
+  HighlighterIcon,
+  ImageAdd01Icon,
+  LayoutTwoColumnIcon,
+  LeftToRightListBulletIcon,
+  LeftToRightListNumberIcon,
   LineIcon,
+  Link01Icon,
+  MinusSignIcon,
+  Moon02Icon,
+  ParagraphSpacingIcon,
+  PlusSignIcon,
+  RedoIcon,
+  RulerIcon,
   Scissor01Icon,
+  SearchAddIcon,
+  SearchMinusIcon,
+  SlidersHorizontalIcon,
+  SquareLock01Icon,
+  Sun03Icon,
+  TextAlignCenterIcon,
+  TextAlignJustifyCenterIcon,
+  TextAlignLeftIcon,
+  TextAlignRightIcon,
+  TextBoldIcon,
+  TextColorIcon,
+  TextItalicIcon,
+  TextStrikethroughIcon,
+  TextSubscriptIcon,
+  TextSuperscriptIcon,
+  TextUnderlineIcon,
+  Tick02Icon,
+  UndoIcon,
+  Upload01Icon,
 } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { useTheme } from "next-themes";
 
 import { AgentPanel } from "@/agent/agent-panel";
@@ -976,25 +974,25 @@ function contextActionIcon(
 ): React.ReactNode {
   switch (actionId) {
     case "insert-row-above":
-      return <ArrowUp className="size-4" />;
+      return <HugeiconsIcon icon={ArrowUp02Icon} aria-hidden="true" className="size-4" />;
     case "insert-row-below":
-      return <ArrowDown className="size-4" />;
+      return <HugeiconsIcon icon={ArrowDown02Icon} aria-hidden="true" className="size-4" />;
     case "insert-column-left":
-      return <ArrowLeft className="size-4" />;
+      return <HugeiconsIcon icon={ArrowLeft02Icon} aria-hidden="true" className="size-4" />;
     case "insert-column-right":
-      return <ArrowRight className="size-4" />;
+      return <HugeiconsIcon icon={ArrowRight02Icon} aria-hidden="true" className="size-4" />;
     case "delete-row":
     case "delete-column":
     case "delete-table":
-      return <Trash2 className="size-4" />;
+      return <HugeiconsIcon icon={Delete02Icon} aria-hidden="true" className="size-4" />;
     case "image-bring-to-front":
     case "image-bring-forward":
     case "image-in-front-of-text":
-      return <ArrowUp className="size-4" />;
+      return <HugeiconsIcon icon={ArrowUp02Icon} aria-hidden="true" className="size-4" />;
     case "image-send-to-back":
     case "image-send-backward":
     case "image-behind-text":
-      return <ArrowDown className="size-4" />;
+      return <HugeiconsIcon icon={ArrowDown02Icon} aria-hidden="true" className="size-4" />;
     case "cut":
       return (
         <HugeiconsIcon
@@ -1094,7 +1092,7 @@ function renderMenuAction(
   runAction: DocxContextMenuRenderProps["runAction"]
 ): React.ReactNode {
   const icon = action.checked ? (
-    <Check className="size-4" />
+    <HugeiconsIcon icon={Tick02Icon} aria-hidden="true" className="size-4" />
   ) : (
     contextActionIcon(action.id)
   );
@@ -3000,7 +2998,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.undo}
           {...keepSelection}
         >
-          <Undo2 />
+          <HugeiconsIcon icon={UndoIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Redo"
@@ -3009,7 +3007,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.redo}
           {...keepSelection}
         >
-          <Redo2 />
+          <HugeiconsIcon icon={RedoIcon} aria-hidden="true" />
         </RibbonButton>
       </RibbonGroup>
 
@@ -3078,7 +3076,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.toggleBold}
           {...keepSelection}
         >
-          <Bold />
+          <HugeiconsIcon icon={TextBoldIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Italic"
@@ -3088,7 +3086,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.toggleItalic}
           {...keepSelection}
         >
-          <Italic />
+          <HugeiconsIcon icon={TextItalicIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Underline"
@@ -3098,7 +3096,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.toggleUnderline}
           {...keepSelection}
         >
-          <Underline />
+          <HugeiconsIcon icon={TextUnderlineIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Strikethrough"
@@ -3107,7 +3105,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.toggleStrike}
           {...keepSelection}
         >
-          <Strikethrough />
+          <HugeiconsIcon icon={TextStrikethroughIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Subscript"
@@ -3117,7 +3115,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.toggleSubscript}
           {...keepSelection}
         >
-          <Subscript />
+          <HugeiconsIcon icon={TextSubscriptIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Superscript"
@@ -3127,7 +3125,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.toggleSuperscript}
           {...keepSelection}
         >
-          <Superscript />
+          <HugeiconsIcon icon={TextSuperscriptIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonColorButton
           palette="highlight"
@@ -3135,7 +3133,7 @@ function PlaygroundApp(): React.JSX.Element {
           clearLabel="No color"
           color={highlightColor}
           disabled={!isEditable}
-          icon={<Highlighter />}
+          icon={<HugeiconsIcon icon={HighlighterIcon} aria-hidden="true" />}
           onApply={(color) => editor.setHighlight(color.toLowerCase())}
           onClear={() => editor.setHighlight(undefined)}
           onColorChange={setHighlightColor}
@@ -3146,7 +3144,7 @@ function PlaygroundApp(): React.JSX.Element {
           clearLabel="Automatic"
           color={fontColor}
           disabled={!isEditable}
-          icon={<Baseline />}
+          icon={<HugeiconsIcon icon={TextColorIcon} aria-hidden="true" />}
           onApply={(color) =>
             editor.setTextColor(normalizeEditorColor(color, "#111827"))
           }
@@ -3163,7 +3161,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => editor.toggleList("unordered")}
           {...keepSelection}
         >
-          <List />
+          <HugeiconsIcon icon={LeftToRightListBulletIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Numbering"
@@ -3172,7 +3170,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => editor.toggleList("ordered")}
           {...keepSelection}
         >
-          <ListOrdered />
+          <HugeiconsIcon icon={LeftToRightListNumberIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Align left"
@@ -3185,7 +3183,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => editor.setAlignment("left")}
           {...keepSelection}
         >
-          <TextAlignStart />
+          <HugeiconsIcon icon={TextAlignLeftIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Center"
@@ -3195,7 +3193,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => editor.setAlignment("center")}
           {...keepSelection}
         >
-          <TextAlignCenter />
+          <HugeiconsIcon icon={TextAlignCenterIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Align right"
@@ -3205,7 +3203,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => editor.setAlignment("right")}
           {...keepSelection}
         >
-          <TextAlignEnd />
+          <HugeiconsIcon icon={TextAlignRightIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Justify"
@@ -3215,7 +3213,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => editor.setAlignment("justify")}
           {...keepSelection}
         >
-          <TextAlignJustify />
+          <HugeiconsIcon icon={TextAlignJustifyCenterIcon} aria-hidden="true" />
         </RibbonButton>
         <Menu>
           <MenuTrigger
@@ -3223,7 +3221,7 @@ function PlaygroundApp(): React.JSX.Element {
               <RibbonMenuButton
                 label="Line and paragraph spacing"
                 showLabel={false}
-                icon={<ListChevronsUpDown />}
+                icon={<HugeiconsIcon icon={ParagraphSpacingIcon} aria-hidden="true" />}
                 disabled={!isEditable}
               />
             }
@@ -3370,7 +3368,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={editor.insertTable}
           {...keepSelection}
         >
-          <Table2 />
+          <HugeiconsIcon icon={GridTableIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Pictures"
@@ -3379,7 +3377,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={() => imageInputRef.current?.click()}
           {...keepSelection}
         >
-          <ImagePlus />
+          <HugeiconsIcon icon={ImageAdd01Icon} aria-hidden="true" />
         </RibbonButton>
       </RibbonGroup>
       <RibbonGroup>
@@ -3391,7 +3389,7 @@ function PlaygroundApp(): React.JSX.Element {
           onClick={openLinkEditor}
           {...keepSelection}
         >
-          <Link2 />
+          <HugeiconsIcon icon={Link01Icon} aria-hidden="true" />
         </RibbonButton>
       </RibbonGroup>
     </>
@@ -3400,14 +3398,14 @@ function PlaygroundApp(): React.JSX.Element {
   const layoutRibbon = (
     <>
       <RibbonGroup className="gap-1 pe-3">
-        <RibbonInfo icon={<Ruler />} label="Margins" value={marginLabel} />
+        <RibbonInfo icon={<HugeiconsIcon icon={RulerIcon} aria-hidden="true" />} label="Margins" value={marginLabel} />
         <RibbonInfo
-          icon={<RectangleVertical />}
+          icon={<HugeiconsIcon icon={FileEmpty02Icon} aria-hidden="true" />}
           label="Orientation"
           value={orientationLabel}
         />
-        <RibbonInfo icon={<Proportions />} label="Size" value={pageSizeLabel} />
-        <RibbonInfo icon={<Columns2 />} label="Columns" value={columnsLabel} />
+        <RibbonInfo icon={<HugeiconsIcon icon={AspectRatioIcon} aria-hidden="true" />} label="Size" value={pageSizeLabel} />
+        <RibbonInfo icon={<HugeiconsIcon icon={LayoutTwoColumnIcon} aria-hidden="true" />} label="Columns" value={columnsLabel} />
       </RibbonGroup>
       <span className="px-3 text-xs text-muted-foreground">
         Page setup is read from the open document.
@@ -3490,7 +3488,7 @@ function PlaygroundApp(): React.JSX.Element {
           }
           onClick={() => shiftZoom(-1)}
         >
-          <ZoomOut />
+          <HugeiconsIcon icon={SearchMinusIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton label="100%" showLabel onClick={() => setZoomPercent(100)} />
         <RibbonButton
@@ -3501,7 +3499,7 @@ function PlaygroundApp(): React.JSX.Element {
           }
           onClick={() => shiftZoom(1)}
         >
-          <ZoomIn />
+          <HugeiconsIcon icon={SearchAddIcon} aria-hidden="true" />
         </RibbonButton>
       </RibbonGroup>
       <RibbonGroup>
@@ -3511,7 +3509,7 @@ function PlaygroundApp(): React.JSX.Element {
           active={zoomPercent === "fit-page"}
           onClick={() => setZoomPercent("fit-page")}
         >
-          <RectangleVertical />
+          <HugeiconsIcon icon={FileEmpty02Icon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Page width"
@@ -3519,7 +3517,7 @@ function PlaygroundApp(): React.JSX.Element {
           active={zoomPercent === "fit-width"}
           onClick={() => setZoomPercent("fit-width")}
         >
-          <MoveHorizontal />
+          <HugeiconsIcon icon={ArrowHorizontalIcon} aria-hidden="true" />
         </RibbonButton>
         <RibbonButton
           label="Automatic"
@@ -3527,7 +3525,7 @@ function PlaygroundApp(): React.JSX.Element {
           active={zoomPercent === "automatic"}
           onClick={() => setZoomPercent("automatic")}
         >
-          <Scaling />
+          <HugeiconsIcon icon={FitToScreenIcon} aria-hidden="true" />
         </RibbonButton>
       </RibbonGroup>
     </>
@@ -3543,7 +3541,7 @@ function PlaygroundApp(): React.JSX.Element {
           disabled={!selectedFormField || !isEditable}
           onClick={() => setFormWidgetDialogOpen(true)}
         >
-          <Settings2 />
+          <HugeiconsIcon icon={SlidersHorizontalIcon} aria-hidden="true" />
         </RibbonButton>
       </RibbonGroup>
       <RibbonGroup className="gap-4 px-3 text-xs">
@@ -3595,7 +3593,7 @@ function PlaygroundApp(): React.JSX.Element {
       <header className="flex h-11 shrink-0 items-center gap-3 px-3">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-brand text-brand-foreground">
-            <FileText className="size-4" />
+            <HugeiconsIcon icon={File01Icon} aria-hidden="true" className="size-4" />
           </div>
           <span className="truncate text-[13px] font-semibold">
             {editor.fileName || "Document1"}
@@ -3621,7 +3619,7 @@ function PlaygroundApp(): React.JSX.Element {
             disabled={editor.isImporting}
             onClick={() => fileInputRef.current?.click()}
           >
-            {editor.isImporting ? <Spinner className="size-4" /> : <FolderOpen />}
+            {editor.isImporting ? <Spinner className="size-4" /> : <HugeiconsIcon icon={FolderOpenIcon} aria-hidden="true" />}
             {editor.isImporting ? "Opening…" : "Open"}
           </Button>
           <Button
@@ -3632,7 +3630,7 @@ function PlaygroundApp(): React.JSX.Element {
             title={viewOnlyReason}
             onClick={editor.exportDocx}
           >
-            <Download />
+            <HugeiconsIcon icon={Download01Icon} aria-hidden="true" />
             Download
           </Button>
           <Button
@@ -3641,7 +3639,7 @@ function PlaygroundApp(): React.JSX.Element {
             variant="ghost"
             render={<a href="/vanilla.html" />}
           >
-            <Code />
+            <HugeiconsIcon icon={CodeIcon} aria-hidden="true" />
             Vanilla JS
           </Button>
           <RibbonDivider />
@@ -3658,7 +3656,7 @@ function PlaygroundApp(): React.JSX.Element {
                 />
               }
             >
-              {isDark ? <Sun /> : <Moon />}
+              {isDark ? <HugeiconsIcon icon={Sun03Icon} aria-hidden="true" /> : <HugeiconsIcon icon={Moon02Icon} aria-hidden="true" />}
             </TooltipTrigger>
             <TooltipPopup side="bottom">
               {isDark ? "Light mode" : "Dark mode"}
@@ -3742,7 +3740,7 @@ function PlaygroundApp(): React.JSX.Element {
                 size="icon-xs"
                 variant="ghost"
               >
-                <X />
+                <HugeiconsIcon icon={Cancel01Icon} aria-hidden="true" />
               </Button>
             </div>
             <div
@@ -3884,7 +3882,7 @@ function PlaygroundApp(): React.JSX.Element {
         <div className="flex-1" />
         {isReadOnly ? (
           <span className="hidden items-center gap-1 sm:flex" title={viewOnlyReason}>
-            <Lock className="size-3" />
+            <HugeiconsIcon icon={SquareLock01Icon} aria-hidden="true" className="size-3" />
             {viewOnlyReason ? "View-only" : "Read-only"}
           </span>
         ) : null}
@@ -3895,7 +3893,7 @@ function PlaygroundApp(): React.JSX.Element {
             onClick={() => shiftZoom(-1)}
             type="button"
           >
-            <Minus className="size-3" />
+            <HugeiconsIcon icon={MinusSignIcon} aria-hidden="true" className="size-3" />
           </button>
           <Slider
             aria-label="Zoom level"
@@ -3913,7 +3911,7 @@ function PlaygroundApp(): React.JSX.Element {
             onClick={() => shiftZoom(1)}
             type="button"
           >
-            <Plus className="size-3" />
+            <HugeiconsIcon icon={PlusSignIcon} aria-hidden="true" className="size-3" />
           </button>
           <Select
             items={ZOOM_ITEMS}
@@ -3951,7 +3949,7 @@ function PlaygroundApp(): React.JSX.Element {
       {isReadOnly && isImportDragOver ? (
         <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-[2px]">
           <div className="flex flex-col items-center gap-2 rounded-xl border-2 border-dashed border-brand/60 bg-background px-10 py-8 text-center shadow-lg">
-            <Upload className="size-6 text-brand" />
+            <HugeiconsIcon icon={Upload01Icon} aria-hidden="true" className="size-6 text-brand" />
             <div className="text-sm font-medium">Drop a Word or OpenDocument file to open it</div>
             <div className="text-xs text-muted-foreground">
               Read-only mode blocks editing, but opening files still works.

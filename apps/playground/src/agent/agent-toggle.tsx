@@ -1,6 +1,7 @@
 import * as React from "react";
 import type { DocxDocumentStore } from "@extend-ai/react-docx/agent";
-import { Sparkles } from "lucide-react";
+import { SparklesIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { agentChatFor, useAgentChatState } from "./use-agent-chat";
@@ -30,7 +31,7 @@ export const AgentToggle = React.memo(function AgentToggle({
       size="sm"
       variant="ghost"
     >
-      <Sparkles className="size-3.5! text-brand opacity-100!" />
+      <HugeiconsIcon icon={SparklesIcon} aria-hidden="true" className="size-3.5! text-brand opacity-100!" />
       {open ? "Close agent" : "Open agent"}
       {running && !open ? (
         <span

@@ -4,27 +4,28 @@ import type {
   DocxDocumentStore,
 } from "@extend-ai/react-docx/agent";
 import {
-  ArrowLeft,
-  ArrowUp,
-  Brain,
-  ChevronRight,
-  CircleAlert,
-  FileText,
-  LocateFixed,
-  Minus,
-  PenLine,
-  Pencil,
-  Plus,
-  Search,
-  Settings2,
-  Sparkles,
-  Square,
-  SquarePen,
-  TextSelect,
-  Undo2,
-  Wrench,
-  X,
-} from "lucide-react";
+  AlertCircleIcon,
+  ArrowLeft02Icon,
+  ArrowRight01Icon,
+  ArrowUp02Icon,
+  BrainIcon,
+  Cancel01Icon,
+  Edit02Icon,
+  File01Icon,
+  MinusSignIcon,
+  PencilEdit02Icon,
+  PencilIcon,
+  PlusSignIcon,
+  Search01Icon,
+  SlidersHorizontalIcon,
+  SparklesIcon,
+  StopIcon,
+  Target01Icon,
+  TextSelectionIcon,
+  UndoIcon,
+  Wrench01Icon,
+} from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import {
@@ -159,11 +160,11 @@ function ReasoningRow({
   return (
     <Collapsible>
       <CollapsibleTrigger className="group/row flex max-w-full items-center gap-2 rounded-sm text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-        <Brain className="size-4 shrink-0" />
+        <HugeiconsIcon icon={BrainIcon} aria-hidden="true" className="size-4 shrink-0" />
         <span className={cn("truncate", !part.done && "shimmer")}>
           {part.done ? "Thought about it" : "Thinking…"}
         </span>
-        <ChevronRight className="size-3.5 shrink-0 opacity-70 transition-transform group-data-panel-open/row:rotate-90" />
+        <HugeiconsIcon icon={ArrowRight01Icon} aria-hidden="true" className="size-3.5 shrink-0 opacity-70 transition-transform group-data-panel-open/row:rotate-90" />
       </CollapsibleTrigger>
       <CollapsiblePanel>
         <div className="mt-1.5 ms-2 whitespace-pre-wrap border-s-2 ps-3.5 text-muted-foreground text-xs leading-relaxed">
@@ -196,7 +197,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
   switch (part.name) {
     case "docx_read":
       return {
-        icon: <FileText />,
+        icon: <HugeiconsIcon icon={File01Icon} aria-hidden="true" />,
         label: active
           ? "Reading the document…"
           : part.state === "failed"
@@ -221,7 +222,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
           ? structured.total
           : undefined;
       return {
-        icon: <Search />,
+        icon: <HugeiconsIcon icon={Search01Icon} aria-hidden="true" />,
         label: active
           ? `Searching${query}…`
           : part.state === "failed"
@@ -240,21 +241,21 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
     case "docx_edit": {
       if (part.state === "input") {
         return {
-          icon: <PenLine />,
+          icon: <HugeiconsIcon icon={PencilEdit02Icon} aria-hidden="true" />,
           label: writing ? "Writing in the document…" : "Preparing an edit…",
           active,
           tone,
         };
       }
       if (part.state === "running") {
-        return { icon: <PenLine />, label: "Editing…", active, tone };
+        return { icon: <HugeiconsIcon icon={PencilEdit02Icon} aria-hidden="true" />, label: "Editing…", active, tone };
       }
       if (part.state === "abandoned") {
         // Whatever the reason: the turn was stopped, the reply was cut off,
         // or what the model wrote could not be read as an edit. The turn's
         // own status, or what the model says next, tells which.
         return {
-          icon: <PenLine />,
+          icon: <HugeiconsIcon icon={PencilEdit02Icon} aria-hidden="true" />,
           label: "The edit was not made",
           active,
           tone,
@@ -279,7 +280,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
               ? "The edit could not be made"
               : "Nothing to change";
       return {
-        icon: <PenLine />,
+        icon: <HugeiconsIcon icon={PencilEdit02Icon} aria-hidden="true" />,
         label,
         active,
         tone: touched > 0 ? "normal" : tone,
@@ -287,7 +288,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
     }
     default:
       return {
-        icon: <Wrench />,
+        icon: <HugeiconsIcon icon={Wrench01Icon} aria-hidden="true" />,
         label: active ? `Running ${part.name}…` : part.name,
         active,
         tone,
@@ -331,7 +332,7 @@ function ToolRow({
           <MarkerContent className={cn("truncate", summary.active && "shimmer")}>
             {summary.label}
           </MarkerContent>
-          <ChevronRight className="size-3.5! shrink-0 opacity-70 transition-transform group-data-panel-open/row:rotate-90" />
+          <HugeiconsIcon icon={ArrowRight01Icon} aria-hidden="true" className="size-3.5! shrink-0 opacity-70 transition-transform group-data-panel-open/row:rotate-90" />
         </CollapsibleTrigger>
         {writingBlock ? (
           <Button
@@ -340,7 +341,7 @@ function ToolRow({
             size="xs"
             variant="ghost"
           >
-            <LocateFixed />
+            <HugeiconsIcon icon={Target01Icon} aria-hidden="true" />
             Show
           </Button>
         ) : null}
@@ -385,7 +386,7 @@ function ChangeGlyph({
 }: {
   change: ChatChange["change"];
 }): React.ReactElement {
-  const Icon = change === "created" ? Plus : change === "removed" ? Minus : Pencil;
+  const icon = change === "created" ? PlusSignIcon : change === "removed" ? MinusSignIcon : PencilIcon;
   return (
     <span
       className={cn(
@@ -396,7 +397,7 @@ function ChangeGlyph({
       )}
       title={CHANGE_LABELS[change]}
     >
-      <Icon className="size-3" strokeWidth={2.5} />
+      <HugeiconsIcon icon={icon} aria-hidden="true" className="size-3" strokeWidth={2.5} />
     </span>
   );
 }
@@ -434,7 +435,7 @@ function ChangesCard({
             size="xs"
             variant="ghost"
           >
-            <Undo2 />
+            <HugeiconsIcon icon={UndoIcon} aria-hidden="true" />
             Undo
           </Button>
         )}
@@ -577,7 +578,7 @@ const AssistantRow = React.memo(function AssistantRow({
             role="alert"
           >
             <div className="flex items-center gap-2 font-medium text-destructive-foreground">
-              <CircleAlert className="size-4 shrink-0" />
+              <HugeiconsIcon icon={AlertCircleIcon} aria-hidden="true" className="size-4 shrink-0" />
               {ERROR_TITLES[message.error.kind]}
             </div>
             <p className="wrap-anywhere text-foreground/80 text-xs leading-relaxed">
@@ -590,7 +591,7 @@ const AssistantRow = React.memo(function AssistantRow({
                 size="xs"
                 variant="outline"
               >
-                <Settings2 />
+                <HugeiconsIcon icon={SlidersHorizontalIcon} aria-hidden="true" />
                 Open settings
               </Button>
             ) : null}
@@ -600,7 +601,7 @@ const AssistantRow = React.memo(function AssistantRow({
         {message.status === "stopped" ? (
           <Marker className="text-xs">
             <MarkerIcon>
-              <Square className="size-3!" />
+              <HugeiconsIcon icon={StopIcon} aria-hidden="true" className="size-3!" />
             </MarkerIcon>
             <MarkerContent>Stopped</MarkerContent>
           </Marker>
@@ -609,7 +610,7 @@ const AssistantRow = React.memo(function AssistantRow({
         {stopNote ? (
           <Marker className="items-start text-xs">
             <MarkerIcon>
-              <CircleAlert className="size-3.5!" />
+              <HugeiconsIcon icon={AlertCircleIcon} aria-hidden="true" className="size-3.5!" />
             </MarkerIcon>
             <MarkerContent>{stopNote}</MarkerContent>
           </Marker>
@@ -699,7 +700,7 @@ function EmptyState({
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 overflow-y-auto px-6 py-8 text-center">
       <div className="flex size-11 items-center justify-center rounded-xl bg-brand/10 text-brand">
-        <Sparkles className="size-5" />
+        <HugeiconsIcon icon={SparklesIcon} aria-hidden="true" className="size-5" />
       </div>
       <div className="flex max-w-72 flex-col gap-1.5">
         <p className="text-balance font-semibold text-[15px]">
@@ -847,7 +848,7 @@ function Composer({
             title="Harness, model and key"
             type="button"
           >
-            <Settings2 className="size-3.5! shrink-0" />
+            <HugeiconsIcon icon={SlidersHorizontalIcon} aria-hidden="true" className="size-3.5! shrink-0" />
             <span className="truncate">{ready ? modelName : "Set up a model"}</span>
           </button>
           {selection ? (
@@ -855,7 +856,7 @@ function Composer({
               className="flex h-6 min-w-0 items-center gap-1 rounded-md bg-brand/8 px-1.5 text-foreground/80 text-xs dark:bg-brand/16"
               title={`The assistant is told what you have selected:\n${selection}`}
             >
-              <TextSelect className="size-3.5! shrink-0 text-brand" />
+              <HugeiconsIcon icon={TextSelectionIcon} aria-hidden="true" className="size-3.5! shrink-0 text-brand" />
               <span className="truncate">Selection</span>
             </span>
           ) : null}
@@ -868,7 +869,7 @@ function Composer({
                 size="icon-sm"
                 variant="outline"
               >
-                <Square className="size-3! fill-current" />
+                <HugeiconsIcon icon={StopIcon} aria-hidden="true" className="size-3! fill-current" />
               </Button>
             ) : (
               <Button
@@ -878,7 +879,7 @@ function Composer({
                 size="icon-sm"
                 type="submit"
               >
-                <ArrowUp />
+                <HugeiconsIcon icon={ArrowUp02Icon} aria-hidden="true" />
               </Button>
             )}
           </div>
@@ -1017,13 +1018,13 @@ export const AgentPanel = React.memo(function AgentPanel({
               size="icon-sm"
               variant="ghost"
             >
-              <ArrowLeft />
+              <HugeiconsIcon icon={ArrowLeft02Icon} aria-hidden="true" />
             </Button>
             <h2 className="font-semibold text-[13px]">Assistant settings</h2>
           </>
         ) : (
           <>
-            <Sparkles className="size-4 shrink-0 text-brand" />
+            <HugeiconsIcon icon={SparklesIcon} aria-hidden="true" className="size-4 shrink-0 text-brand" />
             <h2 className="font-semibold text-[13px]">Assistant</h2>
             <span className="min-w-0 truncate text-muted-foreground text-xs">
               {harnessInfo(settings.harness).label}
@@ -1038,15 +1039,15 @@ export const AgentPanel = React.memo(function AgentPanel({
                 label="New conversation"
                 onClick={() => chat.reset()}
               >
-                <SquarePen />
+                <HugeiconsIcon icon={Edit02Icon} aria-hidden="true" />
               </HeaderButton>
               <HeaderButton label="Settings" onClick={openSettings}>
-                <Settings2 />
+                <HugeiconsIcon icon={SlidersHorizontalIcon} aria-hidden="true" />
               </HeaderButton>
             </>
           ) : null}
           <HeaderButton label="Close" onClick={onClose}>
-            <X />
+            <HugeiconsIcon icon={Cancel01Icon} aria-hidden="true" />
           </HeaderButton>
         </div>
       </div>

@@ -1,5 +1,12 @@
 import * as React from "react";
-import { Check, ChevronRight, ExternalLink, Eye, EyeOff } from "lucide-react";
+import {
+  ArrowRight01Icon,
+  SquareArrowUpRightIcon,
+  Tick02Icon,
+  ViewIcon,
+  ViewOffIcon,
+} from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -139,7 +146,7 @@ export function AgentSettingsView({
                         "border-brand bg-brand text-brand-foreground"
                     )}
                   >
-                    {selected ? <Check className="size-3" strokeWidth={3} /> : null}
+                    {selected ? <HugeiconsIcon icon={Tick02Icon} aria-hidden="true" className="size-3" strokeWidth={3} /> : null}
                   </span>
                   <span className="min-w-0">
                     <span className="flex flex-wrap items-baseline gap-x-2">
@@ -260,7 +267,7 @@ export function AgentSettingsView({
                 target="_blank"
               >
                 Get a key
-                <ExternalLink className="size-3" />
+                <HugeiconsIcon icon={SquareArrowUpRightIcon} aria-hidden="true" className="size-3" />
               </a>
             </>
           }
@@ -291,7 +298,7 @@ export function AgentSettingsView({
               size="icon"
               variant="outline"
             >
-              {showKey ? <EyeOff /> : <Eye />}
+              {showKey ? <HugeiconsIcon icon={ViewOffIcon} aria-hidden="true" /> : <HugeiconsIcon icon={ViewIcon} aria-hidden="true" />}
             </Button>
           </div>
           <div className="flex items-center justify-between gap-3">
@@ -336,7 +343,7 @@ export function AgentSettingsView({
           defaultOpen={Boolean(baseURL.trim()) || settings.openaiApi !== "auto"}
         >
           <CollapsibleTrigger className="group/advanced flex items-center gap-1 rounded-sm text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-            <ChevronRight className="size-3.5 transition-transform group-data-panel-open/advanced:rotate-90" />
+            <HugeiconsIcon icon={ArrowRight01Icon} aria-hidden="true" className="size-3.5 transition-transform group-data-panel-open/advanced:rotate-90" />
             Advanced
           </CollapsibleTrigger>
           <CollapsiblePanel>

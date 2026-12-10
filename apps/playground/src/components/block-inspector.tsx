@@ -1,6 +1,7 @@
 import * as React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Braces, Download, Loader2 } from "lucide-react";
+import { Download01Icon, Loading03Icon, SourceCodeIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import {
   DOCUMENT_BLOCK_TYPES,
   DocxBlockHighlights,
@@ -205,7 +206,7 @@ export function BlockInspector({
           <h2 className="text-[13px] font-semibold">Blocks</h2>
           <span className="text-xs text-muted-foreground">
             {busy ? (
-              <Loader2 className="size-3 animate-spin" />
+              <HugeiconsIcon icon={Loading03Icon} aria-hidden="true" className="size-3 animate-spin" />
             ) : (
               contentMode === "words" ? `${wordCount} words` : allRows.length
             )}
@@ -218,7 +219,7 @@ export function BlockInspector({
               aria-pressed={showJson}
               onClick={() => setShowJson(!showJson)}
             >
-              <Braces className="size-4" />
+              <HugeiconsIcon icon={SourceCodeIcon} aria-hidden="true" className="size-4" />
             </Button>
             <Button
               variant="ghost"
@@ -227,7 +228,7 @@ export function BlockInspector({
               disabled={!output || busy}
               onClick={download}
             >
-              <Download className="size-4" />
+              <HugeiconsIcon icon={Download01Icon} aria-hidden="true" className="size-4" />
             </Button>
           </div>
         </div>

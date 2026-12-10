@@ -1,5 +1,6 @@
 import * as React from "react";
-import { ChevronDown } from "lucide-react";
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
@@ -91,7 +92,7 @@ export function RibbonMenuButton({
       {icon}
       {showLabel ? <span className="truncate">{label}</span> : null}
       {children}
-      <ChevronDown className="size-3! opacity-60" />
+      <HugeiconsIcon icon={ArrowDown01Icon} aria-hidden="true" className="size-3! opacity-60" />
     </Button>
   );
 }
@@ -195,7 +196,7 @@ export function RibbonColorButton({
             />
           }
         >
-          <ChevronDown className="size-3! opacity-60" />
+          <HugeiconsIcon icon={ArrowDown01Icon} aria-hidden="true" className="size-3! opacity-60" />
         </PopoverTrigger>
         <PopoverPopup align="start" className="w-auto [&>div]:p-2.5" initialFocus={false}>
           <div className="flex flex-col gap-2" {...keepSelection}>
