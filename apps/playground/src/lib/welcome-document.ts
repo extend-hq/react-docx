@@ -11,6 +11,21 @@ type SampleRunStyle = {
   italic?: boolean;
 };
 
+type SampleHeadingLevel = 1 | 2 | 3;
+
+const BODY_RUN_STYLE = {
+  fontFamily: "Calibri",
+  fontSizePt: 11,
+  color: "#111827",
+} satisfies SampleRunStyle;
+
+/** How a heading of each level looks, in the sample and in its styles alike. */
+const HEADING_RUN_STYLES: Record<SampleHeadingLevel, SampleRunStyle> = {
+  1: { fontFamily: "Georgia", fontSizePt: 26, bold: true },
+  2: { fontSizePt: 14, bold: true },
+  3: { fontSizePt: 12, bold: true },
+};
+
 function paragraph(text: string, style: SampleRunStyle = {}) {
   return {
     type: "paragraph" as const,
@@ -18,9 +33,29 @@ function paragraph(text: string, style: SampleRunStyle = {}) {
       {
         type: "text" as const,
         text,
-        style: { fontFamily: "Calibri", fontSizePt: 11, color: "#111827", ...style },
+        style: { ...BODY_RUN_STYLE, ...style },
       },
     ],
+  };
+}
+
+/**
+ * A heading in more than looks. It carries the heading style, so it is named
+ * in the Styles box and listed in an outline, and text added after it starts
+ * as body text instead of taking on the heading's size and weight.
+ */
+function heading(
+  level: SampleHeadingLevel,
+  text: string,
+  style: SampleRunStyle = {}
+) {
+  return {
+    ...paragraph(text, { ...HEADING_RUN_STYLES[level], ...style }),
+    style: {
+      headingLevel: level,
+      styleId: `Heading${level}`,
+      styleName: `Heading ${level}`,
+    },
   };
 }
 
@@ -28,15 +63,15 @@ function paragraph(text: string, style: SampleRunStyle = {}) {
 export function createWelcomeDocumentModel(): DocModel {
   return {
     nodes: [
-      paragraph("A place for ideas.", { fontFamily: "Georgia", fontSizePt: 26, bold: true }),
+      heading(1, "A place for ideas."),
       paragraph("A little room to think, write, and make something.", { fontSizePt: 13 }),
       paragraph(""),
-      paragraph("Welcome to the DOCX playground", { fontSizePt: 15, bold: true }),
+      heading(2, "Welcome to the DOCX playground", { fontSizePt: 15 }),
       paragraph(
         "This document is yours to explore. Click anywhere in the text to make a change, or open a document of your own."
       ),
       paragraph(""),
-      paragraph("Try it out", { fontSizePt: 14, bold: true }),
+      heading(2, "Try it out"),
       paragraph(
         "Switch to read-only mode to preview a document, change the zoom, or export your edits as a DOCX."
       ),
@@ -55,6 +90,13 @@ export function createWelcomeDocumentModel(): DocModel {
           isDefault: true,
           runStyle: { fontFamily: "Calibri", fontSizePt: 11 },
         },
+        ...([1, 2, 3] as const).map((level) => ({
+          id: `Heading${level}`,
+          name: `Heading ${level}`,
+          headingLevel: level,
+          isPrimary: true,
+          runStyle: { ...BODY_RUN_STYLE, ...HEADING_RUN_STYLES[level] },
+        })),
       ],
       defaultParagraphStyleId: "Normal",
     },

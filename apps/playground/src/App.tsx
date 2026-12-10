@@ -96,6 +96,9 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useTheme } from "next-themes";
 
+import { AgentPanel } from "@/agent/agent-panel";
+import { AgentToggle } from "@/agent/agent-toggle";
+import { getDocxEditorStore } from "@/agent/store";
 import { BlockInspector } from "@/components/block-inspector";
 import {
   keepSelection,
@@ -151,6 +154,7 @@ import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { useDocxAgentDevHooks } from "@/lib/agent-dev-hooks";
 import { cn } from "@/lib/utils";
 import { createWelcomeDocumentModel, WELCOME_FILE_NAME } from "@/lib/welcome-document";
 
@@ -1909,6 +1913,10 @@ function PlaygroundApp(): React.JSX.Element {
     starterModel: WELCOME_DOCUMENT,
     initialFileName: WELCOME_FILE_NAME,
   });
+  useDocxAgentDevHooks(editor);
+  const agentStore = getDocxEditorStore(editor);
+  const [showAgent, setShowAgent] = React.useState(false);
+  const closeAgent = React.useCallback(() => setShowAgent(false), []);
   const [showBlocks, setShowBlocks] = React.useState(false);
   const blockViewerRootRef = React.useRef<HTMLDivElement>(null);
   const { documentTheme, setDocumentTheme } = useDocxDocumentTheme(editor);
@@ -3676,6 +3684,11 @@ function PlaygroundApp(): React.JSX.Element {
               checked={isReadOnly}
               onCheckedChange={setIsReadOnly}
             />
+            <AgentToggle
+              store={agentStore}
+              open={showAgent}
+              onOpenChange={setShowAgent}
+            />
           </div>
         </div>
         <div className="mt-1 flex h-11 items-center overflow-x-auto rounded-lg border bg-background px-2 shadow-xs/5 [scrollbar-width:none]">
@@ -3835,6 +3848,14 @@ function PlaygroundApp(): React.JSX.Element {
 
         {showBlocks ? (
           <BlockInspector model={editor.model} rootRef={blockViewerRootRef} />
+        ) : null}
+        {showAgent ? (
+          <AgentPanel
+            store={agentStore}
+            viewerRootRef={blockViewerRootRef}
+            readOnly={isReadOnly}
+            onClose={closeAgent}
+          />
         ) : null}
       </main>
 
