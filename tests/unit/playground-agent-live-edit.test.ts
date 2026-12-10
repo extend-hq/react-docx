@@ -203,6 +203,25 @@ describe("createLiveEdits", () => {
     expect(store.getModel()).toBe(other);
   });
 
+  it("waits for an unambiguous quote and preserves a user's edit to a streaming replacement", async () => {
+    const opened = await open(p("word and word."));
+    const block = opened.short(0);
+    const late = { ops: [{ op: "replaceText", block, find: "word", replace: "the new phrase", occurrence: 2 }] };
+    const json = JSON.stringify(late);
+    const at = json.indexOf('"occurrence"');
+    stream(opened, "a", "turn", json, { upTo: at });
+    expect(opened.texts()).toEqual(["word and word."]);
+    opened.live.handle({ type: "tool-input-delta", id: "a", delta: json.slice(at) }, "turn");
+    opened.waiting.shift()!();
+    expect(opened.texts()).toEqual(["word and the."]);
+    const pending = finish(opened, "a", "turn", late);
+    const session = createDocxSession(opened.store);
+    expect(session.apply([{ op: "setText", block, text: "Edited here." }], { origin: "user" }).ok).toBe(true);
+    opened.live.flush();
+    expect((await pending).isError).toBe(true);
+    expect(opened.texts()).toEqual(["Edited here."]);
+  });
+
   it("shows added paragraphs as their text arrives", async () => {
     const opened = await open();
     const input = {
@@ -406,11 +425,9 @@ describe("createLiveEdits", () => {
         sawRefused ||= opened.texts().includes("Never stays");
       },
     });
-    // The preview is not the last word: it showed a paragraph the edit will
-    // refuse, and has not deleted or replaced anything.
     expect(sawRefused).toBe(true);
     expect(opened.texts()).toContain("Bravo two");
-    expect(opened.texts()).toContain("Charlie three");
+    expect(opened.texts()).toContain("Charlie 3");
 
     const result = await finish(opened, "call-1", "turn-1", input);
     const twin = await open();
@@ -557,7 +574,7 @@ describe("createLiveEdits", () => {
     expect(opened.texts()).toEqual(ORIGINAL);
   });
 
-  it("runs a call it was not shown the input of as usual", async () => {
+  it("paces a complete call from a harness that sends no argument deltas", async () => {
     const opened = await open();
     const input = {
       ops: [
@@ -570,20 +587,24 @@ describe("createLiveEdits", () => {
     };
     // No events at all, as from a harness that does not stream tool input.
     const call: AgentToolCall = { turnId: "turn-1", toolCallId: "call-1" };
-    const result = await callAgentTool(opened.live.tools, "docx_edit", input, call);
+    const pending = callAgentTool(opened.live.tools, "docx_edit", input, call);
+    opened.waiting.shift()!();
+    expect(opened.texts()[1]).toBe("The ");
+    expect(opened.live.getWriting()[0]?.blocks).toEqual([idAt(opened.store.getModel(), 1)]);
+    opened.live.flush();
+    const result = await pending;
     const twin = await open();
     expect(told(result)).toBe(told(await twin.plain(input, "turn-1")));
     expect(opened.texts()).toEqual(twin.texts());
 
-    // And one whose input held nothing to show early.
     const replace = {
-      ops: [{ op: "replaceText", block: opened.short(0), find: "Alpha", replace: "A" }],
+      ops: [{ op: "replaceText", block: opened.short(0), find: "Alpha", replace: "Fresh" }],
     };
     stream(opened, "call-2", "turn-1", replace);
-    expect(opened.texts()).toEqual(twin.texts());
-    expect(opened.live.getWriting()).toEqual([]);
+    expect(opened.texts()[0]).toBe("Fresh one");
+    expect(opened.live.getWriting()[0]?.blocks).toEqual([idAt(opened.store.getModel(), 0)]);
     await finish(opened, "call-2", "turn-1", replace);
-    expect(opened.texts()[0]).toBe("A one");
+    expect(opened.texts()[0]).toBe("Fresh one");
   });
 
   it("shows nothing in a document that cannot be changed", async () => {
@@ -630,16 +651,24 @@ describe("createLiveEdits", () => {
     expect(opened.waiting).toHaveLength(1);
     expect(opened.texts()).toEqual(ORIGINAL);
     opened.waiting.shift()!();
+    expect(opened.texts()[1]).toBe("The ");
+    opened.waiting.shift()!();
     expect(opened.texts()[1]).toBe("The first ");
     expect(opened.waiting).toHaveLength(0);
 
-    // A call that runs before the next update is due still shows everything.
     opened.live.handle(
       { type: "tool-input-delta", id: "call-1", delta: text.slice(cut) },
       "turn-1"
     );
     expect(opened.waiting).toHaveLength(1);
-    await finish(opened, "call-1", "turn-1", input);
+    const pending = finish(opened, "call-1", "turn-1", input);
+    const frames = [];
+    while (opened.waiting.length) {
+      opened.waiting.shift()!();
+      frames.push(opened.texts()[1]);
+    }
+    expect(frames.length).toBeGreaterThan(2);
+    expect((await pending).isError).toBeUndefined();
     expect(opened.texts()[1]).toBe(FIRST);
   });
 });

@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { packageToArrayBuffer } from "@extend-ai/react-docx-ooxml-core";
 import { createDocxAgent, openDocxAgentDocument, type DocxStreamText } from "@extend-ai/react-docx/agent";
-import { bodyTexts, loadDocx, p } from "./agent-fixtures";
+import { bodyTexts, loadDocx, p, savedBody, table } from "./agent-fixtures";
+import { indexDocxBlocks, paragraphText } from "@extend-ai/react-docx-agent";
 
 async function open() {
   const { pkg } = await loadDocx(p("Original"));
@@ -9,6 +10,120 @@ async function open() {
 }
 
 describe("backend agent extension", () => {
+  it("paces a buffered replacement at the selected occurrence and preserves its surrounding runs", async () => {
+    const { pkg } = await loadDocx('<w:p><w:r><w:t>left repeat / </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>repeat</w:t></w:r><w:r><w:t> / right</w:t></w:r></w:p>');
+    const bytes = await packageToArrayBuffer(pkg);
+    const document = await openDocxAgentDocument(bytes);
+    const twin = await openDocxAgentDocument(bytes);
+    const block = document.getModel().nodes[0]!.blockId!;
+    const replace = "three bright new words";
+    const input = { ops: [{ replace, find: "repeat", block, occurrence: 2, op: "replaceText" }] };
+    const additions: DocxStreamText[] = [];
+    const states: string[] = [];
+    const agent = createDocxAgent(document, { streaming: true, onStreamText(part) {
+      additions.push(part);
+      states.push(bodyTexts(document.getModel())[0]!);
+    } });
+    const expected = await createDocxAgent(twin).callTool("docx_edit", input);
+    vi.useFakeTimers();
+    try {
+      const pending = agent.callTool("docx_edit", input, "call");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(states).toEqual(["left repeat / three / right"]);
+      await vi.runAllTimersAsync();
+      expect((await pending).isError).toBe(expected.isError);
+    } finally { vi.useRealTimers(); }
+    let start = "left repeat / ".length;
+    for (const addition of additions) {
+      expect(addition).toMatchObject({ block, start });
+      start += addition.text.length;
+    }
+    expect(additions.map(part => part.text).join("")).toBe(replace);
+    expect(states).toHaveLength(4);
+    expect(states.every(text => text.startsWith("left repeat / ") && text.endsWith(" / right"))).toBe(true);
+    expect(await savedBody(document.getModel(), pkg)).toBe(await savedBody(twin.getModel(), pkg));
+    expect(document.undo()).toBe(true);
+    expect(bodyTexts(document.getModel())).toEqual(["left repeat / repeat / right"]);
+    expect(document.undo()).toBe(false);
+    expect(document.redo()).toBe(true);
+    const reopened = await openDocxAgentDocument(await document.getDocxBytes());
+    expect(bodyTexts(reopened.getModel())).toEqual(states.slice(-1));
+  });
+
+  it("streams only the changed text of a paragraph rewrite and leaves an identical rewrite alone", async () => {
+    const { pkg } = await loadDocx(p("Keep old ending."));
+    const document = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+    const block = document.getModel().nodes[0]!.blockId!;
+    const arrivals: DocxStreamText[] = [];
+    const states: string[] = [];
+    const agent = createDocxAgent(document, { streaming: true, onStreamText(part) {
+      arrivals.push(part);
+      states.push(bodyTexts(document.getModel())[0]!);
+    } });
+    const text = "Keep two new words ending.";
+    const input = { ops: [{ op: "setText", block, text }] };
+    const json = JSON.stringify(input);
+    const split = json.indexOf("two");
+    const live = agent.stream!;
+    live.handle({ type: "tool-start", id: "a", name: "docx_edit" });
+    live.handle({ type: "tool-input-delta", id: "a", delta: json.slice(0, split) });
+    live.flush();
+    expect(document.getRevision()).toBe(0);
+    live.handle({ type: "tool-input-delta", id: "a", delta: json.slice(split) });
+    expect((await agent.callTool("docx_edit", input, "a")).isError).toBeUndefined();
+    expect(states).toEqual(["Keep two ending.", "Keep two new ending.", text]);
+    expect(arrivals.map(part => part.text).join("")).toBe("two new words");
+    expect(arrivals[0]?.start).toBe(5);
+    const revision = document.getRevision();
+    await agent.callTool("docx_edit", input, "b");
+    expect(document.getRevision()).toBe(revision);
+  });
+
+  it.each(["abort", "abandon", "settle"] as const)("rolls back a buffered call interrupted by %s", async how => {
+    const document = await open();
+    const controller = new AbortController();
+    const agent = createDocxAgent(document, { streaming: true, signal: controller.signal, onStreamText() {
+      if (how === "abort") controller.abort();
+      else if (how === "abandon") agent.stream!.handle({ type: "tool-abandoned", id: "a" });
+      else agent.stream!.settle();
+    } });
+    const input = { ops: [{ op: "insertParagraphs", paragraphs: [{ text: "One two three four five" }] }] };
+    expect((await agent.callTool("docx_edit", input, "a")).isError).toBe(true);
+    agent.stream!.flush();
+    expect(bodyTexts(document.getModel())).toEqual(["Original"]);
+    expect(document.undo()).toBe(false);
+    expect(agent.stream!.getWriting()).toEqual([]);
+  });
+
+  it("keeps concurrent complete calls independent when the harness omits IDs", async () => {
+    const document = await open();
+    const agent = createDocxAgent(document, { streaming: true });
+    const texts = ["One new paragraph.", "Another new paragraph."];
+    const results = await Promise.all(texts.map(text => agent.callTool("docx_edit", {
+      ops: [{ op: "insertParagraphs", paragraphs: [{ text }] }],
+    })));
+    expect(results.every(result => !result.isError)).toBe(true);
+    expect(bodyTexts(document.getModel()).slice(1).sort()).toEqual([...texts].sort());
+    expect(document.undo()).toBe(true);
+    expect(bodyTexts(document.getModel())).toEqual(["Original"]);
+  });
+
+  it("preserves a simultaneous edit to another table cell when a rewrite stops", async () => {
+    const { pkg } = await loadDocx(table([["first", "second"]]));
+    const document = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+    const [first, second] = indexDocxBlocks(document.getModel()).entries.filter(entry => entry.node.type === "paragraph");
+    const agent = createDocxAgent(document, { streaming: true });
+    const live = agent.stream!;
+    live.handle({ type: "tool-start", id: "a", name: "docx_edit" });
+    live.handle({ type: "tool-input", id: "a", input: { ops: [{ op: "setText", block: first!.id, text: "In progress" }] } });
+    live.flush();
+    const read = () => indexDocxBlocks(document.getModel()).entries.flatMap(entry => entry.node.type === "paragraph" ? [paragraphText(entry.node)] : []);
+    expect(read()).toEqual(["In progress", "second"]);
+    await createDocxAgent(document).callTool("docx_edit", { ops: [{ op: "setText", block: second!.id, text: "Another edit" }] });
+    live.settle();
+    expect(read()).toEqual(["first", "Another edit"]);
+  });
+
   it("streams complete words, pins the preview and exports the edit", async () => {
     const document = await open();
     const additions: DocxStreamText[] = [];

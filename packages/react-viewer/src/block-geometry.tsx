@@ -196,12 +196,18 @@ function pageMetrics(surface: HTMLElement, wrapper: HTMLElement, cache: Geometry
 /** Maps paragraph offsets to painted text nodes without measuring or changing the DOM.
  * Recreate the resolver when the paragraph is rendered again.
  */
-export function createDocxTextRangeResolver(element: HTMLElement): (start: number, end: number) => Range[] {
+export function createDocxTextRangeResolver(element: HTMLElement): (start: number, end: number, expectedText?: string) => Range[] {
   const index = textRangeIndex(element, createGeometryCache());
-  return (start, end) => Array.from(textRanges(index, start, end), item => item.range);
+  return (start, end, expectedText) => {
+    const ranges = [];
+    for (const { range, matches } of textRanges(index, start, end, expectedText)) {
+      if (matches) ranges.push(range);
+    }
+    return ranges;
+  };
 }
 
-function* textRanges({ entries, prefixEnds }: TextRangeIndex, start: number, end: number) {
+function* textRanges({ entries, prefixEnds }: TextRangeIndex, start: number, end: number, expectedText?: string) {
   let low = 0, high = entries.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
@@ -215,7 +221,9 @@ function* textRanges({ entries, prefixEnds }: TextRangeIndex, start: number, end
     const range = document.createRange();
     range.setStart(node, from - nodeStart);
     range.setEnd(node, to - nodeStart);
-    yield { range, node, from, to, nodeStart };
+    const matches = expectedText === undefined ||
+      node.data.slice(from - nodeStart, to - nodeStart) === expectedText.slice(from - start, to - start);
+    yield { range, node, matches };
   }
 }
 
@@ -235,8 +243,8 @@ function rangeBoxes(
   const boxes: BlockBoundingBox[] = [];
   let mismatch = false;
   const start = ref.start!, end = ref.end!;
-  for (const { range, node, from, to, nodeStart } of textRanges(textRangeIndex(element, cache), start, end)) {
-    if (expectedText !== undefined && node.data.slice(from - nodeStart, to - nodeStart) !== expectedText.slice(from - start, to - start)) {
+  for (const { range, node, matches } of textRanges(textRangeIndex(element, cache), start, end, expectedText)) {
+    if (!matches) {
       mismatch = true;
       continue;
     }

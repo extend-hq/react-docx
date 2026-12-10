@@ -121,9 +121,11 @@ try {
 const editedBytes = await document.getDocxBytes();
 ```
 
-`runTurn` represents your harness. Pass its original tool-call ID through every callback and execute the complete parsed arguments once. The tool list uses JSON Schema. Each result has text `content`, optional `structuredContent`, and an `isError` flag for failures. Harnesses that accept executable tools can take `agent.tools` directly. Harnesses that supply only complete calls can omit `streaming` and the stream callbacks.
+`runTurn` represents your harness. Pass its original tool-call ID through every callback and await execution of the complete parsed arguments. The tool list uses JSON Schema. Each result has text `content`, optional `structuredContent`, and an `isError` flag for failures. Harnesses that accept executable tools can take `agent.tools` directly.
 
-During streaming, new paragraphs appear as words arrive. Completion preserves their block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews. Use `onStreamText` for transient visual feedback and `document.subscribe` to observe document revisions.
+`streaming: true` writes new paragraphs, quoted replacements (`replaceText`), and paragraph rewrites (`setText`) progressively into the document. Forward argument deltas to start showing words during generation. If your harness supplies only complete calls, just call `agent.callTool`. The same option paces the available words into the document once the call arrives. Omit `streaming` for immediate backend execution, or call `agent.stream.flush()` to show all currently available text at once.
+
+Use `onStreamText` for transient visual feedback. Each callback identifies the block, the starting UTF-16 offset and the new text. Completion preserves inserted block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews.
 
 To use the same tools with a live viewer, pass `getDocxEditorStore(editor)` from the main entry point to `createDocxAgent`. Its `getContext()` provides the current selection and visible blocks. Set `edits: "propose"` to review edits through `getProposal()`, or `edits: "off"` for a read-only tool list.
 

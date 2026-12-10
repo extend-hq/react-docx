@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { expect, test, type Locator } from "@playwright/test";
 
+import { startMockLlmServer } from "../../apps/playground/scripts/mock-llm-server.mjs";
 import { createZip } from "../unit/helpers/zip";
 
 const OPEN_DOCUMENT_FIXTURES = path.resolve(
@@ -44,6 +45,69 @@ function smokeDocx(): Buffer {
     ])
   );
 }
+
+test("reveals a buffered paragraph on the page with a fading foreground", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "google", models: { google: "gemini-4-neon" },
+        baseURLs: { google: url + "/v1beta" }, streamEdits: true,
+      }));
+      sessionStorage.setItem("react-docx-playground.agent.key.google", "mock-key");
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "streaming.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    const anchor = "Fidelity smoke page one";
+    await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: anchor }).first()).toBeVisible();
+    await page.getByRole("button", { name: "Open agent" }).click();
+    const text = "New words appear one at a time while the document is being edited.";
+    await page.getByRole("textbox", { name: "Message the assistant" }).fill(`insert "${text}" after "${anchor}"`);
+    const [result] = await Promise.all([
+      page.evaluate(async expected => {
+        const states = new Set<string>();
+        let tinted = false;
+        let background = false;
+        let finished = false;
+        const deadline = performance.now() + 12_000;
+        while (performance.now() < deadline && !finished) {
+          await new Promise(requestAnimationFrame);
+          const paragraph = Array.from(document.querySelectorAll("[data-docx-paragraph-host]"))
+            .find(el => el.textContent?.startsWith("New "));
+          if (!paragraph) continue;
+          const visible = Array.from(paragraph.querySelectorAll("[data-docx-text-start]"), el => el.textContent).join("");
+          if (visible) states.add(visible);
+          let active = false;
+          for (const [name, ranges] of CSS.highlights) {
+            if (!name.startsWith("docx-stream-")) continue;
+            for (const range of ranges) {
+              const element = range.startContainer.parentElement;
+              if (!element || !paragraph.contains(element)) continue;
+              active = true;
+              const style = getComputedStyle(element, `::highlight(${name})`);
+              tinted ||= style.color !== getComputedStyle(element).color;
+              background ||= style.backgroundColor !== "rgba(0, 0, 0, 0)";
+            }
+          }
+          finished = visible === expected && tinted && !active;
+        }
+        return { states: [...states], tinted, background, finished };
+      }, text),
+      page.getByRole("button", { name: "Send" }).click(),
+    ]);
+    expect(result.finished).toBe(true);
+    expect(result.tinted).toBe(true);
+    expect(result.background).toBe(false);
+    expect(result.states.length).toBeGreaterThan(3);
+    expect(result.states.every(value => text.startsWith(value))).toBe(true);
+  } finally {
+    await server.close();
+  }
+});
 
 test("keeps automatic text lines clear while honoring explicit exact spacing", async ({ page }) => {
   const paragraph = (rule: string, spacing: number) => `<w:p><w:pPr><w:jc w:val="both"/><w:spacing w:line="${spacing}" w:lineRule="${rule}"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Verdana" w:hAnsi="Verdana"/><w:sz w:val="21"/></w:rPr><w:t>Upper glyphs</w:t><w:br/><w:t>Lower glyphs</w:t></w:r></w:p>`;

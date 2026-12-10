@@ -320,12 +320,7 @@ export function AgentSettingsView({
           <h3 className="font-medium text-[13px]">Editing</h3>
           <SwitchRow
             checked={settings.streamEdits}
-            hint={
-              settings.provider === "google"
-                ? // Gemini's API streams a tool call's input only on Vertex AI.
-                  "New paragraphs appear in the document as the model writes them. With Gemini each edit arrives whole, so its paragraphs appear together once the model has written them."
-                : "New paragraphs appear in the document as the model writes them, instead of all at once when it is done."
-            }
+            hint="New paragraphs and replacement text appear progressively in the document as edits arrive."
             label="Show edits while they are written"
             onCheckedChange={(checked) => change({ streamEdits: checked })}
           />

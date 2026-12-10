@@ -7,8 +7,14 @@ let nextPainter = 0;
 
 interface Arrival extends DocxStreamText {
   born: number;
-  ranges: Range[];
+  ranges: Array<{ range: Range; ink: Ink }>;
   phase: number;
+}
+
+interface Ink {
+  prefix: string;
+  phases: Highlight[];
+  style: HTMLStyleElement;
 }
 
 /** Paints recent arrivals without inserting markup into editable text. */
@@ -16,32 +22,54 @@ export function createStreamPaint(root: HTMLElement, hosts: (block: string) => I
   const name = `docx-stream-${++nextPainter}-`;
   const doc = root.ownerDocument;
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
-  const palette: Highlight[] = [];
-  const style = doc.createElement("style");
+  const inks = new Map<string, Ink>();
   let arrivals: Arrival[] = [];
   let frame = 0;
   let dirty = true;
   const observer = new MutationObserver(() => { dirty = true; });
+
+  function inkFor(color: string): Ink {
+    const existing = inks.get(color);
+    if (existing) return existing;
+    const prefix = `${name}${inks.size}-`;
+    const phases = Array.from({ length: PHASES }, (_, i) => {
+      const highlight = new Highlight();
+      CSS.highlights.set(prefix + i, highlight);
+      return highlight;
+    });
+    const style = doc.createElement("style");
+    style.textContent = phases.map((_, i) => {
+      const strength = (1 - i / PHASES) ** 2;
+      return `::highlight(${prefix}${i}) { color: color-mix(in srgb, ${color}, rgb(0 120 212 / 72%) ${22 * strength}%); }`;
+    }).join("\n");
+    doc.head.append(style);
+    const ink = { prefix, phases, style };
+    inks.set(color, ink);
+    return ink;
+  }
 
   function clear() {
     cancelAnimationFrame(frame);
     frame = 0;
     arrivals = [];
     observer.disconnect();
-    for (let i = 0; i < palette.length; i++) CSS.highlights.delete(name + i);
-    palette.length = 0;
-    style.remove();
+    for (const { prefix, phases, style } of inks.values()) {
+      for (let i = 0; i < phases.length; i++) CSS.highlights.delete(prefix + i);
+      style.remove();
+    }
+    inks.clear();
   }
 
   function paint(now: number) {
     frame = 0;
     const resolvers = new Map<string, ReturnType<typeof createDocxTextRangeResolver>[]>();
+    const byElement = new Map<Element, Ink>();
     arrivals = arrivals.filter(item => {
       const age = Math.max(0, now - item.born) / DURATION_MS;
       const phase = Math.min(PHASES - 1, Math.floor(age * PHASES));
       if (!dirty && age < 1 && item.phase === phase) return true;
       if (item.phase >= 0) {
-        for (const range of item.ranges) palette[item.phase]!.delete(range);
+        for (const { range, ink } of item.ranges) ink.phases[item.phase]!.delete(range);
       }
       if (age >= 1) return false;
       if (dirty || item.phase < 0) {
@@ -50,9 +78,18 @@ export function createStreamPaint(root: HTMLElement, hosts: (block: string) => I
           forBlock = Array.from(hosts(item.block), createDocxTextRangeResolver);
           resolvers.set(item.block, forBlock);
         }
-        item.ranges = forBlock.flatMap(resolve => resolve(item.start, item.start + item.text.length));
+        item.ranges = forBlock.flatMap(resolve => resolve(item.start, item.start + item.text.length, item.text))
+          .map(range => {
+            const element = range.startContainer.parentElement!;
+            let ink = byElement.get(element);
+            if (!ink) {
+              ink = inkFor(getComputedStyle(element).color);
+              byElement.set(element, ink);
+            }
+            return { range, ink };
+          });
       }
-      for (const range of item.ranges) palette[phase]!.add(range);
+      for (const { range, ink } of item.ranges) ink.phases[phase]!.add(range);
       item.phase = phase;
       return true;
     });
@@ -62,28 +99,14 @@ export function createStreamPaint(root: HTMLElement, hosts: (block: string) => I
   }
 
   function add({ block, start, text }: DocxStreamText) {
-    if (!text.trim() || motion.matches || typeof Highlight === "undefined" || !CSS.highlights) return;
-    if (!palette.length) {
-      const rules: string[] = [];
-      for (let i = 0; i < PHASES; i++) {
-        const strength = (1 - i / PHASES) ** 2;
-        rules.push(`::highlight(${name}${i}) { color: color-mix(in srgb, currentColor, rgb(0 120 212 / 58%) ${28 * strength}%); background-color: rgb(0 120 212 / ${0.055 * strength}); }`);
-        const highlight = new Highlight();
-        palette.push(highlight);
-        CSS.highlights.set(name + i, highlight);
-      }
-      style.textContent = rules.join("\n");
-      doc.head.append(style);
-      observer.observe(root, { subtree: true, childList: true, characterData: true });
+    const ink = text.trim();
+    if (!ink || motion.matches || typeof Highlight === "undefined" || !CSS.highlights) return;
+    if (!arrivals.length) {
+      dirty = true;
+      observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["style", "class"] });
     }
     const now = performance.now();
-    // Stagger the first few words of a burst and paint the rest together.
-    const words = /\S+\s*/gu;
-    for (let i = 0, match; (match = words.exec(text)); i++) {
-      const piece = i === 5 ? text.slice(match.index) : match[0];
-      arrivals.push({ block, start: start + match.index, text: piece, born: now + i * 12, ranges: [], phase: -1 });
-      if (i === 5) break;
-    }
+    arrivals.push({ block, start: start + text.indexOf(ink), text: ink, born: now, ranges: [], phase: -1 });
     if (!frame) frame = requestAnimationFrame(paint);
   }
 

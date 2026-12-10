@@ -9,7 +9,7 @@ export interface DocxAgentOptions extends DocxSessionOptions, DocxToolsOptions {
   turnId?: string;
   streaming?: boolean;
   signal?: AbortSignal;
-  /** Receives text appended to a preview after its transaction commits. */
+  /** Receives newly shown text and its offset after the document updates. */
   onStreamText?: (addition: DocxStreamText) => void;
 }
 
@@ -68,7 +68,11 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
     ...(live ? {
       stream: {
         handle(event: DocxToolStreamEvent) {
-          if (settled || options.signal?.aborted || calls.has(event.id)) return;
+          if (settled || options.signal?.aborted) return;
+          if (calls.has(event.id)) {
+            if (event.type === "tool-abandoned") live.handle(event, turnId);
+            return;
+          }
           live.handle(event, turnId);
           if (event.type === "tool-abandoned" || event.type === "tool-result") {
             const result = event.type === "tool-result" ? event.result : errorResult("The tool call was abandoned.");

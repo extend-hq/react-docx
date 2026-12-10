@@ -1,4 +1,8 @@
 import { diffDocxBlocks, revertDocxBlocks } from "./diff";
+import { applyDocxOps } from "./apply";
+import { findDocxBlock, indexDocxBlocks } from "./blocks";
+import { locateQuote, paragraphText } from "./text";
+import { changedSpan, countWords, revealWords, streamingTextPrefix, type WordFrame } from "./stream-words";
 import { runDocxEdit } from "./tools";
 import { errorResult, type AgentTool, type AgentToolCallContext, type AgentToolResult } from "./tool";
 import type { DocxDocumentStore } from "./store";
@@ -11,6 +15,8 @@ import {
   readPartialJson,
   type PartialJson,
 } from "./partial-json";
+export { streamingTextPrefix } from "./stream-words";
+
 export type DocxToolStreamEvent =
   | { type: "tool-start"; id: string; name: string }
   | { type: "tool-input-delta"; id: string; delta: string }
@@ -39,7 +45,7 @@ export interface LiveEditsOptions {
 export interface LiveEditWriting {
   /** The tool call doing the writing. */
   toolCallId: string;
-  /** The blocks it has added so far, in the order it added them. */
+  /** The blocks receiving text from this call. */
   blocks: DocxBlockId[];
 }
 
@@ -65,9 +71,10 @@ const ALIGNMENTS = ["left", "center", "right", "justify"] as const;
 // Each update is a change to the document, and the page lays itself out
 // again after it. They are spaced so that the page spends most of its time
 // free: at least this far apart, and further when updates turn out slow.
-const MIN_INTERVAL_MS = 40;
-const MAX_INTERVAL_MS = 400;
+const MIN_INTERVAL_MS = 28;
+const MAX_INTERVAL_MS = 96;
 const INTERVAL_PER_COST = 3;
+const CATCH_UP_FRAMES = 64;
 
 type Anchor = { after: DocxBlockId } | { before: DocxBlockId } | { end: true };
 
@@ -92,6 +99,11 @@ interface FollowedCall {
   text: string;
   /** More has arrived than is showing. */
   behind: boolean;
+  input?: PartialJson;
+  wordsPerFrame: number;
+  drained?: () => void;
+  execution?: Promise<AgentToolResult>;
+  abandoned?: boolean;
   /** The document as it was before anything of this call was shown. */
   base: DocModel | undefined;
   observed?: DocModel;
@@ -99,6 +111,14 @@ interface FollowedCall {
   detached?: boolean;
   /** By the op's place in the call's list of edits. */
   inserts: Map<number, ShownInsert>;
+  changes: Map<number, ShownText>;
+}
+
+interface ShownText {
+  block: DocxBlockId;
+  text: string;
+  source?: DocModel;
+  last?: DocModel;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -138,20 +158,10 @@ interface ParagraphSoFar {
   align: DocxNewParagraph["align"];
 }
 
-const wordSegmenter = typeof Intl.Segmenter === "function"
-  ? new Intl.Segmenter(undefined, { granularity: "word" })
-  : undefined;
-
-/** Prefix ready to display while a provider is still delivering a string. */
-export function streamingTextPrefix(text: string, shown = 0): string {
-  if (!text || /\s$/u.test(text)) return text;
-  const last = wordSegmenter?.segment(text).containing(text.length - 1);
-  const start = last ? (last.isWordLike ? last.index : text.length)
-    : /[\p{L}\p{M}\p{N}_]+$/u.exec(text)?.index ?? text.length;
-  // Let long uninterrupted tokens progress in bounded chunks.
-  let end = start + Math.floor((text.length - start) / 48) * 48;
-  if (end > 0 && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
-  return text.slice(0, Math.max(shown, end));
+function textSoFar(value: PartialJson | undefined, shown: number): string | undefined {
+  if (value?.type !== "string") return undefined;
+  const text = value.value.replace(/\r\n?/g, "\n");
+  return value.complete ? text : streamingTextPrefix(text, shown);
 }
 
 function paragraphSoFar(item: PartialJson, shown: number): ParagraphSoFar | undefined {
@@ -162,7 +172,7 @@ function paragraphSoFar(item: PartialJson, shown: number): ParagraphSoFar | unde
   const heading = completeNumber(partialField(item, "heading"));
   const align = completeString(partialField(item, "align"));
   return {
-    text: text.complete ? text.value : streamingTextPrefix(text.value, shown),
+    text: textSoFar(text, shown)!,
     whole: text.complete,
     // 0 is how the edit tool spells "body text".
     heading:
@@ -194,11 +204,21 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
   let cancelScheduled: (() => void) | undefined;
   let lastShownAt = Number.NEGATIVE_INFINITY;
   let lastCostMs = 0;
+  let anonymousId = 0;
 
   const shownIds = (call: FollowedCall): DocxBlockId[] =>
-    [...call.inserts.values()].flatMap((insert) =>
-      insert.blocks.map((block) => block.id)
-    );
+    [...new Set([
+      ...[...call.inserts.values()].flatMap(insert => insert.blocks.map(block => block.id)),
+      ...[...call.changes.values()].map(change => change.block),
+    ])];
+
+  const notifyText = (addition: DocxStreamText): void => {
+    try {
+      options.onText?.(addition);
+    } catch (error) {
+      queueMicrotask(() => { throw error; });
+    }
+  };
 
   const announce = (): void => {
     if (!calls.size) {
@@ -235,12 +255,32 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
 
   const checkPreview = (call: FollowedCall): void => {
     const current = store.getModel();
-    if (call.observed && call.observed !== current) {
+    if (call.base && call.observed && call.observed !== current) {
       const diff = diffDocxBlocks(call.observed, current);
       const touched = new Set([...diff.changed, ...diff.removed]);
-      for (const id of shownIds(call)) {
+      const ids = shownIds(call);
+      for (const id of ids) {
         if (touched.has(id)) call.conflicts.add(id);
       }
+      let safe = ids.filter(id => !call.conflicts.has(id));
+      let base = revertDocxBlocks(current, call.base, safe);
+      // A cell may require restoring its entire table. Keep concurrent edits
+      // in that table if the preview can no longer be taken out on its own.
+      if (call.changes.size && base !== current) {
+        const removed = diffDocxBlocks(current, base);
+        const index = indexDocxBlocks(current);
+        const affectedTables = new Set([...removed.changed, ...removed.created, ...removed.removed]
+          .filter(id => !safe.includes(id)).map(id => index.byId.get(id)?.bodyIndex));
+        for (const id of safe) {
+          const entry = index.byId.get(id);
+          if (entry?.depth && affectedTables.has(entry.bodyIndex)) call.conflicts.add(id);
+        }
+        if (call.conflicts.size) {
+          safe = ids.filter(id => !call.conflicts.has(id));
+          base = revertDocxBlocks(current, call.base, safe);
+        }
+      }
+      call.base = base;
     }
     call.observed = current;
   };
@@ -248,7 +288,11 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
   const takeBack = (call: FollowedCall, ids: readonly DocxBlockId[]): void => {
     if (!call.detached && ids.length && call.base) {
       checkPreview(call);
-      session.revert(call.base, ids.filter(id => !call.conflicts.has(id)), applyOptions(call));
+      if (ids.length === shownIds(call).length) {
+        store.commit(() => call.base, applyOptions(call));
+      } else {
+        session.revert(call.base, ids.filter(id => !call.conflicts.has(id)), applyOptions(call));
+      }
       call.observed = store.getModel();
     }
   };
@@ -257,7 +301,8 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     call: FollowedCall,
     index: number,
     anchor: Anchor,
-    items: readonly PartialJson[]
+    items: readonly PartialJson[],
+    frame: WordFrame
   ): void => {
     const key = anchorKey(anchor);
     let insert = call.inserts.get(index);
@@ -281,10 +326,12 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     const ops: DocxOp[] = [];
     const added: ParagraphSoFar[] = [];
     const updates: Array<{ shown: ShownParagraph; paragraph: ParagraphSoFar }> = [];
-    for (let at = 0; at < items.length; at += 1) {
+    for (let at = 0; at < items.length && !frame.pending; at += 1) {
       const shown = insert.blocks[at];
       const paragraph = paragraphSoFar(items[at]!, shown?.text.length ?? 0);
       if (!paragraph || (!paragraph.text && !paragraph.whole)) break;
+      paragraph.text = revealWords(paragraph.text, shown?.text.length ?? 0, frame);
+      if (!shown && !paragraph.text && frame.pending) break;
       if (!shown) {
         added.push(paragraph);
         continue;
@@ -333,37 +380,127 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       insert.blocks.push({ id, text, heading, align });
       if (text) additions.push({ block: id, start: 0, text });
     });
-    for (const addition of additions) {
-      try {
-        options.onText?.(addition);
-      } catch (error) {
-        queueMicrotask(() => { throw error; });
+    if (call.abandoned) takeBack(call, shownIds(call));
+    else if (!call.detached) additions.forEach(notifyText);
+  };
+
+  const showChange = (call: FollowedCall, index: number, op: PartialJson, kind: "setText" | "replaceText", frame: WordFrame): void => {
+    const ref = completeString(partialField(op, "block"));
+    const shown = call.changes.get(index);
+    const field = partialField(op, kind === "setText" ? "text" : "replace");
+    const target = textSoFar(field, shown?.text.length ?? 0);
+    if (!ref || target === undefined || target === shown?.text || (shown && !shown.source)) return;
+    const current = session.getModel();
+    // Reapply the quote against its original runs so every intermediate
+    // version uses the same formatting and match as the complete edit.
+    const source = !shown?.source ? current : current === shown.last ? shown.source
+      : revertDocxBlocks(current, shown.source, [shown.block]);
+    const entry = findDocxBlock(indexDocxBlocks(source), ref);
+    if (entry?.node.type !== "paragraph") return;
+    let start = 0;
+    let original = paragraphText(entry.node);
+    let following = "";
+    const find = completeString(partialField(op, "find"))?.replace(/\r\n?/g, "\n");
+    const occurrence = completeNumber(partialField(op, "occurrence"));
+    if (kind === "replaceText") {
+      if (!find) return;
+      const range = locateQuote(original, find, occurrence);
+      if (!range.ok) return;
+      start = range.start;
+      following = original.charAt(range.end);
+      original = original.slice(start, range.end);
+    }
+    const span = changedSpan(original, target, !!field?.complete);
+    const from = shown?.text.length ?? span.start;
+    const end = Math.max(from, span.end);
+    if (!shown && (original === target || (!field?.complete && end === from))) return;
+    const suffix = target.slice(end);
+    let visible = revealWords(target.slice(0, end), from, frame);
+    if (frame.pending || !field?.complete) {
+      if (suffix || following) visible = visible.replace(/ +$/u, "");
+      if (visible.length <= from) return;
+    }
+    const text = visible + suffix;
+    const edit: DocxOp = kind === "replaceText"
+      ? { op: kind, block: entry.id, find: find!, replace: text, ...(occurrence === undefined ? {} : { occurrence }) }
+      : { op: kind, block: entry.id, text };
+    if (!shown) {
+      if (!session.apply([edit], applyOptions(call)).ok) {
+        frame.pending = false;
+        return;
       }
+    } else {
+      const outcome = applyDocxOps(source, [edit], session.allowLoss === undefined ? {} : { allowLoss: session.allowLoss });
+      if (!outcome.ok || !store.commit(() => outcome.model, applyOptions(call))) {
+        frame.pending = false;
+        return;
+      }
+    }
+    call.base ??= current;
+    call.observed = store.getModel();
+    call.changes.set(index, field?.complete && visible.length === end
+      ? { block: entry.id, text: target }
+      : { block: entry.id, text: visible, source, last: call.observed });
+    if (call.abandoned) takeBack(call, shownIds(call));
+    else if (!call.detached && visible.length > from) {
+      notifyText({ block: entry.id, start: start + from, text: visible.slice(from) });
     }
   };
 
-  /** Brings what is showing up to `input`, as far as `input` goes. */
-  const show = (call: FollowedCall, input: PartialJson | undefined): void => {
-    checkPreview(call);
-    if (call.conflicts.size || call.detached) return;
-    const ops = partialField(input, "ops");
-    if (ops?.type !== "array") {
-      return;
-    }
-    ops.items.forEach((op, index) => {
-      if (completeString(partialField(op, "op")) !== "insertParagraphs") {
-        return;
-      }
+  const pendingWordCount = (call: FollowedCall, ops: readonly PartialJson[]): number => {
+    let count = 0;
+    for (const [index, op] of ops.entries()) {
+      const kind = completeString(partialField(op, "op"));
       const paragraphs = partialField(op, "paragraphs");
-      const anchor = anchorOf(op);
-      if (paragraphs?.type !== "array" || !anchor) {
-        return;
+      if (kind === "insertParagraphs" && paragraphs?.type === "array") {
+        const blocks = call.inserts.get(index)?.blocks;
+        for (const [at, paragraph] of paragraphs.items.entries()) {
+          const text = partialField(paragraph, "text");
+          if (text?.type === "string") count += countWords(text.value.slice(blocks?.[at]?.text.length ?? 0));
+        }
+      } else if (kind === "replaceText" || kind === "setText") {
+        const text = partialField(op, kind === "setText" ? "text" : "replace");
+        const shown = call.changes.get(index);
+        if (text?.type !== "string" || text.value === shown?.text) continue;
+        let original = completeString(partialField(op, "find")) ?? "";
+        if (kind === "setText") {
+          const ref = completeString(partialField(op, "block"));
+          const entry = ref && findDocxBlock(indexDocxBlocks(shown?.source ?? session.getModel()), ref);
+          if (entry && entry.node.type === "paragraph") original = paragraphText(entry.node);
+        }
+        const span = changedSpan(original, text.value, text.complete);
+        count += countWords(text.value.slice(shown?.text.length ?? span.start, span.end));
       }
-      showInsert(call, index, anchor, paragraphs.items);
-    });
+    }
+    return count;
   };
 
-  const flush = (): void => {
+  const show = (call: FollowedCall, immediate: boolean): boolean => {
+    checkPreview(call);
+    if (call.conflicts.size || call.detached || call.abandoned) return false;
+    const fresh = !call.input;
+    call.input ??= readPartialJson(call.text);
+    const ops = partialField(call.input, "ops");
+    if (ops?.type !== "array") return false;
+    if (fresh && !immediate) {
+      call.wordsPerFrame = Math.max(1, Math.ceil(pendingWordCount(call, ops.items) / CATCH_UP_FRAMES));
+    }
+    const frame: WordFrame = { words: immediate ? Infinity : call.wordsPerFrame, pending: false };
+    for (const [index, op] of ops.items.entries()) {
+      const kind = completeString(partialField(op, "op"));
+      if (kind === "insertParagraphs") {
+        const paragraphs = partialField(op, "paragraphs");
+        const anchor = anchorOf(op);
+        if (paragraphs?.type === "array" && anchor) showInsert(call, index, anchor, paragraphs.items, frame);
+      } else if (kind === "replaceText" || kind === "setText") {
+        showChange(call, index, op, kind, frame);
+      }
+      if (frame.pending || call.abandoned || call.detached) break;
+    }
+    return frame.pending && !call.abandoned && !call.detached;
+  };
+
+  const flush = (immediate = true): void => {
     cancelScheduled?.();
     cancelScheduled = undefined;
     const started = now();
@@ -372,8 +509,8 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       if (!call.behind) {
         continue;
       }
-      call.behind = false;
-      show(call, readPartialJson(call.text));
+      call.behind = show(call, immediate);
+      if (!call.behind) call.drained?.();
       shown = true;
     }
     if (shown) {
@@ -381,6 +518,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       lastCostMs = lastShownAt - started;
       announce();
     }
+    if ([...calls.values()].some(call => call.behind)) flushSoon();
   };
 
   const flushSoon = (): void => {
@@ -394,13 +532,50 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     const wait = Math.max(0, lastShownAt + interval - now());
     cancelScheduled = schedule(() => {
       cancelScheduled = undefined;
-      flush();
+      flush(false);
     }, wait);
   };
 
   const abandon = (call: FollowedCall): void => {
+    call.abandoned = true;
     calls.delete(call.id);
     takeBack(call, shownIds(call));
+    call.drained?.();
+  };
+
+  const follow = (id: string, turnId: string): FollowedCall => {
+    const call: FollowedCall = {
+      id, turnId, text: "", behind: false, wordsPerFrame: 1, base: undefined,
+      conflicts: new Set(), inserts: new Map(), changes: new Map(),
+    };
+    calls.set(id, call);
+    stopWatching ??= store.subscribe(change => {
+      if (change.origin !== "load") return;
+      for (const pending of calls.values()) {
+        pending.detached = true;
+        pending.inserts.clear();
+        pending.changes.clear();
+        pending.base = undefined;
+        pending.observed = undefined;
+        pending.drained?.();
+      }
+      announce();
+    });
+    return call;
+  };
+
+  const receiveInput = (call: FollowedCall, input: unknown): void => {
+    let json: string | undefined;
+    try {
+      json = JSON.stringify(input);
+    } catch {
+      // The edit tool validates inputs that cannot be represented as JSON.
+    }
+    if (json && json !== call.text) {
+      call.text = json;
+      call.input = undefined;
+      call.behind = true;
+    }
   };
 
   /**
@@ -436,20 +611,19 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     input: unknown,
     context: AgentToolCallContext | undefined
   ): Promise<AgentToolResult> => {
+    receiveInput(call, input);
+    if (call.behind && !call.detached) {
+      await new Promise<void>(resolve => {
+        call.drained = resolve;
+        flushSoon();
+      });
+    }
+    if (call.abandoned) return errorResult("The tool call was abandoned.");
     checkPreview(call);
     if (call.detached) return errorResult("A different document is open. Read it before editing.");
     if (call.conflicts.size) {
       takeBack(call, shownIds(call));
       return errorResult("The preview was edited while this call was streaming. Read the document before retrying.");
-    }
-    let json: string | undefined;
-    try {
-      json = JSON.stringify(input);
-    } catch {
-      // Validation of non-JSON input belongs to the tool.
-    }
-    if (json && (call.behind || !call.base || json !== call.text)) {
-      show(call, readPartialJson(json));
     }
     const ids = shownIds(call);
     const base = call.base;
@@ -460,7 +634,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     // The edit is worked out on the side, on the document as it would be
     // without the preview, by the code the edit tool itself runs.
     const { model: made, result } = runDocxEdit(
-      revertDocxBlocks(session.getModel(), base, ids),
+      base,
       pinned(call, input),
       session.allowLoss === undefined ? {} : { allowLoss: session.allowLoss }
     );
@@ -489,26 +663,28 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       async execute(input, context) {
         const id = context?.toolCallId;
         let call = typeof id === "string" ? calls.get(id) : undefined;
-        if (!call && typeof id !== "string" && calls.size === 1) {
-          // A harness that does not say which call this is. With one call
-          // being followed there is nothing to mix up.
-          call = [...calls.values()][0];
-        }
-        if (!call) {
-          // No telling which preview this call would replace, so none stays.
-          if (typeof id !== "string") {
-            [...calls.values()].forEach(abandon);
+        if (id === undefined) {
+          const unclaimed = [...calls.values()].filter(pending => !pending.execution);
+          if (unclaimed.length === 1) call = unclaimed[0];
+          else if (unclaimed.length > 1) {
+            unclaimed.forEach(abandon);
             announce();
           }
-          return tool.execute(input, context);
         }
-        calls.delete(call.id);
+        if (!call) {
+          let callId = id;
+          while (callId === undefined || calls.has(callId)) callId = `local-${++anonymousId}`;
+          call = follow(callId, context?.turnId ?? callId);
+        }
+        if (call.execution) return call.execution;
         try {
-          return await run(tool, call, input, context);
+          call.execution = run(tool, call, input, context);
+          return await call.execution;
         } catch (error) {
           takeBack(call, shownIds(call));
           throw error;
         } finally {
+          if (calls.get(call.id) === call) calls.delete(call.id);
           announce();
         }
       },
@@ -523,25 +699,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       }
       if (event.type === "tool-start") {
         if (event.name === EDIT_TOOL && !calls.has(event.id)) {
-          calls.set(event.id, {
-            id: event.id,
-            turnId,
-            text: "",
-            behind: false,
-            base: undefined,
-            conflicts: new Set(),
-            inserts: new Map(),
-          });
-          stopWatching ??= store.subscribe(change => {
-            if (change.origin !== "load") return;
-            for (const pending of calls.values()) {
-              pending.detached = true;
-              pending.inserts.clear();
-              pending.base = undefined;
-              pending.observed = undefined;
-            }
-            announce();
-          });
+          follow(event.id, turnId);
         }
         return;
       }
@@ -549,8 +707,17 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
         const call = calls.get(event.id);
         if (call && event.delta) {
           call.text += event.delta;
+          call.input = undefined;
           call.behind = true;
           flushSoon();
+        }
+        return;
+      }
+      if (event.type === "tool-input") {
+        const call = calls.get(event.id);
+        if (call && !call.detached) {
+          receiveInput(call, event.input);
+          if (call.behind) flushSoon();
         }
         return;
       }
