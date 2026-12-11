@@ -62750,7 +62750,7 @@ export function DocxEditorViewer({
         }}
       >
         {(() => {
-          const { columnCount, tableIndentPx, rawColumnWidthsPx, resolvedTableWidthPx } = renderedTableGeometry;
+          const { columnCount, tableIndentPx, resolvedTableWidthPx } = renderedTableGeometry;
           const maxTableWidthPx = Math.max(120, nodeContentWidthPx - tableIndentPx - resolveCollapsedTableHorizontalOuterBleedPx(node, columnCount));
           const tableBorderSpacingPx =
             resolveTableSeparateBorderSpacingPx(node);

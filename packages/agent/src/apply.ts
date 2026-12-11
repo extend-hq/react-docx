@@ -939,8 +939,9 @@ function insertAtOffset(model: DocModel, op: Extract<DocxOp, { op: "insertAtOffs
     }
     return { ...insert, model: { ...insert.model, nodes } };
   }
-  const splitXml = p.sourceXml && splitParagraphSource(p.sourceXml, text, op.offset);
   const protectedKinds = protectedKindsInParagraph(p);
+  const splitXml = p.sourceXml && protectedKinds.every(kind => kind === "pageBreak")
+    ? splitParagraphSource(p.sourceXml, text, op.offset) : undefined;
   refuseLoss(protectedKinds.filter(kind => !(splitXml && kind === "pageBreak")), options, index, entry);
   const suffixId = op.ids?.[paragraphs.length] ?? allocateBlockId();
   if (index.byId.has(suffixId) || insert.result.created.includes(suffixId)) throw invalid("The continuation id already exists.");

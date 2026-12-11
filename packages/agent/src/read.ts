@@ -268,7 +268,8 @@ export function readDocx(
     const depth = options.outline ? 0 : entry.depth;
     const range = ranges?.[at];
     const startOffset = (at === start ? offset : undefined) ?? range?.start ?? 0;
-    if (range && (startOffset < range.start || startOffset > range.end || range.end > (view.text?.length ?? 0))) {
+    if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 ||
+        startOffset < range.start || startOffset > range.end || range.end > (view.text?.length ?? 0))) {
       throw new RangeError("The read cursor or layout is outside the page text.");
     }
     if (view.text !== undefined) view.text = view.text.slice(startOffset, range?.end);

@@ -581,7 +581,8 @@ export function createDocxTools(
   };
 
   const resolvePage = options.getPage ?? session.view?.getPage;
-  const observedPages = new Map<number, { revision: number; layout: DocxPageLayout }>();
+  type PageRange = DocxPageLayout["ranges"][number];
+  const observedPages = new Map<number, { revision: number; top?: PageRange; end?: PageRange }>();
   function getPage(page: unknown, model: DocModel) {
     if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1) throw new RangeError("Page must be a whole number starting at 1.");
     if (!resolvePage) throw new RangeError("Page layout is unavailable. Attach a viewer or provide getPage.");
@@ -619,7 +620,9 @@ export function createDocxTools(
             ? {}
             : { maxChars: options.readLimit }),
         }, layout?.ranges);
-        if (layout) observedPages.set(args.page as number, { revision: session.getRevision(), layout });
+        if (layout) observedPages.set(args.page as number, {
+          revision: session.getRevision(), top: layout.ranges[0], end: layout.ranges.at(-1),
+        });
       } catch (error) {
         if (error instanceof RangeError) {
           return errorResult(
@@ -772,7 +775,7 @@ export function createDocxTools(
         const position = layout.ranges.at(edge);
         if (!position) return errorResult("This page has no body text position for insertion.");
         const offset = args.edge === "top" ? position.start : position.end;
-        const previous = observed?.layout.ranges.at(edge);
+        const previous = observed?.[args.edge];
         if (observed && (observed.revision !== session.getRevision() || previous?.block !== position.block ||
             (args.edge === "top" ? previous.start : previous.end) !== offset)) {
           return errorResult("The page boundary has moved. Read the page again before inserting.");
@@ -850,7 +853,7 @@ export function createDocxTools(
   return {
     tools: mode === "off" ? [read, find] : resolvePage ? [read, find, edit, insertAtPage] : [read, find, edit],
     instructions: base + (session.view ? VIEW_INSTRUCTIONS : "") + (resolvePage
-      ? "\nFor a page number, read that physical page with docx_read({page})." +
+      ? "\nFor a page number, pass its one-based number as page to docx_read." +
         (mode === "off" ? "" : " For insertion at a page boundary use docx_insert_at_page with that page and edge top or end.")
       : "\nPhysical page boundaries are unavailable. Ask for quoted text or a heading when a request depends on a page number."),
     getProposal: openProposal,

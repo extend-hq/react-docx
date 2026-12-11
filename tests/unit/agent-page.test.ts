@@ -52,6 +52,18 @@ describe("agent page tools", () => {
       .not.toContain("docx_insert_at_page");
   });
 
+  it("moves a paragraph's page-break-before onto the first inserted paragraph", async () => {
+    const { pkg } = await loadDocx(p("first") + '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>second</w:t></w:r></w:p>');
+    const doc = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+    const agent = createDocxAgent(doc, { getPage: (_page, model) => ({
+      totalPages: 2, ranges: [{ block: model.nodes[1]!.blockId!, start: 0, end: 6 }],
+    }) });
+    await agent.callTool("docx_insert_at_page", { page: 2, edge: "top", paragraphs: [{ text: "a" }, { text: "b" }] });
+    const saved = (await openDocxAgentDocument(await doc.getDocxBytes())).getModel();
+    expect(bodyTexts(saved)).toEqual(["first", "a", "b", "second"]);
+    expect(saved.nodes.map(n => n.type === "paragraph" && n.style?.pageBreakBefore === true)).toEqual([false, true, false, false]);
+  });
+
   it.each(["top", "end"] as const)("preserves the explicit page break when splitting at the %s edge", async edge => {
     const { pkg } = await loadDocx('<w:p><w:r><w:t>first</w:t><w:br w:type="page"/><w:t>second</w:t></w:r></w:p>');
     const doc = await openDocxAgentDocument(await packageToArrayBuffer(pkg));

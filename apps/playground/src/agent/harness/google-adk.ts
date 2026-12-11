@@ -152,7 +152,7 @@ export function createConversation(): AgentConversation {
       const model = new PlaygroundGemini(turn);
       const agent = new LlmAgent({
         name: "document_assistant",
-        instruction: request.system,
+        instruction: async () => request.system,
         model,
         generateContentConfig: showsThoughts(request.config.model)
           ? { thinkingConfig: { includeThoughts: true } }
