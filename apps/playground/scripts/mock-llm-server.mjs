@@ -1178,7 +1178,10 @@ function splitOutsideQuotes(text, word) {
  * Nothing when any part of it is not an instruction the script knows.
  */
 function parseInstruction(instruction) {
-  const text = instruction.replace(/[“”]/g, '"').replace(/[.!]\s*$/, "").trim();
+  const text = instruction
+    .replace(/"[^"]*"|[“”]/g, token => token.length === 1 ? '"' : token)
+    .replace(/[.!]\s*$/, "")
+    .trim();
   const steps = [];
   for (const part of splitOutsideQuotes(text, "then")) {
     if (/^long$/i.test(part)) {

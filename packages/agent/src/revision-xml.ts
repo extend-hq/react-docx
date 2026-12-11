@@ -7,7 +7,9 @@ import {
 } from "@extend-ai/react-docx-editor-ops";
 
 export interface RevisionAuthor {
+  /** Name Word displays for each revision. Defaults to "Assistant". */
   author?: string;
+  /** ISO timestamp for the revisions. Defaults to the time of the edit. */
   date?: string;
 }
 type Mark = "ins" | "del";

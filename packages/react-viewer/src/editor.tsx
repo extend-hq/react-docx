@@ -52,6 +52,7 @@ import {
   docxBlockAtLocation,
   indexDocxCursorTargets,
   remapDocxCursor,
+  shiftOffsetThroughTextChange,
   type DocxCursor,
   type DocxDocumentStore,
   type DocxStoreChangeOrigin,
@@ -22003,6 +22004,41 @@ function resolveParagraphTrackedMarkup(paragraph: ParagraphNode): ParagraphTrack
   return { inlineChangeByVisibleChildIndex, deletedSegmentsByVisibleChildIndex, changes };
 }
 
+function proposalCaretOffset(
+  preview: ParagraphNode,
+  live: ParagraphNode,
+  offset: number,
+  display: "inline" | "balloons"
+): number {
+  const markup = resolveParagraphTrackedMarkup(preview);
+  const text = editableParagraphText(live);
+  if (!markup) return clampNumber(offset, 0, text.length);
+
+  // Map each change separately so unchanged text between edits keeps its caret.
+  let shown = "";
+  let original = "";
+  let mapped = offset;
+  for (let i = 0; i <= preview.children.length; i++) {
+    for (const segment of markup.deletedSegmentsByVisibleChildIndex.get(i) ?? []) {
+      if (display === "inline") shown += segment.text;
+      else if (offset > shown.length) mapped += segment.text.length;
+      if (segment.change.revision?.scope === "text") original += segment.text;
+    }
+    const child = preview.children[i];
+    if (!child || child.type === "image") continue;
+    const value = child.type === "text" ? child.text : formFieldDisplayValue(child);
+    if (markup.inlineChangeByVisibleChildIndex[i]?.kind === "insertion") {
+      mapped -= clampNumber(offset - shown.length, 0, value.length);
+    } else {
+      original += value;
+    }
+    shown += value;
+  }
+  return original === text
+    ? clampNumber(mapped, 0, text.length)
+    : shiftOffsetThroughTextChange(shown, text, offset);
+}
+
 function paragraphHasTrackedInlineMarkup(paragraph: ParagraphNode): boolean {
   const markup = resolveParagraphTrackedMarkup(paragraph);
   return Boolean(
@@ -25277,6 +25313,30 @@ function reResolveEmptyParagraphMarkAfterStyleChange(
   }
   paragraph.sourceParagraphMarkStyle = baseline;
   paragraph.paragraphMarkStyle = next;
+}
+
+function applyFollowingParagraphStyle(
+  paragraph: ParagraphNode,
+  metadata: DocModel["metadata"]
+): void {
+  const style = paragraph.style;
+  const styles = metadata.paragraphStyles;
+  const current = styles.find(item => item.id === style?.styleId);
+  const nextId = current?.nextStyleId;
+  if (nextId && nextId === style?.styleId) return;
+  const following = nextId ? styles.find(item => item.id === nextId) : undefined;
+  const heading = style?.headingLevel ?? current?.headingLevel ?? headingLevelFromStyleLabel(style?.styleId);
+  if (!following && !heading) return;
+  const next = following ?? styles.find(item => item.id === metadata.defaultParagraphStyleId)
+    ?? styles.find(item => item.isDefault);
+  paragraph.style = next ? {
+    styleId: next.id,
+    styleName: next.name,
+    headingLevel: next.headingLevel,
+    align: next.align,
+  } : undefined;
+  Object.assign(paragraph, paragraphMarkPropertiesFromTemplate());
+  paragraph.children = [{ type: "text", text: "", style: cloneTextStyle(next?.runStyle) }];
 }
 
 function splitParagraphStyleWithDefaultSpacing(
@@ -34278,6 +34338,30 @@ export function useDocxEditor(
           ? "ordered"
           : undefined;
         const hasDocxNumbering = paragraphHasNumbering(paragraphNode);
+        const prefixLength = hasDocxNumbering ? 0 : listPrefixLength(normalizedDraftText);
+        if (safeStart === safeEnd && normalizedDraftText.length === prefixLength &&
+            paragraphNode.children.every(child => child.type === "text" && !child.noteReference)) {
+          const numbering = paragraphNode.style?.numbering;
+          if (hasDocxNumbering && numbering && numbering.ilvl > 0) {
+            paragraphNode.style = {
+              ...paragraphNode.style,
+              numbering: { ...numbering, ilvl: numbering.ilvl - 1 },
+              indent: shiftListIndent(paragraphNode.style?.indent, -1),
+            };
+          } else {
+            if (hasDocxNumbering && paragraphNode.style) {
+              const styleId = paragraphNode.style.styleId;
+              const inherited = current.metadata.paragraphStyles.find(style => style.id === styleId)?.numbering;
+              paragraphNode.style.numbering = inherited?.numId ? { numId: 0, ilvl: 0 } : undefined;
+            }
+            clearAutoPrefixListIndent(paragraphNode);
+            paragraphNode.children = [{ type: "text", text: "", style: insertRunStyle }];
+          }
+          paragraphNode.sourceXml = undefined;
+          paragraphNode.sourceTextPatch = undefined;
+          insertedParagraphResult = { paragraphIndex: targetLocation.nodeIndex, caretOffset: 0 };
+          return next;
+        }
         const textForInsertedParagraph =
           hasDocxNumbering || !paragraphListType
             ? afterText
@@ -34521,6 +34605,11 @@ export function useDocxEditor(
           children: lastLine ? [insertedRun(lastLine), ...afterChildren] : afterChildren,
           sourceXml: undefined,
         };
+        if (insertedLines === PARAGRAPH_BREAK && sameParagraph &&
+            safeStart === endText.length &&
+            afterChildren.every(child => child.type === "text" && !child.text && !child.noteReference)) {
+          applyFollowingParagraphStyle(suffix, current.metadata);
+        }
         if (middle.length) {
           const tail = containingNodes.slice(endIndex + 1);
           containingNodes.length = insertionIndex;
@@ -40263,13 +40352,18 @@ export function DocxEditorViewer({
     revisions?.version ?? noReviewVersion,
     noReviewVersion
   );
+  const [editingLiveDocument, setEditingLiveDocument] = React.useState(false);
+  const canEditDocument = mode !== "read-only" && !liveEditor.viewOnlyReason &&
+    !(showTrackedChanges ?? liveEditor.showTrackedChanges);
+  const hidePreview = editingLiveDocument && canEditDocument;
   const preview = React.useMemo(() => {
+    if (hidePreview) return { model: liveEditor.model };
     try {
       return { model: revisions?.project(liveEditor.model) ?? liveEditor.model };
     } catch (error) {
       return { model: liveEditor.model, error: error instanceof Error ? error.message : String(error) };
     }
-  }, [revisions, revisionVersion, liveEditor.model]);
+  }, [revisions, revisionVersion, liveEditor.model, hidePreview]);
   const previewChanges = React.useMemo(() => preview.model === liveEditor.model
     ? undefined
     : collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce),
@@ -48549,6 +48643,18 @@ export function DocxEditorViewer({
   }, [flushActiveRangeFromSelection, scheduleDeferredCollapsedSelectionSync]);
 
   React.useEffect(() => {
+    const onFocusIn = (event: FocusEvent): void => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || viewerRootRef.current?.contains(target)) return;
+      setEditingLiveDocument(false);
+      if (target.isContentEditable || target.matches("input, textarea, [role=textbox]")) {
+        // A deferred history restore must never redirect typing from another field.
+        cancelPendingSelectionIntent();
+        pendingCaretFocusRef.current = undefined;
+        wrappedParagraphPendingSelectionRef.current = undefined;
+        setActiveWrappedParagraphSession(undefined);
+      }
+    };
     const onPointerDown = (event: PointerEvent): void => {
       commandSelectionGuardRef.current = undefined;
       const rootElement = viewerRootRef.current;
@@ -48558,6 +48664,7 @@ export function DocxEditorViewer({
         target instanceof Node &&
         !rootElement.contains(target)
       ) {
+        setEditingLiveDocument(false);
         const focusedElement = document.activeElement;
         const focusedWrappedRoot =
           focusedElement instanceof HTMLTextAreaElement
@@ -48608,10 +48715,12 @@ export function DocxEditorViewer({
     const onPointerUp = (): void => {
       pointerSelectionDragRef.current = { down: false, moved: false };
     };
+    window.addEventListener("focusin", onFocusIn, true);
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("pointermove", onPointerMove, true);
     window.addEventListener("pointerup", onPointerUp, true);
     return () => {
+      window.removeEventListener("focusin", onFocusIn, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("pointermove", onPointerMove, true);
       window.removeEventListener("pointerup", onPointerUp, true);
@@ -48940,6 +49049,20 @@ export function DocxEditorViewer({
         return;
       }
 
+      if (previewChanges && canEditDocument && target.closest("[data-docx-paragraph-host]")) {
+        const clicked = resolveBoundaryFromPoint({ x: event.clientX, y: event.clientY });
+        const shown = clicked && docxBlockAtLocation(editor.model, clicked.location);
+        const location = shown && indexDocxCursorTargets(liveEditor.model).paragraphs.get(shown.block);
+        if (!clicked || !shown || !location) return;
+        const live = docxBlockAtLocation(liveEditor.model, location);
+        if (!live) return;
+        const offset = proposalCaretOffset(shown.paragraph, live.paragraph, clicked.offset, revisionDisplay);
+        event.preventDefault();
+        pendingCaretFocusRef.current = { boundary: { location, offset }, owner: document.activeElement };
+        flushSync(() => setEditingLiveDocument(true));
+        return;
+      }
+
       if (event.shiftKey) {
         if (
           isReadOnly ||
@@ -49050,6 +49173,10 @@ export function DocxEditorViewer({
       contextMenuState,
       editor,
       isReadOnly,
+      canEditDocument,
+      previewChanges,
+      liveEditor.model,
+      revisionDisplay,
       resolveActiveRangeFromDomSelection,
       resolveBoundaryFromPoint,
       resolveParagraphBoundaryFromSelectionPoint,
@@ -66630,6 +66757,11 @@ export function DocxEditorViewer({
       onDragLeave={onCanvasDragLeave}
       onDrop={(event) => void onCanvasDrop(event)}
       onDoubleClickCapture={onViewerFormFieldDoubleClick}
+      onFocusCapture={event => {
+        if (canEditDocument && (event.target.isContentEditable || event.target instanceof HTMLTextAreaElement)) {
+          setEditingLiveDocument(true);
+        }
+      }}
       onPointerDownCapture={onViewerPointerDown}
       onPointerMoveCapture={onViewerPointerMove}
       onPointerLeave={onViewerPointerLeave}

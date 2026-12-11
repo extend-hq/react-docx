@@ -27,7 +27,7 @@ describe("native agent revisions", () => {
       );
       const agent = createDocxAgent(doc, {
         edits,
-        trackChanges: { author: "Reviewer", date: "2026-01-01T00:00:00Z" },
+        trackChanges: { author: "Review & QA", date: "2026-01-01T00:00:00Z" },
       });
       const result = await agent.callTool("docx_edit", {
         ops: [
@@ -43,7 +43,7 @@ describe("native agent revisions", () => {
       const bytes = await doc.getDocxBytes();
       const xml = await documentXml(bytes);
       expect(xml).toMatch(
-        /<w:del\b[^>]*w:author="Reviewer"[^>]*>[\s\S]*?<w:delText[^>]*>Tuesday<\/w:delText>/
+        /<w:del\b[^>]*w:author="Review &amp; QA"[^>]*>[\s\S]*?<w:delText[^>]*>Tuesday<\/w:delText>/
       );
       expect(xml).toMatch(
         /<w:ins\b[^>]*>[\s\S]*?<w:b\b[\s\S]*?>Thursday<\/w:t>/
@@ -53,8 +53,11 @@ describe("native agent revisions", () => {
           await extractDocumentReview(
             (await openDocxAgentDocument(bytes)).getModel()
           )
-        ).revisions.map((r) => r.kind)
-      ).toEqual(["deletion", "insertion"]);
+        ).revisions.map(({ kind, author }) => ({ kind, author }))
+      ).toEqual([
+        { kind: "deletion", author: "Review & QA" },
+        { kind: "insertion", author: "Review & QA" },
+      ]);
       expect(bodyTexts(doc.getModel())).toEqual([
         edits === "propose" ? "Meet on Tuesday" : "Meet on Thursday",
       ]);

@@ -164,16 +164,17 @@ Use `renderReview` to provide your own design-system components. The callback re
 
 Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can read `proposal.getSnapshot()`, subscribe to changes with `proposal.subscribe(listener)`, and use `proposal.accept({ only: indices, matchReview: true })` or `proposal.discard()`. The viewer shows open proposals as inline redlines. Downloading the document with a proposal open saves every pending edit as a native Word tracked change. The checkboxes control which edits **Accept selected** applies. Accepting finalizes the selected edits, and rejecting removes the proposal from the document and future downloads.
 
-Direct edits write ordinary content by default. Pass `trackChanges: true` to record direct edits as native Word revisions, or supply reviewer metadata:
+Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
 
 ```ts
-const agent = createDocxAgent(store, {
-  edits: "apply",
-  trackChanges: { author: "Assistant" },
-});
+const trackChanges = { author: "Editorial assistant" };
+const reviewer = createDocxAgent(store, { edits: "propose", trackChanges });
+const editor = createDocxAgent(store, { edits: "apply", trackChanges });
 ```
 
-An optional ISO timestamp can be supplied as `date`. To display these direct edits inline, set `showTrackedChanges` and `revisionDisplay="inline"` on `DocxEditorViewer`. Native redlines appear when an edit tool call completes. The same options work with any harness using the document tools. Both the editor download and `getDocxBytes()` on a document opened with `openDocxAgentDocument` include pending revisions. If proposals conflict, resolve them in the review controls before downloading.
+Direct edits write ordinary content by default. Pass `trackChanges: true` to use the default author. You can also supply an ISO timestamp as `trackChanges.date`. To display tracked direct edits inline, set `showTrackedChanges` and `revisionDisplay="inline"` on `DocxEditorViewer`. Native redlines appear when an edit tool call completes. The same options work with any harness using the document tools.
+
+In edit mode, clicking into the document returns you to the underlying text while a proposal is pending. The preview returns when you leave the document. Both the editor download and `getDocxBytes()` on a document opened with `openDocxAgentDocument` include pending revisions. If your typing conflicts with a proposal, resolve it in the review controls before downloading.
 
 For a custom document store, attach `createDocxAgentRevisions(() => originalPackage)` as `store.agentRevisions` and serialize `store.agentRevisions.project(store.getModel())` when saving. Built-in stores handle this automatically. When creating proposals directly with the lower-level primitives, register each open proposal with `store.agentRevisions.stage(proposal)` to include it in the viewer and exports.
 

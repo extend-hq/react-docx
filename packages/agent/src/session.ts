@@ -23,7 +23,11 @@ import type {
 } from "./types";
 
 export interface DocxSessionOptions extends DocxLossPolicy {
-  /** Record direct edits as native Word revisions with optional reviewer metadata. Defaults to false. */
+  /**
+   * Record direct edits as Word revisions. Defaults to false.
+   * With createDocxAgent, reviewer metadata also applies to pending proposals.
+   * Accepting a proposal in the app finalizes it as ordinary content.
+   */
   trackChanges?: boolean | DocxRevisionAuthor;
   /** Refuse every edit made through this session, whatever the store allows. */
   readOnly?: boolean;

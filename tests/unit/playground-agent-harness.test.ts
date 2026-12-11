@@ -518,6 +518,15 @@ describe.each(ALL_TARGETS)("agent harness: $name", (target) => {
     expect(bench.store.canUndo()).toBe(false);
   });
 
+  it("preserves typographic quotes inside quoted document text", async () => {
+    const bench = await openBench(target);
+    const turn = await bench.send(
+      'replace “one” with "a “first” item" then replace "a “first” item" with "“one”"'
+    );
+    expectDone(turn);
+    expect(bench.texts()).toEqual(["Alpha “one”", "Bravo two", "Charlie three"]);
+  });
+
   it("applies several edits sent in one call", async () => {
     const bench = await openBench(target);
     const turn = await bench.send(

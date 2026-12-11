@@ -319,6 +319,7 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       const review = page.getByRole("region", { name: "Proposed edits" });
       const send = async (prompt: string) => {
         await composer.fill(prompt);
+        await expect(composer).toHaveValue(prompt, { timeout: 2000 });
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(review).toBeVisible();
       };
@@ -335,6 +336,14 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await showRevisions.click();
       await expect(balloons).toHaveCount(0);
       await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
+      const first = canvas.locator("[data-docx-paragraph-host]").first();
+      await first.click();
+      await page.keyboard.press("Home");
+      await page.keyboard.type("My ");
+      await expect(first).toContainText("My Fidelity smoke page one");
+      await expect(review).toBeVisible();
+      await composer.focus();
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
       const downloadEvent = page.waitForEvent("download");
       await page.getByRole("button", { name: "Download" }).click();
       const downloaded = await downloadEvent;
@@ -342,6 +351,8 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       const xml = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
       expect(xml).toContain("<w:ins ");
       expect(xml).toContain("<w:delText");
+      expect(xml).toContain("My Fidelity");
+      expect(xml.match(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)?.join("")).not.toContain("My ");
       await expect(review.locator("del")).toHaveText(["page one", "page two"]);
       await expect(review.locator("ins")).toHaveText(["first page", "second page"]);
       await review.getByRole("checkbox").nth(1).uncheck();
@@ -353,6 +364,11 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await expect(edited).toBeVisible();
       await expect(canvas.locator("[data-docx-tracked-change]")).toHaveCount(0);
       await expect(page.getByText("Accepted 1 of 2 edits", { exact: true })).toBeVisible();
+      await first.click();
+      await page.keyboard.press("ControlOrMeta+z");
+      await expect(first).toContainText("My Fidelity smoke page one");
+      await page.keyboard.press("ControlOrMeta+Shift+z");
+      await expect(first).toContainText("My Fidelity smoke first page");
       await send('replace "first page" with "rejected wording"');
       await review.getByRole("button", { name: "Reject", exact: true }).click();
       await expect(page.getByText("Rejected edit", { exact: true })).toBeVisible();
@@ -410,6 +426,54 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
     }
   });
 }
+
+test("edits unchanged text between two inline proposals at the clicked position", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "inline.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    const first = page.locator("[data-docx-page-surface] [data-docx-paragraph-host]").first();
+    await expect(first).toHaveText("Fidelity smoke page one");
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("button", { name: "Propose edits" }).click();
+    await page.getByRole("textbox", { name: "Message the assistant" }).fill(
+      'replace "Fidelity" with "Quick" and replace "page one" with "test"'
+    );
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    await expect(review.locator("ins")).toHaveText(["Quick", "test"]);
+    await expect(first.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+    const point = await first.evaluate(host => {
+      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const start = node.textContent?.indexOf("smoke") ?? -1;
+        if (start < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, start + 4);
+        range.setEnd(node, start + 5);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.right - 1, y: rect.top + rect.height / 2 };
+      }
+      throw new Error("Unchanged text is missing");
+    });
+    await page.mouse.click(point.x, point.y);
+    await page.keyboard.type(" manual");
+    await expect(first).toContainText("Fidelity smoke manual page one");
+    await review.getByRole("button", { name: "Accept all" }).click();
+    await expect(first).toHaveText("Quick smoke manual test");
+  } finally {
+    await server.close();
+  }
+});
 
 test("keeps automatic text lines clear while honoring explicit exact spacing", async ({ page }) => {
   const paragraph = (rule: string, spacing: number) => `<w:p><w:pPr><w:jc w:val="both"/><w:spacing w:line="${spacing}" w:lineRule="${rule}"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Verdana" w:hAnsi="Verdana"/><w:sz w:val="21"/></w:rPr><w:t>Upper glyphs</w:t><w:br/><w:t>Lower glyphs</w:t></w:r></w:p>`;
@@ -594,6 +658,88 @@ async function selectTextOffsets(
     { startOffset, endOffset }
   );
 }
+
+test("uses the following style only when Enter ends the paragraph", async ({ page }) => {
+  const heading = (style: string, text: string) =>
+    `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="44"/></w:rPr><w:t>${text}</w:t></w:r></w:p>`;
+  const styles = `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style>
+    <w:style w:type="paragraph" w:styleId="Lead"><w:name w:val="Lead"/><w:next w:val="Body"/></w:style>
+    <w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body"/><w:rPr><w:i/><w:sz w:val="20"/></w:rPr></w:style>
+  </w:styles>`;
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/,
+    heading("Heading1", "First title") + heading("Lead", "Second title") + "<w:sectPr>");
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "styles.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: Buffer.from(createZip([
+      { name: "[Content_Types].xml", content: CONTENT_TYPES_XML.replace("</Types>",
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>') },
+      { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
+      { name: "word/_rels/document.xml.rels", content: ROOT_RELATIONSHIPS_XML.replace(
+        'officeDocument" Target="word/document.xml"', 'styles" Target="styles.xml"') },
+      { name: "word/document.xml", content: xml },
+      { name: "word/styles.xml", content: styles },
+    ])),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  await expect(body.first()).toHaveText("First title");
+  await selectTextOffsets(body.first(), 6, 6);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Normal text");
+  await expect(body.nth(3)).toHaveText("Second title");
+  await selectTextOffsets(body.nth(3), 12, 12);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Body text");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const bytes = await readFile((await (await download).path())!);
+  const saved = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  const paragraphs = saved.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)!;
+  expect(paragraphs).toHaveLength(5);
+  expect(paragraphs[1]).toContain('w:pStyle w:val="Heading1"');
+  expect(paragraphs[2]).toContain("Normal text");
+  expect(paragraphs[2]).not.toMatch(/Heading1|<w:b\b|<w:outlineLvl\b|w:sz w:val="44"/);
+  expect(paragraphs[4]).toContain('w:pStyle w:val="Body"');
+  expect(paragraphs[4]).toContain("Body text");
+  expect(paragraphs[4]).toContain("<w:i/>");
+  expect(paragraphs[4]).not.toContain("<w:b/>");
+});
+
+test("Enter on an empty list item returns to body text without leaving a blank item", async ({ page }) => {
+  const numbered = '<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr>';
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/,
+    [`<w:p>${numbered}<w:r><w:t>Native</w:t></w:r></w:p>`,
+      "<w:p><w:r><w:t>1. Ordered</w:t></w:r></w:p>",
+      "<w:p><w:r><w:t>• Bullet</w:t></w:r></w:p><w:sectPr>"].join(""));
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "lists.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  for (const text of ["Native", "Ordered", "Bullet"]) {
+    await body.filter({ hasText: text }).first().click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("Next");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("Done");
+  }
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const bytes = await readFile((await (await download).path())!);
+  const saved = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  expect(saved.match(/<w:numPr>/g)).toHaveLength(2);
+  expect(saved.match(/<w:p\b/g)).toHaveLength(9);
+  expect([...saved.matchAll(/<w:t\b[^>]*>([^<]*)<\/w:t>/g)].map(match => match[1])).toEqual([
+    "Native", "Next", "Done", "1. Ordered", "2. Next", "Done", "• Bullet", "• Next", "Done",
+  ]);
+});
 
 test("keeps typing in the new paragraph after splitting a heading or a table header", async ({ page }) => {
   const heading = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>';
