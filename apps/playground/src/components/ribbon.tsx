@@ -266,6 +266,7 @@ function Swatch({
   return (
     <button
       aria-label={color}
+      data-glass-pick=""
       className={cn(
         "rounded-[2px] border border-black/10 outline-none transition-transform hover:scale-125 hover:ring-1 hover:ring-foreground/40 focus-visible:ring-2 focus-visible:ring-ring",
         size === "lg" ? "size-6" : "size-4",
@@ -274,9 +275,7 @@ function Swatch({
       onClick={() => onPick(color)}
       style={{ backgroundColor: color }}
       type="button"
-    >
-      <Glass kind="button" />
-    </button>
+    />
   );
 }
 

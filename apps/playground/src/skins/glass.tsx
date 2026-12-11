@@ -11,7 +11,6 @@ export type Surface =
   | "tools"
   | "composer"
   | "input"
-  | "select"
   | "popup"
   | "tip";
 export type GlassProps =

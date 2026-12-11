@@ -1,6 +1,6 @@
 "use client";
 
-import { Glass } from "@/skins/glass";
+import { PopupGlass, usePopupGlass } from "@/skins/popup";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { Select as SelectPrimitive } from "@base-ui/react/select";
 import { useRender } from "@base-ui/react/use-render";
@@ -15,7 +15,13 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-export const Select: typeof SelectPrimitive.Root = SelectPrimitive.Root;
+export function Select<Value, Multiple extends boolean | undefined = false>(props: SelectPrimitive.Root.Props<Value, Multiple>) {
+  return (
+    <PopupGlass opening="stretch">
+      <SelectPrimitive.Root {...props} />
+    </PopupGlass>
+  );
+}
 
 export const selectTriggerVariants = cva(
   "relative inline-flex min-h-9 w-full min-w-36 select-none items-center justify-between gap-2 rounded-lg border border-input bg-background not-dark:bg-clip-padding px-[calc(--spacing(3)-1px)] text-left text-base text-foreground shadow-xs/5 outline-none ring-ring/24 transition-shadow before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] not-data-disabled:not-focus-visible:not-aria-invalid:not-data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 focus-visible:border-ring focus-visible:ring-[3px] aria-invalid:border-destructive/36 focus-visible:aria-invalid:border-destructive/64 focus-visible:aria-invalid:ring-destructive/16 data-disabled:pointer-events-none data-disabled:opacity-64 sm:min-h-8 sm:text-sm dark:bg-input/32 dark:aria-invalid:ring-destructive/24 dark:not-data-disabled:not-focus-visible:not-aria-invalid:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/6%)] [&_svg:not([class*='opacity-'])]:opacity-80 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0 [[data-disabled],:focus-visible,[aria-invalid],[data-pressed]]:shadow-none",
@@ -77,13 +83,15 @@ export function SelectTrigger({
   ...props
 }: SelectPrimitive.Trigger.Props &
   VariantProps<typeof selectTriggerVariants>): React.ReactElement {
+  const glass = usePopupGlass();
   return (
     <SelectPrimitive.Trigger
+      data-glass-host={glass ? "" : undefined}
       className={cn(selectTriggerVariants({ size }), className)}
       data-slot="select-trigger"
       {...props}
     >
-      <Glass kind="select" />
+      {glass?.anchor}
       {children}
       <SelectPrimitive.Icon data-slot="select-icon">
         <HugeiconsIcon icon={UnfoldMoreIcon} aria-hidden="true" className={selectTriggerIconClassName} />
@@ -128,24 +136,27 @@ export function SelectPopup({
   alignItemWithTrigger?: SelectPrimitive.Positioner.Props["alignItemWithTrigger"];
   anchor?: SelectPrimitive.Positioner.Props["anchor"];
 }): React.ReactElement {
+  const glass = usePopupGlass();
   return (
     <SelectPrimitive.Portal {...portalProps}>
       <SelectPrimitive.Positioner
         align={align}
-        alignItemWithTrigger={alignItemWithTrigger}
+        alignItemWithTrigger={glass ? false : alignItemWithTrigger}
         alignOffset={alignOffset}
         anchor={anchor}
         className="z-50 select-none"
         data-slot="select-positioner"
         side={side}
-        sideOffset={sideOffset}
+        sideOffset={glass ? 12 : sideOffset}
       >
         <SelectPrimitive.Popup
           className="origin-(--transform-origin) text-foreground outline-none"
           data-slot="select-popup"
+          data-glass-popup={glass ? "stretch" : undefined}
+          data-glass-skip={glass ? "" : undefined}
           {...props}
         >
-          <Glass kind="popup" />
+          {glass?.surface}
           <SelectPrimitive.ScrollUpArrow
             className="top-0 z-50 flex h-6 w-full cursor-default items-center justify-center before:pointer-events-none before:absolute before:inset-x-px before:top-px before:h-[200%] before:rounded-t-[calc(var(--radius-lg)-1px)] before:bg-linear-to-b before:from-50% before:from-popover"
             data-slot="select-scroll-up-arrow"
@@ -159,6 +170,7 @@ export function SelectPopup({
                 className,
               )}
               data-slot="select-list"
+              data-glass-list={glass ? "" : undefined}
             >
               {children}
             </SelectPrimitive.List>

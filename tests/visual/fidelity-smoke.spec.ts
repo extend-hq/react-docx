@@ -93,6 +93,54 @@ test("changes playground skins without losing the editor, agent draft or zoom co
   await expect(page.getByRole("combobox", { name: "Zoom", exact: true })).toBeInViewport();
 });
 
+test("keeps the full editor layout and applies glass menu choices to selected text", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "selection.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(),
+  });
+  const paragraph = page.locator('[data-docx-paragraph-node-index="0"]').first();
+  await expect(paragraph).toContainText("Fidelity smoke page one");
+  await page.getByRole("button", { name: "Open agent", exact: true }).click();
+  const layout = () => page.locator("header, main, aside[aria-label=Assistant], footer").evaluateAll(
+    (elements) => elements.map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return [x, y, width, height];
+    }),
+  );
+  const normal = await layout();
+  const picker = page.getByRole("button", { name: /^Theme,/ });
+  await picker.click();
+  await expect(page.locator('[data-theme-menu] [role^="menuitem"]')).toHaveCount(6);
+  await page.getByRole("menuitemradio", { name: "Liquid Glass" }).click();
+  await expect(picker).toHaveAttribute("data-glass-host", "");
+  await expect.poll(layout).toEqual(normal);
+  await picker.click();
+  const menu = page.locator('[data-theme-menu][data-glass-popup="grow"]');
+  await expect(menu.locator(":scope > canvas")).toBeAttached();
+  await expect(menu.getByRole("menuitemradio")).toHaveCount(6);
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+
+  await selectTextOffsets(paragraph, 0, 8);
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe("Fidelity");
+  await page.locator('button[aria-label="Font"]').click();
+  const list = page.locator('[data-glass-popup="stretch"][data-open]');
+  await expect(list.locator(":scope > canvas")).toBeAttached();
+  await list.getByRole("option", { name: "Arial", exact: true }).click();
+  await expect(list).toBeHidden();
+  const font = (start: number, end: number) => page.evaluate(({ start, end }) => {
+    const location = { kind: "paragraph", nodeIndex: 0 };
+    return (window as any).__DOCX_TEST_HOOKS__.getRangeState({
+      start: { location, offset: start }, end: { location, offset: end },
+    }).styles[0].fontFamily;
+  }, { start, end });
+  await expect.poll(() => font(0, 8)).toBe("Arial");
+  expect(await font(9, 14)).not.toBe("Arial");
+});
+
 test("glass leaves switches, popup choices, keyboard zoom and live edit review interactive", async ({ page }) => {
   const server = await startMockLlmServer({ chunkDelayMs: 25 });
   try {
@@ -119,7 +167,7 @@ test("glass leaves switches, popup choices, keyboard zoom and live edit review i
     await expect(slider).toHaveAttribute("aria-valuenow", "101");
     await slider.press("ArrowLeft");
     await page.locator('button[aria-label="Font"]').click();
-    await expect(page.locator('[data-slot="select-popup"] [data-mac-surface="popup"]')).toBeAttached();
+    await expect(page.locator('[data-slot="select-popup"][data-glass-popup="stretch"] > canvas')).toBeAttached();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Open agent", exact: true }).click();
     await page.getByRole("button", { name: "Propose edits", exact: true }).click();

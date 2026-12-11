@@ -1,14 +1,20 @@
 "use client";
 
 import { Glass } from "@/skins/glass";
+import { PopupGlass, usePopupGlass } from "@/skins/popup";
 import { ContextMenu as ContextMenuPrimitive } from "@base-ui/react/context-menu";
 import { ArrowRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-export const ContextMenu: typeof ContextMenuPrimitive.Root =
-  ContextMenuPrimitive.Root;
+export function ContextMenu(props: ContextMenuPrimitive.Root.Props) {
+  return (
+    <PopupGlass opening="grow">
+      <ContextMenuPrimitive.Root {...props} />
+    </PopupGlass>
+  );
+}
 
 export const ContextMenuPortal: typeof ContextMenuPrimitive.Portal =
   ContextMenuPrimitive.Portal;
@@ -18,12 +24,15 @@ export function ContextMenuTrigger({
   children,
   ...props
 }: ContextMenuPrimitive.Trigger.Props): React.ReactElement {
+  const glass = usePopupGlass();
   return (
     <ContextMenuPrimitive.Trigger
+      data-glass-host={glass ? "" : undefined}
       className={className}
       data-slot="context-menu-trigger"
       {...props}
     >
+      {glass?.anchor}
       {children}
     </ContextMenuPrimitive.Trigger>
   );
@@ -47,6 +56,8 @@ export function ContextMenuPopup({
   anchor?: ContextMenuPrimitive.Positioner.Props["anchor"];
   portalProps?: ContextMenuPrimitive.Portal.Props;
 }): React.ReactElement {
+  const popup = usePopupGlass();
+  const glass = side === "inline-end" ? null : popup;
   return (
     <ContextMenuPortal {...portalProps}>
       <ContextMenuPrimitive.Positioner
@@ -64,10 +75,12 @@ export function ContextMenuPopup({
             className,
           )}
           data-slot="context-menu-popup"
+          data-glass-popup={glass ? "grow" : undefined}
+          data-glass-skip={glass ? "" : undefined}
           {...props}
         >
-          <Glass kind="popup" />
-          <div className="max-h-(--available-height) w-full overflow-y-auto p-1">
+          {glass?.surface ?? <Glass kind="popup" />}
+          <div data-glass-list={glass ? "" : undefined} className="max-h-(--available-height) w-full overflow-y-auto p-1">
             {children}
           </div>
         </ContextMenuPrimitive.Popup>

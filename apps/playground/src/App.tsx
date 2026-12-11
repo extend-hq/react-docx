@@ -97,7 +97,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { useTheme } from "next-themes";
 import { useSkin } from "./skins/skin";
 import { Glass } from "./skins/glass";
-import { MacWindow } from "./skins/mac-window";
+import desktop from "./skins/golden-gate.webp";
 import { ThemeMenu } from "./skins/theme-menu";
 
 import type { AgentKeys } from "@/agent/settings";
@@ -1171,7 +1171,7 @@ function ViewerContextMenuContentRenderer({
 
   return (
     <ContextMenu
-      onOpenChange={(open) => {
+      onOpenChangeComplete={(open) => {
         if (!open) {
           menu.closeMenu();
         }
@@ -3022,6 +3022,24 @@ function PlaygroundApp(): React.JSX.Element {
   const stylePreviewTheme: DocumentTheme = isDark ? "dark" : "light";
   const titleButton = "h-7 text-[13px] font-normal sm:h-7";
 
+  // Focus can move to a popup before its option is chosen. Keep the original range
+  // for the command, and discard it if the document changes while the popup is open.
+  const ribbonSelection = React.useRef<DocxTextRange | undefined>(undefined);
+  React.useLayoutEffect(() => {
+    ribbonSelection.current = undefined;
+  }, [editor.model]);
+  const preserveRibbonSelection = (event: React.SyntheticEvent<HTMLElement>) => {
+    if (!(event.target instanceof Element)) return;
+    if (event.currentTarget.contains(event.target)) {
+      if (!event.target.closest("[aria-haspopup]")) return;
+      if (event.isTrusted) {
+        ribbonSelection.current = editor.activeTextRange;
+        return;
+      }
+    }
+    if (ribbonSelection.current) editor.setActiveTextRange(ribbonSelection.current);
+  };
+
   const homeRibbon = (
     <>
       <RibbonGroup>
@@ -3628,6 +3646,8 @@ function PlaygroundApp(): React.JSX.Element {
         onChange={(event) => void onInsertImage(event)}
       />
 
+      {skin === "glass" && <img data-desktop="" src={desktop} alt="" draggable={false} />}
+
       {/* Title bar */}
       <header className="flex h-11 shrink-0 items-center gap-3 px-3">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -3677,19 +3697,18 @@ function PlaygroundApp(): React.JSX.Element {
             <HugeiconsIcon icon={Download01Icon} aria-hidden="true" />
             Download
           </Button>
-          {skin !== "glass" && (
-            <Button
-              className={titleButton}
-              size="sm"
-              variant="ghost"
-              aria-label="Vanilla JS"
-              title="Vanilla JS"
-              render={<a href="/vanilla.html" />}
-            >
-              <HugeiconsIcon icon={CodeIcon} aria-hidden="true" />
-              Vanilla JS
-            </Button>
-          )}
+          <Button
+            glass="action"
+            className={titleButton}
+            size="sm"
+            variant="ghost"
+            aria-label="Vanilla JS"
+            title="Vanilla JS"
+            render={<a href="/vanilla.html" />}
+          >
+            <HugeiconsIcon icon={CodeIcon} aria-hidden="true" />
+            Vanilla JS
+          </Button>
           {skin === "default" && (
             <>
               <RibbonDivider />
@@ -3716,12 +3735,13 @@ function PlaygroundApp(): React.JSX.Element {
           )}
           <ThemeMenu />
         </div>
-        {skin === "glass" && <MacWindow title={editor.fileName || "Document1"} />}
       </header>
 
       {/* Ribbon */}
       <Tabs
         className="shrink-0 gap-0 px-2 pb-2"
+        onPointerDownCapture={preserveRibbonSelection}
+        onKeyDownCapture={preserveRibbonSelection}
         value={ribbonTab}
         onValueChange={(value) => setRibbonTab(value as RibbonTab)}
       >
