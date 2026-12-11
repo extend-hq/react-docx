@@ -320,6 +320,7 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       const send = async (prompt: string) => {
         await composer.fill(prompt);
         await expect(composer).toHaveValue(prompt, { timeout: 2000 });
+        await expect(composer).toBeFocused();
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(review).toBeVisible();
       };

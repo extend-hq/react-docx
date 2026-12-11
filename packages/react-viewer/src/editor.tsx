@@ -40833,6 +40833,7 @@ export function DocxEditorViewer({
     React.useState(0);
   const [activeEditableParagraphSegment, setActiveEditableParagraphSegment] =
     React.useState<ParagraphSegmentIdentity | undefined>(undefined);
+  const externalTextFocusRef = React.useRef(false);
   const wrappedParagraphTextareaRef = React.useRef<HTMLTextAreaElement | null>(
     null
   );
@@ -48000,7 +48001,7 @@ export function DocxEditorViewer({
     // Let refs attach during the commit and restore focus before another input event.
     queueMicrotask(() => {
       const textarea = wrappedParagraphTextareaRef.current;
-      if (!textarea || !textarea.isConnected) {
+      if (!textarea?.isConnected || externalTextFocusRef.current) {
         return;
       }
       const pendingSelection = wrappedParagraphPendingSelectionRef.current;
@@ -48351,7 +48352,7 @@ export function DocxEditorViewer({
       return tableCellEditorElementsRef.current.get(cellEditorKey);
     };
     const applyRestore = (attempt = 0): void => {
-      if (!isSelectionIntentCurrent(selectionIntentNonce)) {
+      if (externalTextFocusRef.current || !isSelectionIntentCurrent(selectionIntentNonce)) {
         return;
       }
 
@@ -48645,10 +48646,12 @@ export function DocxEditorViewer({
   React.useEffect(() => {
     const onFocusIn = (event: FocusEvent): void => {
       const target = event.target;
+      externalTextFocusRef.current = false;
       if (!(target instanceof HTMLElement) || viewerRootRef.current?.contains(target)) return;
       setEditingLiveDocument(false);
       if (target.isContentEditable || target.matches("input, textarea, [role=textbox]")) {
-        // A deferred history restore must never redirect typing from another field.
+        // Focus can move after a restore has already queued a microtask.
+        externalTextFocusRef.current = true;
         cancelPendingSelectionIntent();
         pendingCaretFocusRef.current = undefined;
         wrappedParagraphPendingSelectionRef.current = undefined;
@@ -49049,6 +49052,7 @@ export function DocxEditorViewer({
         return;
       }
 
+      externalTextFocusRef.current = false;
       if (previewChanges && canEditDocument && target.closest("[data-docx-paragraph-host]")) {
         const clicked = resolveBoundaryFromPoint({ x: event.clientX, y: event.clientY });
         const shown = clicked && docxBlockAtLocation(editor.model, clicked.location);
@@ -51917,7 +51921,7 @@ export function DocxEditorViewer({
       };
     },
     settleCaret: (range) => {
-      if (isReadOnly) {
+      if (isReadOnly || externalTextFocusRef.current) {
         return;
       }
       const session = activeWrappedParagraphSession;
