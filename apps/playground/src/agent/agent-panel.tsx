@@ -66,7 +66,7 @@ import type {
 } from "./chat";
 import clippyImage from "./clippy.webp";
 import "./clippy-motion.css";
-import { ClippyToolIcon, type ClippyAnimation } from "./clippy-tool-icon";
+import { ClippySprite, ClippyToolIcon, type ClippyAnimation } from "./clippy-tool-icon";
 import { createEditFollower } from "./follow";
 import type { LiveEditWriting } from "@extend-ai/react-docx/agent";
 import { ProposalCard } from "./proposal-card";
@@ -151,10 +151,10 @@ const UserRow = React.memo(function UserRow({
   );
 });
 
-function ClippyActivityIcon({ activity }: { activity: "thinking" | "working" }): React.ReactElement {
+function ClippyWorkingIcon(): React.ReactElement {
   return (
     <MarkerIcon className="flex h-5 w-7 justify-center">
-      <img alt="" className="size-5 object-contain" data-clippy-activity={activity} src={clippyImage} />
+      <img alt="" className="size-5 object-contain" data-clippy-activity="working" src={clippyImage} />
     </MarkerIcon>
   );
 }
@@ -179,7 +179,7 @@ function ReasoningRow({
             <HugeiconsIcon icon={BrainIcon} aria-hidden="true" />
           </MarkerIcon>
         ) : (
-          <ClippyActivityIcon activity="thinking" />
+          <ClippySprite animation="Thinking" />
         )}
         <span className={cn("truncate", !part.done && "shimmer")}>
           {part.done ? "Thought about it" : "Thinking…"}
@@ -361,7 +361,7 @@ function ToolRow({
               icon={summary.icon}
             />
           ) : summary.active ? (
-            <ClippyActivityIcon activity="working" />
+            <ClippyWorkingIcon />
           ) : (
             <MarkerIcon className="flex h-5 w-7 items-center justify-center">{summary.icon}</MarkerIcon>
           )}
@@ -600,7 +600,7 @@ const AssistantRow = React.memo(function AssistantRow({
 
         {waiting ? (
           <Marker className="text-[13px]">
-            <ClippyActivityIcon activity={last ? "working" : "thinking"} />
+            {last ? <ClippyWorkingIcon /> : <ClippySprite animation="Thinking" />}
             <MarkerContent className="shimmer">
               {last ? "Working…" : "Thinking…"}
             </MarkerContent>
@@ -741,9 +741,7 @@ function EmptyState({
 }): React.ReactElement {
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 overflow-y-auto px-6 py-8 text-center">
-      <div className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-brand/10">
-        <img alt="" className="size-10 object-contain" src={clippyImage} />
-      </div>
+      <ClippySprite animation="IdleEyeBrowRaise" large />
       <div className="flex max-w-72 flex-col gap-1.5">
         <p className="text-balance font-semibold text-[15px]">
           Work on this document with an assistant

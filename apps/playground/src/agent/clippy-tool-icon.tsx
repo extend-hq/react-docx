@@ -27,7 +27,10 @@ export function ClippyToolIcon({ animation, active, justFinished, icon }: {
   return <MarkerIcon className="flex h-5 w-7 items-center justify-center">{icon}</MarkerIcon>;
 }
 
-function ClippySprite({ animation }: { animation: ClippyAnimation }): React.ReactElement {
+export function ClippySprite({ animation, large = false }: {
+  animation: ClippyAnimation | "Thinking" | "IdleEyeBrowRaise";
+  large?: boolean;
+}): React.ReactElement {
   const host = React.useRef<HTMLSpanElement>(null);
 
   React.useEffect(() => {
@@ -76,9 +79,12 @@ function ClippySprite({ animation }: { animation: ClippyAnimation }): React.Reac
   }, [animation]);
 
   return (
-    <MarkerIcon className="relative flex h-5 w-7 items-center justify-center">
+    <MarkerIcon
+      className={`relative flex items-center justify-center ${large ? "h-11 w-14" : "h-5 w-7"}`}
+      data-clippy-large={large || undefined}
+    >
       <span ref={host} data-clippy-sprite={animation} />
-      <img alt="" className="size-5 object-contain" src={clippyImage} />
+      <img alt="" className={large ? "size-10 object-contain" : "size-5 object-contain"} src={clippyImage} />
     </MarkerIcon>
   );
 }

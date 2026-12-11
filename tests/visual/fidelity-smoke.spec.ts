@@ -144,8 +144,8 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
   }
 });
 
-test("plays Clippy sprite frames for reading, searching, and writing", async ({ page }) => {
-  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+test("plays original Clippy sprites in the empty state and during agent activity", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 20 });
   try {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.addInitScript(url => {
@@ -168,15 +168,28 @@ test("plays Clippy sprite frames for reading, searching, and writing", async ({ 
       buffer: smokeDocx(),
     });
     await page.getByRole("button", { name: "Open agent" }).click();
+    const idle = page.locator('[data-clippy-sprite="IdleEyeBrowRaise"]');
+    await expect(idle.locator("..")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem("IdleEyeBrowRaise")))
+      .toMatch(/^-\d+px -186px$/);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(idle.locator("div")).toHaveCount(0);
+    await expect(page.locator('[data-clippy-sprite="IdleEyeBrowRaise"] + img')).toBeVisible();
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     const composer = page.getByRole("textbox", { name: "Message the assistant" });
     const send = async (prompt: string) => {
       await composer.fill(prompt);
       await page.getByRole("button", { name: "Send", exact: true }).click();
     };
     await send('replace "page one" with "first page"');
+    await expect(idle).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => [
-      sessionStorage.getItem("CheckingSomething"), sessionStorage.getItem("Writing"),
-    ])).toEqual([expect.stringMatching(/^-\d+px -1488px$/), expect.stringMatching(/^-\d+px -1860px$/)]);
+      sessionStorage.getItem("Thinking"), sessionStorage.getItem("CheckingSomething"), sessionStorage.getItem("Writing"),
+    ])).toEqual([
+      expect.stringMatching(/^-\d+px -93px$/),
+      expect.stringMatching(/^-\d+px -1488px$/),
+      expect.stringMatching(/^-\d+px -1860px$/),
+    ]);
     await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
     await send('find "first page"');
     await expect.poll(() => page.evaluate(() => sessionStorage.getItem("Searching")))

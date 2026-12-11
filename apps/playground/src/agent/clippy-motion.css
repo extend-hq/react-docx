@@ -1,20 +1,8 @@
 @media (prefers-reduced-motion: no-preference) {
-  [data-clippy-activity] {
-    transform-origin: 50% 83%;
-  }
-
-  [data-clippy-activity="thinking"] {
-    animation: clippy-think 1.9s ease-in-out infinite;
-  }
-
   [data-clippy-activity="working"] {
+    transform-origin: 50% 83%;
     animation: clippy-work 1.2s ease-in-out infinite;
   }
-}
-
-@keyframes clippy-think {
-  30% { transform: translateY(-1px) rotate(-17deg); }
-  67% { transform: translateY(-1px) rotate(11deg); }
 }
 
 @keyframes clippy-work {
@@ -33,6 +21,10 @@
 [data-clippy-sprite] > div {
   flex: none;
   transform: scale(0.225);
+}
+
+[data-clippy-large] [data-clippy-sprite] > div {
+  transform: scale(0.44);
 }
 
 [data-clippy-sprite]:not(:empty) + img {
