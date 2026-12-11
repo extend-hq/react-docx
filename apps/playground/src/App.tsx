@@ -99,7 +99,7 @@ import { useTheme } from "next-themes";
 import type { AgentKeys } from "@/agent/settings";
 import { AgentPanel } from "@/agent/agent-panel";
 import { agentChatFor } from "@/agent/use-agent-chat";
-import { createStreamPaint } from "@/agent/stream-paint";
+import { createStreamPaint, revealTrackedInsertions } from "@/agent/stream-paint";
 import { AgentToggle } from "@/agent/agent-toggle";
 import { BlockInspector } from "@/components/block-inspector";
 import {
@@ -2021,6 +2021,21 @@ function PlaygroundApp(): React.JSX.Element {
     agentRedlineDocument === editor.documentLoadNonce && editor.trackedChanges.length > 0;
   const visibleRedlines = showTrackedChanges || agentRedlines;
   const visibleRevisionDisplay = agentRedlines ? "inline" : revisionDisplay;
+  const seenAgentInsertions = React.useRef<Set<string> | undefined>(undefined);
+  React.useLayoutEffect(() => {
+    const seen = seenAgentInsertions.current;
+    const root = blockViewerRootRef.current;
+    if (!agentRedlines || !seen || !root) return;
+    const added = new Set<string>();
+    for (const change of editor.trackedChanges) {
+      const id = change.inlineAnchorId;
+      if (change.kind === "insertion" && id && !seen.has(id)) {
+        seen.add(id);
+        added.add(id);
+      }
+    }
+    if (added.size) return revealTrackedInsertions(root, added);
+  }, [agentRedlines, editor.trackedChanges]);
   const { comments, showComments, setShowComments } = useDocxComments(editor);
   const [themeReady, setThemeReady] = React.useState(false);
 
@@ -3851,6 +3866,7 @@ function PlaygroundApp(): React.JSX.Element {
           <div className="flex min-h-full min-w-full w-max justify-center px-6 py-5">
             <div
               ref={blockViewerRootRef}
+              className={agentRedlines ? "[&_[data-docx-revision-bar]]:hidden" : undefined}
               onPointerDownCapture={event => {
                 if (!agentRedlines || isReadOnly || event.button !== 0) return;
                 const target = event.target;
@@ -3895,7 +3911,12 @@ function PlaygroundApp(): React.JSX.Element {
         ) : null}
         {showAgent ? (
           <AgentPanel
-            onShowRedlines={() => setAgentRedlineDocument(editor.documentLoadNonce)}
+            onShowRedlines={stream => {
+              seenAgentInsertions.current = stream
+                ? new Set(editor.trackedChanges.flatMap(change => change.inlineAnchorId ? [change.inlineAnchorId] : []))
+                : undefined;
+              setAgentRedlineDocument(editor.documentLoadNonce);
+            }}
             keys={agentKeys}
             onKeyChange={changeAgentKey}
             store={agentStore}

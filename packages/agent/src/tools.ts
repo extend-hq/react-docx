@@ -55,7 +55,7 @@ const READ_SCHEMA: JsonSchema = {
     from: {
       type: "string",
       description:
-        "Id of the block to start at. Leave out to start at the beginning.",
+        "A block id or the continuation cursor from a previous read. Leave out to start at the beginning.",
     },
     outline: {
       type: "boolean",
@@ -185,7 +185,7 @@ const READ_DESCRIPTION = `Read the body of the open Word document. Returns its b
 
 Everything after the "] " is the block's exact text, which is what an edit has to quote. Ids are labels, not positions: copy them as they are, never work one out, and expect them to stay the same when blocks are added or removed around them.
 
-A long document comes back in parts, and the result says how to read on; when it does not, you have read to the end. Headers, footers, footnotes and comments are not part of the body and are not shown.
+A long document comes back in parts. A long paragraph can span several reads with the same block id. Copy the continuation cursor to read on; when it does not, you have read to the end. Headers, footers, footnotes and comments are not part of the body and are not shown.
 
 A block tagged "locked:" holds something that changing the block here would destroy, and the tag says what: a bookmark, a comment, a tracked change, a field, a content control, a page or section break. Any edit to a locked block's text or style is refused, wherever in the block it is.`;
 

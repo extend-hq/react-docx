@@ -123,6 +123,8 @@ const editedBytes = await document.getDocxBytes();
 
 `runTurn` represents your harness. Pass its original tool-call ID through every callback and await execution of the complete parsed arguments. The tool list uses JSON Schema. Each result has text `content`, optional `structuredContent`, and an `isError` flag for failures. Harnesses that accept executable tools can take `agent.tools` directly.
 
+For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block id with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` to continue from the same character boundary. Your harness controls how much conversation history to retain across calls.
+
 `streaming: true` writes new paragraphs, quoted replacements (`replaceText`), and paragraph rewrites (`setText`) progressively into the document. Forward argument deltas to start showing words during generation. If your harness supplies only complete calls, just call `agent.callTool`. The same option paces the available words into the document once the call arrives. Omit `streaming` for immediate backend execution, or call `agent.stream.flush()` to show all currently available text at once.
 
 Use `onStreamText` for transient visual feedback. Each callback identifies the block, the starting UTF-16 offset and the new text. Completion preserves inserted block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews.

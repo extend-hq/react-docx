@@ -203,15 +203,35 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       await page.getByRole("switch", { name: /Track direct edits in Word/ }).click();
       await page.getByRole("button", { name: "Back to the conversation" }).click();
-      await composer.fill('replace "first page" with "revised wording"');
-      await page.getByRole("button", { name: "Send", exact: true }).click();
-      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({hasText:"revised wording"}).first()).toBeVisible();
+      const replacement = "revised wording in this text";
+      await composer.fill(`replace "first page" with "${replacement}"`);
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const [revealed] = await Promise.all([
+        page.evaluate(async () => {
+          const suffixes = new Set<string>();
+          const deadline = performance.now() + 6000;
+          while (performance.now() < deadline) {
+            await new Promise(requestAnimationFrame);
+            const reveal = [...CSS.highlights].find(([name]) => name.startsWith("docx-reveal-"));
+            if (reveal) {
+              const hidden = [...reveal[1]].map(range => range.toString()).join("");
+              if (hidden) suffixes.add(hidden);
+            } else if (suffixes.size) break;
+          }
+          return [...suffixes];
+        }),
+        page.getByRole("button", { name: "Send", exact: true }).click(),
+      ]);
+      expect(revealed.length).toBeGreaterThan(1);
+      expect(revealed.every(suffix => replacement.endsWith(suffix))).toBe(true);
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: replacement }).first()).toBeVisible();
+      await expect(canvas.locator("[data-docx-revision-bar]:visible")).toHaveCount(0);
       await expect(review).toHaveCount(0);
       const revised = canvas.locator("[data-docx-paragraph-host]").filter({ hasText: "revised wording" }).first();
       await revised.click();
       await page.keyboard.press("End");
       await page.keyboard.type(" by hand");
-      await expect(revised).toContainText("revised wording by hand");
+      await expect(revised).toContainText(`${replacement} by hand`);
       const manualDownload = page.waitForEvent("download");
       await page.getByRole("button", { name: "Download" }).click();
       const updated = await readFile((await (await manualDownload).path())!);

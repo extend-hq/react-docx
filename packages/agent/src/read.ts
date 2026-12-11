@@ -37,7 +37,7 @@ export interface DocxBlockView {
 }
 
 export interface DocxReadOptions extends DocxLossPolicy {
-  /** Start at this block. Defaults to the start of the document. */
+  /** Start at a block id or resume from a previous result's next cursor. */
   from?: DocxBlockId;
   /** Stop after about this many characters. Default 24000. */
   maxChars?: number;
@@ -214,8 +214,20 @@ export function readDocx(
   };
 
   let start = 0;
+  let offset = 0;
   if (options.from !== undefined) {
-    const from = findDocxBlock(index, options.from);
+    let from = findDocxBlock(index, options.from);
+    if (!from) {
+      const cursor = /^@(\d+):(.+)$/u.exec(options.from);
+      if (cursor) {
+        from = findDocxBlock(index, cursor[2]!);
+        offset = Number(cursor[1]);
+        if (from && (!Number.isSafeInteger(offset) || from.node.type !== "paragraph" ||
+            offset >= paragraphText(from.node).length)) {
+          throw new RangeError("The read cursor is outside its paragraph.");
+        }
+      }
+    }
     if (!from) {
       throw new RangeError(
         isStaleDocxBlockId(index, options.from)
@@ -227,6 +239,9 @@ export function readDocx(
   }
 
   const budget = options.maxChars ?? DEFAULT_READ_CHARS;
+  if (!Number.isSafeInteger(budget) || budget < 1) {
+    throw new RangeError("The read limit must be a positive integer.");
+  }
   const blocks: DocxBlockView[] = [];
   const lines: string[] = [];
   let used = 0;
@@ -240,14 +255,32 @@ export function readDocx(
       continue;
     }
     const view = describeBlock(model, index, entry, options, frameIsProtected);
-    const line = renderBlock(view, options.outline ? 0 : entry.depth);
+    const depth = options.outline ? 0 : entry.depth;
+    const startOffset = at === start ? offset : 0;
+    if (startOffset && view.text) view.text = view.text.slice(startOffset);
+    let line = renderBlock(view, depth);
     if (blocks.length > 0 && used + line.length > budget) {
       next = view.id;
       break;
     }
+    if (view.text && line.length > budget) {
+      const labelLength = line.length - view.text.length;
+      let end = Math.max(1, budget - labelLength);
+      if (end < view.text.length) {
+        const last = view.text.charCodeAt(end - 1);
+        const following = view.text.charCodeAt(end);
+        if (last >= 0xd800 && last <= 0xdbff && following >= 0xdc00 && following <= 0xdfff) {
+          end += end === 1 ? 1 : -1;
+        }
+        if (end < view.text.length) next = `@${startOffset + end}:${view.id}`;
+        view.text = view.text.slice(0, end);
+        line = renderBlock(view, depth);
+      }
+    }
     blocks.push(view);
     lines.push(line);
     used += line.length + 1;
+    if (next !== undefined) break;
   }
 
   return {

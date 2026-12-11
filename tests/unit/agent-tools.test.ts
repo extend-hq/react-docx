@@ -191,6 +191,48 @@ describe("docx_read", () => {
     expect(seen[10]).toBe(`${tag}/6`);
   });
 
+  it("pages inside large paragraphs and cells without losing text or splitting a character", async () => {
+    const long = "🦊".repeat(25_000);
+    const { call } = await open(p(long) + table([[long]]) + p("end"));
+    const parts = new Map<string, string>();
+    let from: string | undefined;
+    let pages = 0;
+    do {
+      const result = await call("docx_read", { from });
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0]!.text.length).toBeLessThan(24_150);
+      const data = result.structuredContent as { blocks: { id: string; text?: string }[]; next?: string };
+      for (const { id, text } of data.blocks) {
+        if (text === undefined) continue;
+        expect(text.length).toBeLessThanOrEqual(24_000);
+        expect(text).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/);
+        parts.set(id, (parts.get(id) ?? "") + text);
+      }
+      from = data.next;
+      expect(++pages).toBeLessThan(12);
+    } while (from);
+    expect([...parts.values()]).toEqual([long, long, "end"]);
+  });
+
+  it("continues an oversized heading in outline mode", async () => {
+    const heading = "a long heading ".repeat(20);
+    const { call, tag } = await open(p(heading) + p("body"), { readLimit: 80 });
+    await call("docx_edit", { ops: [{ op: "setParagraphStyle", block: `${tag}/0`, heading: 1 }] });
+    let from: string | undefined;
+    let combined = "";
+    do {
+      const result = await call("docx_read", { outline: true, from });
+      const data = result.structuredContent as { blocks: { text: string; heading: number }[]; next?: string };
+      expect(data.blocks).toHaveLength(1);
+      expect(data.blocks[0]!.heading).toBe(1);
+      expect(data.blocks[0]!.text.length).toBeGreaterThan(0);
+      combined += data.blocks[0]!.text;
+      expect(combined.length).toBeLessThanOrEqual(heading.length);
+      from = data.next;
+    } while (from);
+    expect(combined).toBe(heading);
+  });
+
   it("gives the headings alone as an outline", async () => {
     const { text, call, tag } = await open();
     expect(await text("docx_read", { outline: true })).toBe(

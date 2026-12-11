@@ -116,3 +116,68 @@ export function createStreamPaint(root: HTMLElement, hosts: (block: string) => I
     dispose() { clear(); motion.removeEventListener("change", clear); },
   };
 }
+
+/** Reveals committed insertions without changing the selection or the document model. */
+export function revealTrackedInsertions(root: HTMLElement, ids: ReadonlySet<string>) {
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  if (motion.matches || typeof Highlight === "undefined" || !CSS.highlights) return;
+  const doc = root.ownerDocument;
+  const name = `docx-reveal-${++nextPainter}`;
+  const hidden = new Highlight();
+  CSS.highlights.set(name, hidden);
+  const style = doc.createElement("style");
+  style.textContent = `::highlight(${name}) { color: transparent; text-decoration-color: transparent; }`;
+  doc.head.append(style);
+
+  let words: Array<{ node: Text; starts: number[]; first: number }> = [];
+  let count = 0;
+  let dirty = true;
+  const observer = new MutationObserver(() => { dirty = true; });
+  observer.observe(root, { subtree: true, childList: true, characterData: true });
+  const started = performance.now();
+  let frame = 0;
+  function clear() {
+    cancelAnimationFrame(frame);
+    observer.disconnect();
+    motion.removeEventListener("change", clear);
+    CSS.highlights.delete(name);
+    style.remove();
+  }
+  function paint(now: number) {
+    if (dirty) {
+      words = [];
+      count = 0;
+      const seen = new Set<Text>();
+      for (const el of root.querySelectorAll<HTMLElement>('[data-docx-tracked-change="insertion"]')) {
+        if (!ids.has(el.dataset.docxTrackedChangeId ?? "")) continue;
+        const walk = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+          const node = walk.currentNode as Text;
+          if (seen.has(node)) continue;
+          seen.add(node);
+          const starts = Array.from(node.data.matchAll(/\S+/gu), match => match.index);
+          words.push({ node, starts, first: count });
+          count += starts.length;
+        }
+      }
+      dirty = false;
+    }
+    const elapsed = now - started;
+    const duration = Math.min(800, count * 45);
+    const visible = duration ? Math.floor(count * elapsed / duration) : 0;
+    hidden.clear();
+    if (elapsed >= 850 || (count > 0 && visible >= count)) return clear();
+    for (const { node, starts, first } of words) {
+      const start = starts[Math.max(0, visible - first)];
+      if (start === undefined) continue;
+      const range = doc.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, node.length);
+      hidden.add(range);
+    }
+    frame = requestAnimationFrame(paint);
+  }
+  motion.addEventListener("change", clear);
+  paint(started);
+  return clear;
+}

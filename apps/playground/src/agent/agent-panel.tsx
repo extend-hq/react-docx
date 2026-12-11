@@ -934,7 +934,7 @@ function HeaderButton({
 }
 
 export interface AgentPanelProps {
-  onShowRedlines(): void;
+  onShowRedlines(stream: boolean): void;
   keys: AgentKeys;
   onKeyChange(provider: AgentProviderId, key: string): void;
   /** The editor's document, as the assistant's tools reach it. */
@@ -997,7 +997,7 @@ export const AgentPanel = React.memo(function AgentPanel({
       setView("settings");
       return false;
     }
-    if (!readOnly && !settings.proposeEdits && settings.trackChanges) onShowRedlines();
+    if (!readOnly && !settings.proposeEdits && settings.trackChanges) onShowRedlines(settings.streamEdits);
     void chat.send(prompt, config, {
       readOnly,
       streamEdits: settings.streamEdits,
