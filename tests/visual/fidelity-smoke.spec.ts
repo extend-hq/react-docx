@@ -145,6 +145,62 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
 });
 
 for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
+  test(`inserts at both edges of a split page with ${harness}`, async ({ page }) => {
+    const server = await startMockLlmServer({ chunkDelayMs: 0 });
+    try {
+      await page.addInitScript(({ url, harness }) => {
+        const provider = harness === "anthropic-sdk" ? "anthropic" : harness === "google-adk" ? "google" : "openai";
+        localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+          harness, provider, openaiApi: "responses", baseURLs: { openai: url + "/v1", anthropic: url, google: url + "/v1beta" },
+        }));
+      }, { url: server.url, harness });
+      const body = Array.from({ length: 1400 }, (_, i) => `word${i}`).join(" ");
+      const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, `<w:p><w:r><w:t>${body}</w:t></w:r></w:p><w:sectPr>`);
+      await page.goto("/");
+      await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+        name: "pages.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: Buffer.from(createZip([{ name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
+          { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML }, { name: "word/document.xml", content: xml }])),
+      });
+      await page.getByRole("button", { name: "Open agent" }).click();
+      const spans = page.locator('[data-docx-page-index="1"] [data-docx-paragraph-host] [data-docx-text-start]');
+      await expect(spans.first()).toBeAttached();
+      const boundaries = await spans.evaluateAll(nodes => ({
+        start: Number(nodes[0]!.getAttribute("data-docx-text-start")),
+        end: Number(nodes.at(-1)!.getAttribute("data-docx-text-end")),
+      }));
+      expect(boundaries.start).toBeGreaterThan(0);
+      expect(boundaries.end).toBeLessThan(body.length);
+      const send = async (prompt: string, count: number) => {
+        await page.getByRole("textbox", { name: "Message the assistant" }).fill(prompt);
+        await page.getByRole("button", { name: "Send", exact: true }).click();
+        await expect(page.getByText("Page edit complete.", { exact: true })).toHaveCount(count);
+      };
+      const saved = async () => {
+        const download = page.waitForEvent("download");
+        await page.getByRole("button", { name: "Download" }).click();
+        const bytes = await readFile((await (await download).path())!);
+        const content = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+        return [...content.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)].map(match =>
+          [...match[1]!.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map(text => text[1]).join(""));
+      };
+      await send('insert text "TOP MARK " at top of page 2', 1);
+      const read = server.requests.flatMap(request => request.conversation)
+        .find(message => message.role === "tool" && message.name === "docx_read");
+      const reported = read?.text.match(/\[[^\]]+\] ([^\n]*)/)?.[1];
+      expect(reported?.trimEnd()).toBe(body.slice(boundaries.start, boundaries.end).trimEnd());
+      const afterTop = body.slice(0, boundaries.start) + "TOP MARK " + body.slice(boundaries.start);
+      expect(await saved()).toEqual([afterTop]);
+      const third = page.locator('[data-docx-page-index="2"] [data-docx-paragraph-host] [data-docx-text-start]').first();
+      await expect(third).toBeAttached();
+      const end = Number(await third.getAttribute("data-docx-text-start"));
+      await send('insert paragraph "END MARK" at end of page 2', 2);
+      expect(await saved()).toEqual([afterTop.slice(0, end), "END MARK", afterTop.slice(end)]);
+    } finally {
+      await server.close();
+    }
+  });
+
   test(`reviews proposed edits and tracks direct edits with ${harness}`, async ({ page }) => {
     const server = await startMockLlmServer({ chunkDelayMs: 0 });
     try {

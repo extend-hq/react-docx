@@ -57,6 +57,7 @@ packages/wasm/pkg/
 packages/wasm/src/generated/docx_wasm_bg.wasm
 
 !docs/readme-assets/*.png
+!apps/playground/src/agent/clippy.webp
 
 # Local diagnostic artifacts
 *.trace/

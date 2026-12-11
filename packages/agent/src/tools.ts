@@ -1,6 +1,7 @@
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import { applyDocxOps, type DocxApplyOpsOptions } from "./apply";
-import { indexDocxBlocks, shortDocxBlockId } from "./blocks";
+import { paragraphText } from "./text";
+import { findDocxBlock, indexDocxBlocks, shortDocxBlockId } from "./blocks";
 import { createDocxProposal, type DocxProposal } from "./proposal";
 import { findInDocx, readDocx, renderDocxBlocks } from "./read";
 import {
@@ -11,6 +12,8 @@ import {
   type JsonSchema,
 } from "./tool";
 import type {
+  DocxPageLayout,
+  DocxPageResolver,
   DocxAgentSession,
   DocxBlockId,
   DocxLossPolicy,
@@ -27,6 +30,8 @@ export interface DocxToolsOptions {
   edits?: "apply" | "propose" | "off";
   /** Characters of document text one read returns. Default 24000. */
   readLimit?: number;
+  /** Supplies current physical page boundaries for a custom layout engine. */
+  getPage?: DocxPageResolver;
   /** Called when edits are proposed, and again each time more are added. */
   onProposal?: (proposal: DocxProposal) => void;
 }
@@ -257,7 +262,7 @@ function toOp(value: unknown): unknown {
   if (op.op === "setParagraphStyle" && op.heading === 0) {
     return { ...op, heading: null };
   }
-  if (op.op === "insertParagraphs" && Array.isArray(op.paragraphs)) {
+  if ((op.op === "insertParagraphs" || op.op === "insertAtOffset") && Array.isArray(op.paragraphs)) {
     return {
       ...op,
       paragraphs: op.paragraphs.map((paragraph: unknown) => {
@@ -575,11 +580,23 @@ export function createDocxTools(
     return session.getModel();
   };
 
+  const resolvePage = options.getPage ?? session.view?.getPage;
+  const observedPages = new Map<number, { revision: number; layout: DocxPageLayout }>();
+  function getPage(page: unknown, model: DocModel) {
+    if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1) throw new RangeError("Page must be a whole number starting at 1.");
+    if (!resolvePage) throw new RangeError("Page layout is unavailable. Attach a viewer or provide getPage.");
+    const layout = resolvePage(page, model);
+    if (page > layout.totalPages) throw new RangeError(`The document has ${layout.totalPages} pages.`);
+    return layout;
+  }
+
   const read: AgentTool = {
     name: "docx_read",
     title: "Read document",
     description: READ_DESCRIPTION,
-    inputSchema: READ_SCHEMA,
+    inputSchema: resolvePage ? { ...READ_SCHEMA, properties: { ...READ_SCHEMA.properties,
+      page: { type: "integer", description: "Physical page number in the current layout, starting at 1. Repeat page when continuing with from." },
+    } } : READ_SCHEMA,
     annotations: { readOnlyHint: true, idempotentHint: true },
     async execute(input) {
       const args = withoutNulls(input ?? {});
@@ -591,7 +608,9 @@ export function createDocxTools(
       }
       const model = visibleModel();
       let result;
+      let layout: DocxPageLayout | undefined;
       try {
+        if (args.page != null) layout = getPage(args.page, model);
         result = readDocx(model, {
           ...policy,
           outline: args.outline === true,
@@ -599,7 +618,8 @@ export function createDocxTools(
           ...(options.readLimit === undefined
             ? {}
             : { maxChars: options.readLimit }),
-        });
+        }, layout?.ranges);
+        if (layout) observedPages.set(args.page as number, { revision: session.getRevision(), layout });
       } catch (error) {
         if (error instanceof RangeError) {
           return errorResult(
@@ -609,7 +629,8 @@ export function createDocxTools(
         throw error;
       }
       const lines: string[] = [];
-      if (args.outline === true) {
+      if (layout) lines.push(`Page ${args.page} of ${layout.totalPages}${args.outline === true ? " (headings)" : ""}.`);
+      if (!layout && args.outline === true) {
         lines.push(
           result.blocks.length > 0
             ? `The document has ${result.total} paragraphs and tables. Its headings:`
@@ -621,10 +642,12 @@ export function createDocxTools(
       }
       if (result.next !== undefined) {
         lines.push(
+          layout ? `This page continues. Read on with page: ${args.page}, from: ${JSON.stringify(result.next)}.` :
           `The document continues. Read on with from: ${JSON.stringify(result.next)}.`
         );
       }
       return textResult(lines.join("\n"), {
+        ...(layout ? { page: args.page, totalPages: layout.totalPages } : {}),
         blocks: result.blocks,
         total: result.total,
         ...(result.next === undefined ? {} : { next: result.next }),
@@ -723,6 +746,58 @@ export function createDocxTools(
     },
   };
 
+  const insertAtPage: AgentTool = {
+    name: "docx_insert_at_page",
+    title: "Insert at page boundary",
+    description: "Insert at the first or last body text position of a physical page in the current layout. Supply text for inline insertion or paragraphs for standalone paragraphs. Content may reflow after insertion. Read the page before editing.",
+    annotations: edit.annotations,
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["page", "edge"],
+      properties: {
+        page: { type: "integer", description: "Physical page number, starting at 1." },
+        edge: { type: "string", enum: ["top", "end"] },
+        text: { type: "string", description: "Text to insert inline, including any spaces." },
+        paragraphs: EDIT_SCHEMA.properties!.ops!.items!.properties!.paragraphs!,
+      },
+    },
+    async execute(input, context) {
+      const args = withoutNulls(input);
+      if (!isRecord(args) || (args.edge !== "top" && args.edge !== "end")) return errorResult("Supply a page and an edge of top or end.");
+      if ((args.text !== undefined) === (args.paragraphs !== undefined)) return errorResult("Supply either text or paragraphs.");
+      const model = visibleModel();
+      try {
+        const layout = getPage(args.page, model);
+        const observed = observedPages.get(args.page as number);
+        const edge = args.edge === "top" ? 0 : -1;
+        const position = layout.ranges.at(edge);
+        if (!position) return errorResult("This page has no body text position for insertion.");
+        const offset = args.edge === "top" ? position.start : position.end;
+        const previous = observed?.layout.ranges.at(edge);
+        if (observed && (observed.revision !== session.getRevision() || previous?.block !== position.block ||
+            (args.edge === "top" ? previous.start : previous.end) !== offset)) {
+          return errorResult("The page boundary has moved. Read the page again before inserting.");
+        }
+        const index = indexDocxBlocks(model);
+        const entry = findDocxBlock(index, position.block);
+        if (entry?.node.type !== "paragraph") return errorResult("The page no longer contains this paragraph.");
+        if (args.paragraphs && (args.edge === "top" ? offset === 0 : offset === paragraphText(entry.node).length)) {
+          const owner = model.nodes[entry.bodyIndex]!;
+          const members = entry.cellPath ? index.entries.filter(member => member.bodyIndex === entry.bodyIndex && member.node.type === "paragraph") : undefined;
+          if (members ? members.at(edge)?.id === entry.id : args.edge === "end" && offset === 0) {
+            const anchor = args.edge === "top" ? { before: owner.blockId } : { after: owner.blockId };
+            return edit.execute({ ops: [{ op: "insertParagraphs", ...anchor, paragraphs: args.paragraphs }] }, context);
+          }
+        }
+        const op = { op: "insertAtOffset", block: entry.id, offset, expectedText: paragraphText(entry.node),
+          ...(args.paragraphs === undefined ? { text: args.text } : { paragraphs: args.paragraphs }) };
+        return edit.execute({ ops: [op] }, context);
+      } catch (error) {
+        if (error instanceof RangeError) return errorResult(error.message);
+        throw error;
+      }
+    },
+  };
+
   const getContext = (): string | undefined => {
     const context = session.view?.getContext();
     if (!context) {
@@ -773,8 +848,11 @@ export function createDocxTools(
         ? INSTRUCTIONS + PROPOSE_INSTRUCTIONS
         : INSTRUCTIONS;
   return {
-    tools: mode === "off" ? [read, find] : [read, find, edit],
-    instructions: session.view ? base + VIEW_INSTRUCTIONS : base,
+    tools: mode === "off" ? [read, find] : resolvePage ? [read, find, edit, insertAtPage] : [read, find, edit],
+    instructions: base + (session.view ? VIEW_INSTRUCTIONS : "") + (resolvePage
+      ? "\nFor a page number, read that physical page with docx_read({page})." +
+        (mode === "off" ? "" : " For insertion at a page boundary use docx_insert_at_page with that page and edge top or end.")
+      : "\nPhysical page boundaries are unavailable. Ask for quoted text or a heading when a request depends on a page number."),
     getProposal: openProposal,
     getContext,
   };

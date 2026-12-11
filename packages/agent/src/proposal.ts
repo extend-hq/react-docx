@@ -50,6 +50,10 @@ export interface DocxProposalSnapshot {
 }
 
 export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
+  if (op.op === "insertAtOffset") {
+    return { operation: op, label: op.paragraphs ? "Insert paragraphs at page boundary" : "Insert text at page boundary",
+      after: op.text ?? op.paragraphs?.map(p => p.text).join("\n\n") };
+  }
   if (op.op === "replaceText") {
     return {
       operation: op,

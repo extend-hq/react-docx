@@ -976,6 +976,17 @@ function decide(conversation) {
   const since = conversation.slice(lastUser + 1);
   const results = since.filter((message) => message.role === "tool");
 
+  const pageEdit = /^insert (text|paragraph) "([^"]+)" at (top|end) of page (\d+)$/i.exec(instruction);
+  if (pageEdit) {
+    const [, kind, text, edge, number] = pageEdit;
+    const page = Number(number);
+    if (!results.length) return { thinking: "Checking the requested page.", text: "", calls: [{ name: "docx_read", input: { page } }] };
+    if (results.at(-1).isError) return { text: results.at(-1).text, calls: [] };
+    if (results.length === 1) return { thinking: "The page boundary is available.", text: "", calls: [{ name: "docx_insert_at_page",
+      input: { page, edge, ...(kind === "text" ? { text } : { paragraphs: [{ text }] }) } }] };
+    return { thinking: "The edit is complete.", text: "Page edit complete.", calls: [] };
+  }
+
   if (results.length === 0) {
     return {
       thinking: "The user wants something done with the document. I need its blocks and their ids before anything else.",

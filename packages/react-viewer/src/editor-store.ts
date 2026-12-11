@@ -94,6 +94,7 @@ export interface DocxStoreViewContext {
 
 /** What needs a mounted viewer. Each returns false when it could not act. */
 export interface DocxStoreView {
+  getPage?: import("@extend-ai/react-docx-agent").DocxPageResolver;
   /** Scrolls the target into view. */
   reveal(target: DocxStoreRange): boolean;
   /** Selects the target, as the user would by dragging over it. */

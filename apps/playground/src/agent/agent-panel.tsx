@@ -18,7 +18,6 @@ import {
   PlusSignIcon,
   Search01Icon,
   SlidersHorizontalIcon,
-  SparklesIcon,
   StopIcon,
   Target01Icon,
   TextSelectionIcon,
@@ -48,7 +47,6 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
-import { Spinner } from "@/components/ui/spinner";
 import {
   Tooltip,
   TooltipPopup,
@@ -66,6 +64,8 @@ import type {
   ChatToolPart,
   ChatUserMessage,
 } from "./chat";
+import clippyImage from "./clippy.webp";
+import "./clippy-motion.css";
 import { createEditFollower } from "./follow";
 import type { LiveEditWriting } from "@extend-ai/react-docx/agent";
 import { ProposalCard } from "./proposal-card";
@@ -150,6 +150,23 @@ const UserRow = React.memo(function UserRow({
   );
 });
 
+type ClippyActivity = "thinking" | "working" | "reading" | "searching" | "writing";
+
+const TOOL_ACTIVITY = new Map<string, ClippyActivity>([
+  ["docx_read", "reading"],
+  ["docx_find", "searching"],
+  ["docx_edit", "writing"],
+  ["docx_insert_at_page", "writing"],
+]);
+
+function ClippyActivityIcon({ activity }: { activity: ClippyActivity }): React.ReactElement {
+  return (
+    <MarkerIcon className="flex h-5 w-7 justify-center">
+      <img alt="" className="size-5 object-contain" data-clippy-activity={activity} src={clippyImage} />
+    </MarkerIcon>
+  );
+}
+
 function ReasoningRow({
   part,
 }: {
@@ -158,7 +175,13 @@ function ReasoningRow({
   return (
     <Collapsible>
       <CollapsibleTrigger className="group/row flex max-w-full items-center gap-2 rounded-sm text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-        <HugeiconsIcon icon={BrainIcon} aria-hidden="true" className="size-4 shrink-0" />
+        {part.done ? (
+          <MarkerIcon className="flex h-5 w-7 items-center justify-center">
+            <HugeiconsIcon icon={BrainIcon} aria-hidden="true" />
+          </MarkerIcon>
+        ) : (
+          <ClippyActivityIcon activity="thinking" />
+        )}
         <span className={cn("truncate", !part.done && "shimmer")}>
           {part.done ? "Thought about it" : "Thinking…"}
         </span>
@@ -202,6 +225,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
             ? "Could not read the document"
             : part.state === "abandoned"
               ? "Did not read the document"
+              : typeof input.page === "number" ? `Read page ${input.page}`
               : input.outline === true
                 ? "Read the outline"
                 : typeof input.from === "string"
@@ -236,6 +260,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
         tone,
       };
     }
+    case "docx_insert_at_page":
     case "docx_edit": {
       if (part.state === "input") {
         return {
@@ -326,7 +351,11 @@ function ToolRow({
         )}
       >
         <CollapsibleTrigger className="group/row flex min-w-0 items-center gap-2 rounded-sm text-left outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-          <MarkerIcon>{summary.icon}</MarkerIcon>
+          {summary.active ? (
+            <ClippyActivityIcon activity={TOOL_ACTIVITY.get(part.name) ?? "working"} />
+          ) : (
+            <MarkerIcon className="flex h-5 w-7 items-center justify-center">{summary.icon}</MarkerIcon>
+          )}
           <MarkerContent className={cn("truncate", summary.active && "shimmer")}>
             {summary.label}
           </MarkerContent>
@@ -561,9 +590,7 @@ const AssistantRow = React.memo(function AssistantRow({
 
         {waiting ? (
           <Marker className="text-[13px]">
-            <MarkerIcon>
-              <Spinner className="size-4" />
-            </MarkerIcon>
+            <ClippyActivityIcon activity={last ? "working" : "thinking"} />
             <MarkerContent className="shimmer">
               {last ? "Working…" : "Thinking…"}
             </MarkerContent>
@@ -704,8 +731,8 @@ function EmptyState({
 }): React.ReactElement {
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 overflow-y-auto px-6 py-8 text-center">
-      <div className="flex size-11 items-center justify-center rounded-xl bg-brand/10 text-brand">
-        <HugeiconsIcon icon={SparklesIcon} aria-hidden="true" className="size-5" />
+      <div className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-brand/10">
+        <img alt="" className="size-10 object-contain" src={clippyImage} />
       </div>
       <div className="flex max-w-72 flex-col gap-1.5">
         <p className="text-balance font-semibold text-[15px]">
@@ -1048,7 +1075,7 @@ export const AgentPanel = React.memo(function AgentPanel({
           </>
         ) : (
           <>
-            <HugeiconsIcon icon={SparklesIcon} aria-hidden="true" className="size-4 shrink-0 text-brand" />
+            <img alt="" className="size-5 shrink-0 object-contain" src={clippyImage} />
             <h2 className="font-semibold text-[13px]">Assistant</h2>
             <span className="min-w-0 truncate text-muted-foreground text-xs">
               {harnessInfo(settings.harness).label}

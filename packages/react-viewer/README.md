@@ -125,6 +125,12 @@ const editedBytes = await document.getDocxBytes();
 
 For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block id with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` to continue from the same character boundary. Your harness controls how much conversation history to retain across calls.
 
+With a mounted editor, `docx_read({ page: 2 })` reads body text on the second physical page in the current layout. Each returned paragraph includes its `start` and `end` UTF-16 offsets. For a long page, send the same `page` number with the continuation cursor. The layout covers pages outside the viewport.
+
+Use `docx_insert_at_page({ page: 2, edge: "top", text: "Note: " })` to insert inline, or `{ page: 2, edge: "end", paragraphs: [{ text: "Closing note." }] }` to insert a standalone paragraph. A boundary inside a body paragraph splits it around the new paragraphs. Text may reflow onto another page. Insertions use the configured direct, tracked, or proposal mode. The tool checks the current layout again before editing. Table cells support inline text edits, and the normal protected-content rules apply.
+
+A headless host can pass `getPage(page, model)` to `createDocxAgent`. Return `{ totalPages, ranges: [{ block, start, end }] }` in body reading order from the layout shown to the user. Page-aware tools use this resolver independently of the model harness.
+
 `streaming: true` writes new paragraphs, quoted replacements (`replaceText`), and paragraph rewrites (`setText`) progressively into the document. Forward argument deltas to start showing words during generation. If your harness supplies only complete calls, just call `agent.callTool`. The same option paces the available words into the document once the call arrives. Omit `streaming` for immediate backend execution, or call `agent.stream.flush()` to show all currently available text at once.
 
 Use `onStreamText` for transient visual feedback. Each callback identifies the block, the starting UTF-16 offset and the new text. Completion preserves inserted block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews.

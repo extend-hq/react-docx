@@ -138,6 +138,7 @@ export function createDocxSession(
 
   const storeView = store.view;
   const view: DocxAgentView | undefined = storeView && {
+    ...(storeView.getPage && { getPage: (page, model) => storeView.getPage!(page, model) }),
     reveal(target) {
       const range = toRange(target);
       return range ? storeView.reveal(range) : false;

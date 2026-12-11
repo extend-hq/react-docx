@@ -4679,6 +4679,7 @@ function viewerZoomControllerKey(
  * store has no DOM; the viewer registers this while it is mounted.
  */
 interface ViewerStoreBridge {
+  getPage: import("@extend-ai/react-docx-agent").DocxPageResolver;
   root(): HTMLElement | null;
   /** Whether the caret is in the document, as opposed to elsewhere on the page. */
   hasFocus(): boolean;
@@ -15707,9 +15708,25 @@ interface DocumentPageNodeSegment {
   nodeIndex: number;
   tableRowRange?: TableRowRange;
   tableRowSlice?: TableRowSlice;
+  paragraphTextRange?: { start: number; end: number };
   paragraphLineRange?: ParagraphLineRange;
   paragraphBeforeSpacingPx?: number;
   paragraphHeaderFlowGapPx?: number;
+}
+
+function pageLineTextRange(
+  paragraph: ParagraphNode, source: ParagraphPretextLayoutSource, layout: PretextVariableWidthLayout,
+  startLine: number, endLine: number
+): { start: number; end: number } | undefined {
+  const boundary = (line: number) => {
+    if (line === 0) return 0;
+    if (line === layout.lineCount) return editableParagraphText(paragraph).length;
+    const offset = layout.lines[line]?.fragments[0]?.startOffset;
+    return offset === undefined ? undefined : pretextBlockTextOffset(source, offset);
+  };
+  const start = boundary(startLine);
+  const end = boundary(endLine);
+  return start === undefined || end === undefined ? undefined : { start, end };
 }
 
 interface TerminalPageBreakAnchor {
@@ -16942,6 +16959,12 @@ export function buildDocumentPageNodeSegments(
             : undefined;
         return paragraphPretextLayoutForSegmentRendering;
       };
+      const segmentTextRange = (startLine: number, endLine: number) => {
+        const layout = resolveParagraphPretextLayoutForSegmentRendering();
+        const source = paragraphPretextSourceForSegmentRendering;
+        if (!layout || !source || (startLine === 0 && endLine >= layout.lineCount)) return {};
+        return { paragraphTextRange: pageLineTextRange(node, source, layout, startLine, endLine) };
+      };
       const nodeNumberingLabel = paginationNumberingLabels.get(
         `p:${nodeIndex}`
       );
@@ -17248,6 +17271,7 @@ export function buildDocumentPageNodeSegments(
           currentPageSegments.push({
             nodeIndex,
             ...paragraphBeforeSpacingOverride(),
+            ...segmentTextRange(lineCursor, segmentEndLineIndex),
             paragraphLineRange: {
               startLineIndex: lineCursor,
               endLineIndex: segmentEndLineIndex,
@@ -17358,6 +17382,7 @@ export function buildDocumentPageNodeSegments(
             currentPageSegments.push({
               nodeIndex,
               ...paragraphBeforeSpacingOverride(),
+              ...segmentTextRange(lineCursor, resolvedParagraphLineCount),
               paragraphLineRange: {
                 startLineIndex: lineCursor,
                 endLineIndex: resolvedParagraphLineCount,
@@ -17468,6 +17493,7 @@ export function buildDocumentPageNodeSegments(
           currentPageSegments.push({
             nodeIndex,
             ...paragraphBeforeSpacingOverride(),
+            ...segmentTextRange(lineCursor, safeSegmentEndLineIndex),
             paragraphLineRange: {
               startLineIndex: lineCursor,
               endLineIndex: safeSegmentEndLineIndex,
@@ -26517,6 +26543,14 @@ function rowGridSpanCount(
   }, tableRowSkippedGridCount(row, "before", table) + tableRowSkippedGridCount(row, "after", table));
 
   return Math.max(0, Math.min(maxColumnCount, span));
+}
+
+function fittedPageTableColumns(table: TableNode, geometry: ReturnType<typeof resolveTableWidthGeometryPx>) {
+  const { columnCount, rawColumnWidthsPx, resolvedTableWidthPx } = geometry;
+  const width = tableUsesSeparateBorderModel(table)
+    ? Math.max(1, resolvedTableWidthPx - resolveTableSeparateBorderSpacingPx(table) * Math.max(0, columnCount + 1))
+    : resolvedTableWidthPx;
+  return resolveFittedTableColumnWidths(table, rawColumnWidthsPx, width);
 }
 
 function resolveFittedTableColumnWidths(
@@ -36561,6 +36595,12 @@ export function useDocxEditor(
       subscribe: (listener) => storeChangeHub.subscribe(listener),
       getDocxBytes: () => storeRuntimeRef.current.getDocxBytes(),
       view: {
+        getPage(page, model) {
+          const viewer = viewerBridge();
+          if (!viewer) throw new RangeError("Page layout requires a mounted document viewer.");
+          viewer.settlePendingInput();
+          return viewer.getPage(page, model);
+        },
         reveal,
         select(target) {
           const viewer = viewerBridge();
@@ -51444,6 +51484,89 @@ export function DocxEditorViewer({
   // registered object delegates to them and stays the same.
   const storeBridgeRef = React.useRef<ViewerStoreBridge | undefined>(undefined);
   storeBridgeRef.current = {
+    getPage(page, requestedModel) {
+      const segments = pageNodeSegmentsByPage[page - 1];
+      if (!segments) throw new RangeError(`Page ${page} is outside the document's ${pageNodeSegmentsByPage.length} pages.`);
+      if (liveEditor.model !== getDocxEditorStore(liveEditor).getModel()) {
+        throw new RangeError("Pagination is updating. Read the page again.");
+      }
+      const ranges: import("@extend-ai/react-docx-agent").DocxPageLayout["ranges"] = [];
+      const add = (p: ParagraphNode, expected: ParagraphNode | undefined, range?: { start: number; end: number }) => {
+        if (!p.blockId || expected?.blockId !== p.blockId || (expected !== p && editableParagraphText(expected) !== editableParagraphText(p))) {
+          throw new RangeError("The page layout has changed. Read the page again.");
+        }
+        ranges.push({ block: p.blockId, start: range?.start ?? 0, end: range?.end ?? editableParagraphText(p).length });
+      };
+      for (const segment of segments) {
+        const node = editor.model.nodes[segment.nodeIndex];
+        const expected = requestedModel.nodes[segment.nodeIndex];
+        if (!node || node.blockId !== expected?.blockId) throw new RangeError("The page layout has changed. Read the page again.");
+        if (node.type === "paragraph") {
+          if (paragraphSegmentHasPartialLineRange(segment.paragraphLineRange) && !segment.paragraphTextRange) {
+            throw new RangeError("The layout has no exact text boundary for this page.");
+          }
+          add(node, expected?.type === "paragraph" ? expected : undefined, segment.paragraphTextRange);
+        } else if (expected?.type === "table") {
+          const slice = segment.tableRowSlice;
+          const pageLayout = pageSectionInfoByIndex[page - 1]?.layout ?? documentLayout;
+          const referenceWidth = pageLayout.pageWidthPx - pageLayout.marginsPx.left - pageLayout.marginsPx.right;
+          const stored = tableColumnWidths[segment.nodeIndex];
+          const hasStoredColumns = stored?.length === tableColumnCount(node);
+          const geometry = slice && resolveTableWidthGeometryPx(node, pageContentWidthPxByNodeIndex.get(segment.nodeIndex) ?? referenceWidth,
+            referenceWidth, hasStoredColumns ? stored : undefined, hasStoredColumns, typography);
+          const columns = geometry && fittedPageTableColumns(node, geometry).columnWidthsPx;
+          const from = segment.tableRowRange?.startRowIndex ?? 0;
+          const to = segment.tableRowRange?.endRowIndex ?? node.rows.length;
+          for (let row = from; row < to; row++) {
+            const sourceRow = node.rows[row]!;
+            let column = tableRowSkippedGridCount(sourceRow, "before", node);
+            sourceRow.cells.forEach((cell, c) => {
+              const span = cell.style?.gridSpan ?? 1;
+              const columnStart = column;
+              column += span;
+              if (!tableCellFragmentRowSpan(node, row, c, from, to)) return;
+              const originals = tableCellParagraphsRecursively(expected.rows[row]?.cells[c]?.nodes ?? []);
+              if (!slice || !geometry || !columns || slice.rowIndex !== row) {
+                tableCellParagraphsRecursively(cell.nodes).forEach((p, i) => add(p, originals[i]));
+                return;
+              }
+              const width = columns.slice(columnStart, column).reduce((sum, col) => sum + col, 0);
+              const cellWidth = node.style?.layout === "fixed" ? width : tableCellPreferredWidthPx(cell, geometry.resolvedTableWidthPx) ?? width;
+              const padding = resolveTableSpacingPaddingPx(mergeTableSpacing(node.style?.cellMarginTwips, cell.style?.marginTwips));
+              const pixel = rowUsesCompleteParagraphSlicePlans(sourceRow) ? (value: number) => value : Math.round;
+              const plans = resolveTableCellParagraphSlicePlans({
+                cell, rowHeightPx: Math.max(MIN_PARAGRAPH_LINE_HEIGHT_PX, slice.totalRowHeightPx),
+                sliceStartPx: Math.max(0, pixel(slice.startOffsetPx)),
+                sliceHeightPx: Math.max(MIN_PARAGRAPH_LINE_HEIGHT_PX, pixel(slice.sliceHeightPx)),
+                cellContentWidthPx: Math.max(1, cellWidth - padding.left - padding.right),
+                tableCellMarginTwips: node.style?.cellMarginTwips, applyWordTableDefaults: tableUsesWordLikeParagraphDefaults(node),
+                docGridLinePitchPx: docGridLinePitchPxByNodeIndex.get(segment.nodeIndex),
+              });
+              if (!plans) throw new RangeError("The layout has no exact text ranges for this split table cell.");
+              for (const plan of plans) {
+                const lines = plan.paragraphLineRange;
+                const { pretextSource, pretextLayout } = plan.layoutEntry;
+                const range = lines && pretextSource && pretextLayout && pageLineTextRange(plan.paragraph, pretextSource, pretextLayout,
+                  lines.startLineIndex, lines.endLineIndex);
+                if (lines && !range) throw new RangeError("The layout has no exact text boundary for this split table cell.");
+                add(plan.paragraph, originals[plan.paragraphIndex], range);
+              }
+            });
+          }
+        }
+      }
+      const terminal = terminalPageBreakAnchor(segments);
+      if (!ranges.length && terminal) {
+        const p = editor.model.nodes[terminal.nodeIndex], original = requestedModel.nodes[terminal.nodeIndex];
+        if (p?.type === "paragraph") add(p, original?.type === "paragraph" ? original : undefined, { start: terminal.sourceOffset, end: terminal.sourceOffset });
+      }
+      const last = ranges.at(-1);
+      if (last && last.end > last.start) {
+        const lastNode = editor.model.nodes[segments.at(-1)!.nodeIndex];
+        if (lastNode?.type === "paragraph" && collectParagraphExplicitPageBreakOffsets(lastNode)?.includes(last.end - 1)) last.end--;
+      }
+      return { totalPages: pageNodeSegmentsByPage.length, ranges };
+    },
     root: () => viewerRootRef.current,
     holdViewport: () => {
       const rootElement = viewerRootRef.current;
@@ -51713,6 +51836,7 @@ export function DocxEditorViewer({
     }
     const key = viewerZoomControllerKey(editor);
     const bridge: ViewerStoreBridge = {
+      getPage: (page, model) => storeBridgeRef.current!.getPage(page, model),
       root: () => storeBridgeRef.current?.root() ?? null,
       hasFocus: () => storeBridgeRef.current?.hasFocus() ?? false,
       liveRange: () => storeBridgeRef.current?.liveRange(),
@@ -62630,19 +62754,7 @@ export function DocxEditorViewer({
           const maxTableWidthPx = Math.max(120, nodeContentWidthPx - tableIndentPx - resolveCollapsedTableHorizontalOuterBleedPx(node, columnCount));
           const tableBorderSpacingPx =
             resolveTableSeparateBorderSpacingPx(node);
-          const tableColumnFitWidthPx = tableUsesSeparateBorderModel(node)
-            ? Math.max(
-                1,
-                resolvedTableWidthPx -
-                  tableBorderSpacingPx * Math.max(0, columnCount + 1)
-              )
-            : resolvedTableWidthPx;
-          const { columnWidthsPx, effectiveColumnCount } =
-            resolveFittedTableColumnWidths(
-              node,
-              rawColumnWidthsPx,
-              tableColumnFitWidthPx
-            );
+          const { columnWidthsPx, effectiveColumnCount } = fittedPageTableColumns(node, renderedTableGeometry);
           const rowHeightsPx = resolveTableRowHeights(nodeIndex, node);
           const floatingFragmentRowHeightsPx =
             tableRowRange && node.style?.floating?.verticalAnchor === "text"

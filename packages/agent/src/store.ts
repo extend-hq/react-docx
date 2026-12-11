@@ -79,6 +79,7 @@ export interface DocxStorePosition {
 }
 
 export interface DocxStoreView {
+  getPage?: import("./types").DocxPageResolver;
   /** Scrolls the range into view without moving the caret. */
   reveal(target: DocxStoreRange): boolean;
   select(target: DocxStoreRange): boolean;

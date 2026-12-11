@@ -59,7 +59,7 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
       const previous = id === undefined ? undefined : calls.get(id);
       if (previous) return previous;
       const result = Promise.resolve().then(async () => {
-        if (tool.name === "docx_edit" && (options.trackChanges || edits === "propose")) await initWasm();
+        if ((tool.name === "docx_edit" || tool.name === "docx_insert_at_page") && (options.trackChanges || edits === "propose")) await initWasm();
         return settled || options.signal?.aborted
           ? errorResult("The turn was stopped.")
           : tool.execute(input, { ...context, turnId });

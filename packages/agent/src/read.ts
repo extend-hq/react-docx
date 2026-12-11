@@ -22,6 +22,9 @@ export interface DocxBlockView {
   /** The block's id in its short form. */
   id: DocxBlockId;
   type: "paragraph" | "table";
+  /** Source offsets when reading a rendered page. */
+  start?: number;
+  end?: number;
   /** A paragraph's text, exactly as an edit has to quote it. */
   text?: string;
   heading?: HeadingLevel;
@@ -198,7 +201,8 @@ export function renderDocxBlocks(
  */
 export function readDocx(
   model: DocModel,
-  options: DocxReadOptions = {}
+  options: DocxReadOptions = {},
+  ranges?: import("./types").DocxPageLayout["ranges"]
 ): DocxReadResult {
   const index = indexDocxBlocks(model);
   const frames = new Map<number, boolean>();
@@ -213,8 +217,13 @@ export function readDocx(
     return known;
   };
 
+  const entries = ranges?.map(range => {
+    const entry = findDocxBlock(index, range.block);
+    if (!entry || entry.node.type !== "paragraph") throw new RangeError("The page layout is stale.");
+    return entry;
+  }) ?? index.entries;
   let start = 0;
-  let offset = 0;
+  let offset: number | undefined;
   if (options.from !== undefined) {
     let from = findDocxBlock(index, options.from);
     if (!from) {
@@ -235,7 +244,8 @@ export function readDocx(
           : `No block has the id ${JSON.stringify(options.from)}.`
       );
     }
-    start = index.entries.indexOf(from);
+    start = entries.indexOf(from);
+    if (start < 0) throw new RangeError("The starting block is outside this page.");
   }
 
   const budget = options.maxChars ?? DEFAULT_READ_CHARS;
@@ -246,8 +256,8 @@ export function readDocx(
   const lines: string[] = [];
   let used = 0;
   let next: DocxBlockId | undefined;
-  for (let at = start; at < index.entries.length; at += 1) {
-    const entry = index.entries[at]!;
+  for (let at = start; at < entries.length; at += 1) {
+    const entry = entries[at]!;
     if (
       options.outline &&
       !(entry.node.type === "paragraph" && entry.node.style?.headingLevel)
@@ -256,8 +266,12 @@ export function readDocx(
     }
     const view = describeBlock(model, index, entry, options, frameIsProtected);
     const depth = options.outline ? 0 : entry.depth;
-    const startOffset = at === start ? offset : 0;
-    if (startOffset && view.text) view.text = view.text.slice(startOffset);
+    const range = ranges?.[at];
+    const startOffset = (at === start ? offset : undefined) ?? range?.start ?? 0;
+    if (range && (startOffset < range.start || startOffset > range.end || range.end > (view.text?.length ?? 0))) {
+      throw new RangeError("The read cursor or layout is outside the page text.");
+    }
+    if (view.text !== undefined) view.text = view.text.slice(startOffset, range?.end);
     let line = renderBlock(view, depth);
     if (blocks.length > 0 && used + line.length > budget) {
       next = view.id;
@@ -276,6 +290,10 @@ export function readDocx(
         view.text = view.text.slice(0, end);
         line = renderBlock(view, depth);
       }
+    }
+    if (range) {
+      view.start = startOffset;
+      view.end = startOffset + (view.text?.length ?? 0);
     }
     blocks.push(view);
     lines.push(line);

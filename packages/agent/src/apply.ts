@@ -11,6 +11,7 @@ import {
   type TextStyle,
 } from "@extend-ai/react-docx-doc-model";
 import {
+  splitParagraphChildrenAtTextOffsets,
   updateParagraphText,
   updateTableCellParagraphTextRecursive,
 } from "@extend-ai/react-docx-editor-ops";
@@ -30,6 +31,7 @@ import {
   protectedKindsInTableFrame,
   withoutAllowed,
 } from "./protect";
+import { splitParagraphSource } from "./split-paragraph";
 import { anchoredChildren, locateQuote, paragraphText } from "./text";
 import type {
   DocxBlockId,
@@ -197,6 +199,17 @@ function parseOp(value: unknown): DocxOp {
     throw invalid('Each edit must be an object with an "op" field.');
   }
   switch (value.op) {
+    case "insertAtOffset": {
+      if (!Number.isSafeInteger(value.offset) || (value.offset as number) < 0 || typeof value.expectedText !== "string") {
+        throw invalid("The insertion needs a valid text position.");
+      }
+      if ((value.text != null) === (value.paragraphs != null)) throw invalid("Supply either text or paragraphs.");
+      const target = { block: blockId(value, "block", true), expectedText: value.expectedText, offset: value.offset as number };
+      if (value.text != null) return { op: "insertAtOffset", ...target, text: documentText(value, "text") };
+      if (!Array.isArray(value.paragraphs) || !value.paragraphs.length) throw invalid("Supply at least one paragraph.");
+      if (value.ids != null && (!Array.isArray(value.ids) || value.ids.some(id => typeof id !== "string" || !id))) throw invalid("Invalid insertion ids.");
+      return { op: "insertAtOffset", ...target, paragraphs: value.paragraphs.map(newParagraphSpec), ...(Array.isArray(value.ids) ? { ids: value.ids as string[] } : {}) };
+    }
     case "replaceText": {
       const find = documentText(value, "find");
       if (!find) {
@@ -339,7 +352,7 @@ function editText(
   model: DocModel,
   index: DocxBlockIndex,
   entry: DocxBlockEntry & { node: ParagraphNode },
-  op: "replaceText" | "setText",
+  op: "replaceText" | "setText" | "insertAtOffset",
   nextText: string,
   range: { start: number; end: number } | undefined,
   options: DocxApplyOpsOptions
@@ -887,6 +900,64 @@ function insertParagraphs(
   };
 }
 
+function insertAtOffset(model: DocModel, op: Extract<DocxOp, { op: "insertAtOffset" }>, options: DocxApplyOpsOptions): Step {
+  const index = indexDocxBlocks(model);
+  const entry = requireParagraph(index, op.block);
+  const p = entry.node;
+  const text = paragraphText(p);
+  if (text !== op.expectedText || op.offset > text.length) {
+    throw invalid("The paragraph at the page boundary has changed. Read the page again.");
+  }
+  if (op.text !== undefined) {
+    return editText(model, index, entry, op.op, text.slice(0, op.offset) + op.text + text.slice(op.offset),
+      { start: op.offset, end: op.offset }, options);
+  }
+  const paragraphs = op.paragraphs!;
+  if (op.ids && (op.ids.length !== paragraphs.length + Number(op.offset > 0 && op.offset < text.length) ||
+      new Set(op.ids).size !== op.ids.length || op.ids.some(id => findDocxBlock(index, id)))) {
+    throw invalid("Insertion ids must be distinct, unused, and match the paragraphs being created.");
+  }
+  const split = op.offset > 0 && op.offset < text.length;
+  const insert = insertParagraphs(model, { op: "insertParagraphs", paragraphs,
+    ...(op.offset === 0 ? { before: op.block } : { after: op.block }),
+    ...(op.ids ? { ids: op.ids.slice(0, paragraphs.length) } : {}) });
+  insert.result.op = op.op;
+  const nodes = [...insert.model.nodes];
+  const firstInserted = entry.bodyIndex + (op.offset === 0 ? 0 : 1);
+  const transferBreak = op.offset === 0 && p.style?.pageBreakBefore === true;
+  for (let i = 0; i < paragraphs.length; i++) {
+    const inserted = nodes[firstInserted + i] as ParagraphNode;
+    if (inserted.style?.pageBreakBefore || (transferBreak && i === 0)) {
+      nodes[firstInserted + i] = { ...inserted, style: { ...inserted.style, pageBreakBefore: transferBreak && i === 0 } };
+    }
+  }
+  if (!split) {
+    if (transferBreak) {
+      nodes[firstInserted + paragraphs.length] = { ...p, style: { ...p.style, pageBreakBefore: false },
+        sourceXml: p.sourceXml?.replace(/<w:pageBreakBefore\b[^>]*\/>/g, '<w:pageBreakBefore w:val="0"/>') };
+      insert.result.changed.push(entry.id);
+    }
+    return { ...insert, model: { ...insert.model, nodes } };
+  }
+  const splitXml = p.sourceXml && splitParagraphSource(p.sourceXml, text, op.offset);
+  const protectedKinds = protectedKindsInParagraph(p);
+  refuseLoss(protectedKinds.filter(kind => !(splitXml && kind === "pageBreak")), options, index, entry);
+  const suffixId = op.ids?.[paragraphs.length] ?? allocateBlockId();
+  if (index.byId.has(suffixId) || insert.result.created.includes(suffixId)) throw invalid("The continuation id already exists.");
+  const { beforeChildren, afterChildren } = splitParagraphChildrenAtTextOffsets(p, text, op.offset, op.offset);
+  const base = { ...p, sourceXml: undefined, sourceTextPatch: undefined, sourceRunProvenance: undefined };
+  nodes[entry.bodyIndex] = { ...base, sourceXml: splitXml ? splitXml.before : undefined, children: beforeChildren };
+  const suffix = { ...base, sourceXml: splitXml ? splitXml.after : undefined, blockId: suffixId, children: afterChildren };
+  if (suffix.style?.pageBreakBefore) suffix.style = { ...suffix.style, pageBreakBefore: false };
+  nodes.splice(entry.bodyIndex + 1 + paragraphs.length, 0, suffix);
+  return {
+    model: withBody(model, nodes, shiftSections(model, entry.bodyIndex + 1, paragraphs.length + 1)),
+    result: { op: op.op, changed: [entry.id], created: [...insert.result.created, suffixId], removed: [] },
+    rewritten: [entry.id],
+    bodyEdit: { index: entry.bodyIndex + 1, inserted: paragraphs.length + 1, removed: 0 },
+  };
+}
+
 function deleteBlock(
   model: DocModel,
   op: Extract<DocxOp, { op: "deleteBlock" }>,
@@ -1000,6 +1071,7 @@ function runOp(
   options: DocxApplyOpsOptions
 ): Step {
   switch (op.op) {
+    case "insertAtOffset": return insertAtOffset(model, op, options);
     case "replaceText":
       return replaceText(model, op, options);
     case "setText":

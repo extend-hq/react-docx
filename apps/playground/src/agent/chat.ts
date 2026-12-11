@@ -167,7 +167,7 @@ export interface AgentChat {
   dispose(): void;
 }
 
-const EDIT_TOOL = "docx_edit";
+const isEditTool = (name: string) => name === "docx_edit" || name === "docx_insert_at_page";
 // How often the panel is told about text that is streaming in.
 const NOTIFY_INTERVAL_MS = 40;
 
@@ -211,7 +211,7 @@ function changesIn(result: AgentToolResult): TouchedBlock[] {
 export function editedBlocks(part: ChatPart): DocxBlockId[] | undefined {
   if (
     part.type !== "tool" ||
-    part.name !== EDIT_TOOL ||
+    !isEditTool(part.name) ||
     part.state !== "done" ||
     !part.result ||
     part.result.structuredContent?.proposed === true
@@ -493,7 +493,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
             state: event.result.isError ? "failed" : "done",
           }),
           changes:
-            tool.name === EDIT_TOOL && event.result.structuredContent?.proposed !== true
+            isEditTool(tool.name) && event.result.structuredContent?.proposed !== true
               ? mergeChanges(
                   message.changes,
                   changesIn(event.result),

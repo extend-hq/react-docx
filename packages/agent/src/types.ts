@@ -53,6 +53,8 @@ export interface DocxNewParagraph {
 }
 
 export type DocxOp =
+  | { op: "insertAtOffset"; block: DocxBlockId; offset: number; expectedText: string;
+      text?: string; paragraphs?: DocxNewParagraph[]; ids?: DocxBlockId[] }
   | ({ op: "replaceText"; replace: string } & DocxTextTarget)
   | { op: "setText"; block: DocxBlockId; text: string }
   | {
@@ -203,7 +205,16 @@ export interface DocxChangeEvent {
 }
 
 /** What only an attached viewer can do. Absent on a headless session. */
+export interface DocxPageLayout {
+  totalPages: number;
+  /** Body paragraphs in reading order, with half-open UTF-16 text ranges. */
+  ranges: Array<{ block: DocxBlockId; start: number; end: number }>;
+}
+
+export type DocxPageResolver = (page: number, model: DocModel) => DocxPageLayout;
+
 export interface DocxAgentView {
+  getPage?: DocxPageResolver;
   /** Scrolls the target into view without moving the caret. */
   reveal(target: DocxBlockTarget): boolean;
   select(target: DocxBlockTarget): boolean;

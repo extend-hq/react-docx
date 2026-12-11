@@ -1,0 +1,48 @@
+@media (prefers-reduced-motion: no-preference) {
+  [data-clippy-activity] {
+    transform-origin: 50% 83%;
+  }
+
+  [data-clippy-activity="thinking"] {
+    animation: clippy-think 1.9s ease-in-out infinite;
+  }
+
+  [data-clippy-activity="working"] {
+    animation: clippy-work 1.2s ease-in-out infinite;
+  }
+
+  [data-clippy-activity="reading"] {
+    animation: clippy-read 1.6s ease-in-out infinite;
+  }
+
+  [data-clippy-activity="searching"] {
+    animation: clippy-search 1.55s ease-in-out infinite;
+  }
+
+  [data-clippy-activity="writing"] {
+    animation: clippy-write 0.78s ease-in-out infinite;
+  }
+}
+
+@keyframes clippy-think {
+  30% { transform: translateY(-1px) rotate(-17deg); }
+  67% { transform: translateY(-1px) rotate(11deg); }
+}
+
+@keyframes clippy-work {
+  50% { transform: translateY(-3px) scale(0.94, 1.05); }
+}
+
+@keyframes clippy-read {
+  32%, 60% { transform: translateY(1px) rotate(17deg) scaleY(0.88); }
+}
+
+@keyframes clippy-search {
+  26% { transform: translateX(-3px) rotate(-24deg); }
+  74% { transform: translateX(3px) rotate(24deg); }
+}
+
+@keyframes clippy-write {
+  26%, 72% { transform: translateY(1px) rotate(16deg) scaleY(0.9); }
+  48% { transform: translateY(-1px) rotate(6deg); }
+}

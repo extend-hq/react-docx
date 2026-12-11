@@ -1,9 +1,8 @@
 import * as React from "react";
 import type { DocxDocumentStore } from "@extend-ai/react-docx/agent";
-import { SparklesIcon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import clippyImage from "./clippy.webp";
 import { agentChatFor, useAgentChatState } from "./use-agent-chat";
 
 /**
@@ -31,7 +30,7 @@ export const AgentToggle = React.memo(function AgentToggle({
       size="sm"
       variant="ghost"
     >
-      <HugeiconsIcon icon={SparklesIcon} aria-hidden="true" className="size-3.5! text-brand opacity-100!" />
+      <img alt="" className="-mx-0.5 size-5 shrink-0 object-contain" src={clippyImage} />
       {open ? "Close agent" : "Open agent"}
       {running && !open ? (
         <span
