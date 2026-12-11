@@ -619,6 +619,8 @@ test("keeps typing in the new paragraph after splitting a heading or a table hea
   await selectTextOffsets(header.first(), 12, 12);
   await page.keyboard.press("Enter");
   await page.keyboard.type("Second");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("Next");
   await page.evaluate(() => {
     const clipboardData = new DataTransfer();
     clipboardData.setData("text/plain", " line\nLabel");
@@ -633,14 +635,20 @@ test("keeps typing in the new paragraph after splitting a heading or a table hea
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download", exact: true }).click();
   const exported = await (await download).path();
+  const bytes = await readFile(exported!);
   await page.reload();
   await upload.setInputFiles({
     name: "reopened.docx",
     mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    buffer: await readFile(exported!),
+    buffer: bytes,
   });
   await expect(body.nth(1)).toHaveText("new heading");
-  await expect(header).toHaveText(["Column label", "Second line", "Label two"]);
+  const savedXml = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  expect(savedXml).toMatch(/>Second<\/w:t>(?:(?!<\/w:p>)[\s\S])*?<w:br\b[^>]*\/>/);
+  await expect(header).toHaveCount(3);
+  await expect(header.first()).toHaveText("Column label");
+  await expect(header.nth(1)).toContainText("Next line");
+  await expect(header.nth(2)).toHaveText("Label two");
   await expect(page.locator("[data-docx-page-surface] tr").nth(1)).toHaveText("Cell value");
 });
 

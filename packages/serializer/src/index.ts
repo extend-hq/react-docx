@@ -1,14 +1,15 @@
-import type { DocModel, ImageRunNode } from "@extend-ai/react-docx-doc-model";
+import { retainSourceDrawingXml, type DocModel, type ImageRunNode } from "@extend-ai/react-docx-doc-model";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
-import { wasmCanPreserveImagePaintSource, mapsToWasmPackage, wasmModelToDocumentXml, wasmSerializeDocx } from "@extend-ai/react-docx-wasm";
+import { initWasm, wasmCanPreserveImagePaintSource, mapsToWasmPackage, wasmModelToDocumentXml, wasmSerializeDocx } from "@extend-ai/react-docx-wasm";
 import { prepareModelForSerialization } from "./prepare-model";
 
 export async function modelToDocumentXml(
   model: DocModel,
   basePackage?: OoxmlPackage
 ): Promise<string> {
+  await initWasm();
   return wasmModelToDocumentXml(
-    prepareModelForSerialization(model),
+    prepareModelForSerialization(retainSourceDrawingXml(model, basePackage)),
     basePackage ? mapsToWasmPackage(basePackage) : undefined
   );
 }
@@ -17,8 +18,9 @@ export async function serializeDocModel(
   model: DocModel,
   basePackage?: OoxmlPackage
 ): Promise<OoxmlPackage> {
+  await initWasm();
   const bytes = await wasmSerializeDocx(
-    prepareModelForSerialization(model),
+    prepareModelForSerialization(retainSourceDrawingXml(model, basePackage)),
     basePackage ? mapsToWasmPackage(basePackage) : undefined
   );
   const { parseDocx } = await import("@extend-ai/react-docx-ooxml-core");
@@ -29,7 +31,8 @@ export async function serializeDocx(
   model: DocModel,
   basePackage?: OoxmlPackage
 ): Promise<ArrayBuffer> {
-  return wasmSerializeDocx(prepareModelForSerialization(model), basePackage ? mapsToWasmPackage(basePackage) : undefined);
+  await initWasm();
+  return wasmSerializeDocx(prepareModelForSerialization(retainSourceDrawingXml(model, basePackage)), basePackage ? mapsToWasmPackage(basePackage) : undefined);
 }
 
 export async function canPreserveImagePaintSource(

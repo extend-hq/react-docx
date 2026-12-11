@@ -1052,10 +1052,10 @@ export function splitParagraphChildrenAtTextOffsets(
         ? right
         : splitRunsAtOffset(right, safeEnd - safeStart).right;
       return {
-        beforeChildren: left.length ? left : distributeTextAcrossRuns("", runs, {
+        beforeChildren: left.length ? left : distributeTextAcrossRuns("", runs.filter(run => !run.noteReference), {
           insertedStyle: options?.beforeInsertedStyle,
         }),
-        afterChildren: suffix.length ? suffix : distributeTextAcrossRuns("", runs, {
+        afterChildren: suffix.length ? suffix : distributeTextAcrossRuns("", runs.filter(run => !run.noteReference), {
           insertedStyle: options?.afterInsertedStyle,
         }),
       };

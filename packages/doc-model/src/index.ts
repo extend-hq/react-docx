@@ -13,6 +13,7 @@ import type { DocModel } from "./types";
 export * from "./types";
 export type { DocxParseOptions } from "@extend-ai/react-docx-wasm";
 export { resolveImagePaintBounds, type ImagePaintRect } from "./image-paint";
+export { retainSourceDrawingXml } from "./source-paint";
 export * from "./blocks";
 export * from "./review";
 export { resolveTableGridSkipCount, tableGridColumnBound, tableRowGridSkipCount } from "./table-grid";

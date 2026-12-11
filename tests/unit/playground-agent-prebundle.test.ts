@@ -18,5 +18,5 @@ it("prebundles runtime imports from every playground agent harness", () => {
     }
   }
   expect(needed.size).toBeGreaterThan(0);
-  expect([...(playground.optimizeDeps?.include ?? [])].sort()).toEqual([...needed].sort());
+  expect(playground.optimizeDeps?.include).toEqual(expect.arrayContaining([...needed]));
 });

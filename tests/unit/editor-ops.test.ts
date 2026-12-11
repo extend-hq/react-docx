@@ -57,6 +57,15 @@ describe("editor-ops", () => {
     expect(split.afterChildren).toMatchObject([{ text: "ame", style: { italic: true }, link: "https://example.org" }]);
   });
 
+  it("keeps a note reference on one side of a paragraph split", () => {
+    const reference = { type: "text", text: "", noteReference: { kind: "footnote", id: 1 } } as const;
+    const paragraph: ParagraphNode = { type: "paragraph", children: [reference] };
+    const split = splitParagraphChildrenAtTextOffsets(paragraph, "", 0, 0);
+    expect(split.beforeChildren).toMatchObject([reference]);
+    expect(split.afterChildren).toMatchObject([{ type: "text", text: "" }]);
+    expect(split.afterChildren[0]).not.toHaveProperty("noteReference");
+  });
+
   it("applies heading/highlight/toggle styles", () => {
     const model = sampleModel();
     const headed = setParagraphHeading(model, 0, 1);

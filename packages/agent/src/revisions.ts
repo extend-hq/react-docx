@@ -1,5 +1,6 @@
 import {
   normalizeDocModel,
+  retainSourceDrawingXml,
   type DocModel,
   type DocNode,
 } from "@extend-ai/react-docx-doc-model";
@@ -78,8 +79,8 @@ function recordDocxRevisions(
 ): DocModel {
   if (before === after) return before;
   const pkg = mapsToWasmPackage(base ?? createMinimalDocxPackage());
-  const oldXml = wasmModelToDocumentXmlSync(before, pkg);
-  const newXml = wasmModelToDocumentXmlSync(after, pkg);
+  const oldXml = wasmModelToDocumentXmlSync(retainSourceDrawingXml(before, base), pkg);
+  const newXml = wasmModelToDocumentXmlSync(retainSourceDrawingXml(after, base), pkg);
   const old = bodyOf(oldXml, before),
     next = bodyOf(newXml, after);
   const partName =
