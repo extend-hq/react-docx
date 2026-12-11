@@ -1,3 +1,4 @@
+import { AgentSymbol } from "@/skins/agent-symbol";
 import * as React from "react";
 import { initAgent } from "clippyjs";
 import { MarkerIcon } from "@/components/ui/marker";
@@ -33,10 +34,23 @@ export function ClippyToolIcon({ animation, active, justFinished, icon }: {
   return <MarkerIcon className="flex h-5 w-7 items-center justify-center">{icon}</MarkerIcon>;
 }
 
-export function ClippySprite({ animation, large = false }: {
+type SpriteProps = {
   animation: ClippyAnimation | "Thinking" | "Processing" | "IdleEyeBrowRaise";
   large?: boolean;
-}): React.ReactElement {
+};
+
+export function ClippySprite({ animation, large = false }: SpriteProps): React.ReactElement {
+  return (
+    <MarkerIcon
+      className={`relative flex items-center justify-center ${large ? "h-11 w-14" : "h-5 w-7"}`}
+      data-clippy-large={large || undefined}
+    >
+      <AgentSymbol><SpritePlayer animation={animation} /></AgentSymbol>
+    </MarkerIcon>
+  );
+}
+
+function SpritePlayer({ animation }: SpriteProps) {
   const host = React.useRef<HTMLSpanElement>(null);
 
   React.useLayoutEffect(() => {
@@ -81,14 +95,11 @@ export function ClippySprite({ animation, large = false }: {
   }, [animation]);
 
   return (
-    <MarkerIcon
-      className={`relative flex items-center justify-center ${large ? "h-11 w-14" : "h-5 w-7"}`}
-      data-clippy-large={large || undefined}
-    >
+    <>
       <span ref={host} data-clippy-sprite={animation} />
       <span data-clippy-first-frame="" style={{
         width: idleAgent.framesize[0], height: idleAgent.framesize[1], backgroundImage: `url(${idleMap})`,
       }} />
-    </MarkerIcon>
+    </>
   );
 }

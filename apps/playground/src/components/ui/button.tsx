@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
 import { cva, type VariantProps } from "class-variance-authority";
@@ -52,6 +53,7 @@ export interface ButtonProps extends useRender.ComponentProps<"button"> {
   variant?: VariantProps<typeof buttonVariants>["variant"];
   size?: VariantProps<typeof buttonVariants>["size"];
   loading?: boolean;
+  glass?: "action" | "button" | "primary" | "agent";
 }
 
 export function Button({
@@ -61,6 +63,7 @@ export function Button({
   render,
   children,
   loading = false,
+  glass,
   disabled: disabledProp,
   ...props
 }: ButtonProps): React.ReactElement {
@@ -71,6 +74,7 @@ export function Button({
   const defaultProps = {
     children: (
       <>
+        <Glass kind={glass ?? (variant === "default" || variant === undefined ? "primary" : "button")} />
         {children}
         {loading && (
           <Spinner

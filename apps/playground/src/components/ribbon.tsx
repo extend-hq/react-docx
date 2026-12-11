@@ -1,3 +1,4 @@
+import { Glass } from "@/skins/glass";
 import * as React from "react";
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -210,6 +211,7 @@ export function RibbonColorButton({
             >
               <span className="size-4 rounded-[2px] border border-foreground/20 bg-[linear-gradient(135deg,transparent_45%,var(--color-red-500)_45%,var(--color-red-500)_55%,transparent_55%)]" />
               {clearLabel}
+              <Glass kind="button" />
             </button>
             {palette === "highlight" ? (
               <div className="grid grid-cols-5 gap-1">
@@ -231,7 +233,8 @@ export function RibbonColorButton({
                     <Swatch color={swatch} key={swatch} onPick={pick} selected={swatch === selected} />
                   ))}
                 </div>
-                <label className="mt-1 flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-xs hover:bg-accent">
+                <label className="relative mt-1 flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-xs hover:bg-accent">
+                  <Glass kind="button" />
                   <input
                     className="size-5 cursor-pointer rounded border-0 bg-transparent p-0"
                     onChange={(event) => pick(event.target.value.toUpperCase())}
@@ -271,7 +274,9 @@ function Swatch({
       onClick={() => onPick(color)}
       style={{ backgroundColor: color }}
       type="button"
-    />
+    >
+      <Glass kind="button" />
+    </button>
   );
 }
 

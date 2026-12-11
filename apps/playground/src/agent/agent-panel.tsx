@@ -1,3 +1,5 @@
+import { Glass } from "@/skins/glass";
+import { AgentSymbol } from "@/skins/agent-symbol";
 import * as React from "react";
 import type {
   DocxBlockId,
@@ -485,6 +487,7 @@ function ChangesCard({
                 title={gone ? undefined : "Show in the document"}
                 type="button"
               >
+                <Glass kind="button" />
                 <ChangeGlyph change={change.change} />
                 <span
                   className={cn(
@@ -507,6 +510,7 @@ function ChangesCard({
           onClick={() => setExpanded(!expanded)}
           type="button"
         >
+          <Glass kind="button" />
           {expanded
             ? "Show fewer"
             : `Show all ${changes.length}`}
@@ -752,6 +756,7 @@ function EmptyState({
               onClick={() => onSuggest(suggestion)}
               type="button"
             >
+              <Glass kind="button" />
               {suggestion}
             </button>
           ))}
@@ -884,6 +889,7 @@ function Composer({
             title="Harness, model and key"
             type="button"
           >
+            <Glass kind="button" />
             <HugeiconsIcon icon={SlidersHorizontalIcon} aria-hidden="true" className="size-3.5! shrink-0" />
             <span className="truncate">{ready ? modelName : "Set up a model"}</span>
           </button>
@@ -897,6 +903,7 @@ function Composer({
               title="Review suggested changes before applying them"
               type="button"
             >
+              <Glass kind="button" />
               <HugeiconsIcon icon={PencilEdit02Icon} aria-hidden="true" className="size-3.5!" />
               Propose edits
             </button>
@@ -1075,7 +1082,7 @@ export const AgentPanel = React.memo(function AgentPanel({
           </>
         ) : (
           <>
-            <img alt="" className="size-5 shrink-0 object-contain" src={clippyImage} />
+            <AgentSymbol><img alt="" className="size-5 shrink-0 object-contain" src={clippyImage} /></AgentSymbol>
             <h2 className="font-semibold text-[13px]">Assistant</h2>
             <span className="min-w-0 truncate text-muted-foreground text-xs">
               {harnessInfo(settings.harness).label}

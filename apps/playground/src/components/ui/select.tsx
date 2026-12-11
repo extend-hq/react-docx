@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { Select as SelectPrimitive } from "@base-ui/react/select";
 import { useRender } from "@base-ui/react/use-render";
@@ -82,6 +83,7 @@ export function SelectTrigger({
       data-slot="select-trigger"
       {...props}
     >
+      <Glass kind="select" />
       {children}
       <SelectPrimitive.Icon data-slot="select-icon">
         <HugeiconsIcon icon={UnfoldMoreIcon} aria-hidden="true" className={selectTriggerIconClassName} />
@@ -143,6 +145,7 @@ export function SelectPopup({
           data-slot="select-popup"
           {...props}
         >
+          <Glass kind="popup" />
           <SelectPrimitive.ScrollUpArrow
             className="top-0 z-50 flex h-6 w-full cursor-default items-center justify-center before:pointer-events-none before:absolute before:inset-x-px before:top-px before:h-[200%] before:rounded-t-[calc(var(--radius-lg)-1px)] before:bg-linear-to-b before:from-50% before:from-popover"
             data-slot="select-scroll-up-arrow"

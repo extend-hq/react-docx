@@ -95,6 +95,10 @@ import {
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useTheme } from "next-themes";
+import { useSkin } from "./skins/skin";
+import { Glass } from "./skins/glass";
+import { MacWindow } from "./skins/mac-window";
+import { ThemeMenu } from "./skins/theme-menu";
 
 import type { AgentKeys } from "@/agent/settings";
 import { AgentPanel } from "@/agent/agent-panel";
@@ -1910,7 +1914,8 @@ function parseToolbarSectionColumns(
 const WELCOME_DOCUMENT = createWelcomeDocumentModel();
 
 function PlaygroundApp(): React.JSX.Element {
-  const { theme, resolvedTheme, setTheme } = useTheme();
+  const skin = useSkin();
+  const { theme, resolvedTheme, forcedTheme, setTheme } = useTheme();
   const editor = useDocxEditor({
     starterModel: WELCOME_DOCUMENT,
     initialFileName: WELCOME_FILE_NAME,
@@ -2568,7 +2573,7 @@ function PlaygroundApp(): React.JSX.Element {
     activeBorderControlOptions.length > 1
       ? activeBorderControlOptions.length
       : undefined;
-  const currentTheme = (resolvedTheme ?? theme ?? "light") as
+  const currentTheme = (forcedTheme ?? resolvedTheme ?? theme ?? "light") as
     | "light"
     | "dark"
     | "system";
@@ -3647,9 +3652,12 @@ function PlaygroundApp(): React.JSX.Element {
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
           <Button
+            glass="action"
             className={titleButton}
             size="sm"
             variant="ghost"
+            aria-label={editor.isImporting ? "Opening…" : "Open"}
+            title="Open"
             disabled={editor.isImporting}
             onClick={() => fileInputRef.current?.click()}
           >
@@ -3657,46 +3665,58 @@ function PlaygroundApp(): React.JSX.Element {
             {editor.isImporting ? "Opening…" : "Open"}
           </Button>
           <Button
+            glass="action"
             className={titleButton}
             size="sm"
             variant="ghost"
             disabled={editor.isImporting || Boolean(viewOnlyReason)}
-            title={viewOnlyReason}
+            aria-label="Download"
+            title={viewOnlyReason || "Download"}
             onClick={editor.exportDocx}
           >
             <HugeiconsIcon icon={Download01Icon} aria-hidden="true" />
             Download
           </Button>
-          <Button
-            className={titleButton}
-            size="sm"
-            variant="ghost"
-            render={<a href="/vanilla.html" />}
-          >
-            <HugeiconsIcon icon={CodeIcon} aria-hidden="true" />
-            Vanilla JS
-          </Button>
-          <RibbonDivider />
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
-                  className="size-7 sm:size-7"
-                  disabled={!themeReady}
-                  onClick={() => setTheme(isDark ? "light" : "dark")}
-                  size="icon-sm"
-                  variant="ghost"
-                />
-              }
+          {skin !== "glass" && (
+            <Button
+              className={titleButton}
+              size="sm"
+              variant="ghost"
+              aria-label="Vanilla JS"
+              title="Vanilla JS"
+              render={<a href="/vanilla.html" />}
             >
-              {isDark ? <HugeiconsIcon icon={Sun03Icon} aria-hidden="true" /> : <HugeiconsIcon icon={Moon02Icon} aria-hidden="true" />}
-            </TooltipTrigger>
-            <TooltipPopup side="bottom">
-              {isDark ? "Light mode" : "Dark mode"}
-            </TooltipPopup>
-          </Tooltip>
+              <HugeiconsIcon icon={CodeIcon} aria-hidden="true" />
+              Vanilla JS
+            </Button>
+          )}
+          {skin === "default" && (
+            <>
+              <RibbonDivider />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+                      className="size-7 sm:size-7"
+                      disabled={!themeReady}
+                      onClick={() => setTheme(isDark ? "light" : "dark")}
+                      size="icon-sm"
+                      variant="ghost"
+                    />
+                  }
+                >
+                  {isDark ? <HugeiconsIcon icon={Sun03Icon} aria-hidden="true" /> : <HugeiconsIcon icon={Moon02Icon} aria-hidden="true" />}
+                </TooltipTrigger>
+                <TooltipPopup side="bottom">
+                  {isDark ? "Light mode" : "Dark mode"}
+                </TooltipPopup>
+              </Tooltip>
+            </>
+          )}
+          <ThemeMenu />
         </div>
+        {skin === "glass" && <MacWindow title={editor.fileName || "Document1"} />}
       </header>
 
       {/* Ribbon */}
@@ -3709,13 +3729,16 @@ function PlaygroundApp(): React.JSX.Element {
           <TabsList
             className="h-8 gap-0.5 p-0 *:data-[slot=tab-indicator]:bg-brand *:data-[slot=tabs-tab]:hover:bg-black/5 dark:*:data-[slot=tabs-tab]:hover:bg-white/5"
             variant="underline"
+            data-glass-host={skin === "glass" ? "" : undefined}
           >
+            <Glass kind="tabs" value={ribbonTab} />
             {RIBBON_TABS.map((name) => (
               <TabsTab
                 key={name}
                 value={name}
                 className="h-7 grow-0 rounded-sm px-2.5 text-[13px] font-normal text-foreground/75 hover:text-foreground data-active:font-semibold data-active:text-brand"
               >
+                {skin === "glass" && name === ribbonTab && <span aria-hidden="true" data-glass-highlight="" />}
                 {name}
               </TabsTab>
             ))}
@@ -3734,6 +3757,7 @@ function PlaygroundApp(): React.JSX.Element {
           </div>
         </div>
         <div className="mt-1 flex h-11 items-center overflow-x-auto rounded-lg border bg-background px-2 shadow-xs/5 [scrollbar-width:none]">
+          <Glass kind="tools" />
           <TabsPanel className="flex items-center" value="Home">
             {homeRibbon}
           </TabsPanel>
@@ -3850,6 +3874,7 @@ function PlaygroundApp(): React.JSX.Element {
                         >
                           {thumbnail.pageNumber}
                         </span>
+                        <Glass kind="button" />
                       </button>
                     </div>
                   );
@@ -3947,18 +3972,20 @@ function PlaygroundApp(): React.JSX.Element {
             {viewOnlyReason ? "View-only" : "Read-only"}
           </span>
         ) : null}
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             aria-label="Zoom out"
             className={cn(statusIconButtonClass, "size-5")}
             onClick={() => shiftZoom(-1)}
             type="button"
           >
+            <Glass kind="button" />
             <HugeiconsIcon icon={MinusSignIcon} aria-hidden="true" className="size-3" />
           </button>
           <Slider
-            aria-label="Zoom level"
-            className="w-24 **:data-[slot=slider-control]:min-w-0 **:data-[slot=slider-indicator]:bg-foreground/40 **:data-[slot=slider-thumb]:size-3 sm:**:data-[slot=slider-thumb]:size-3"
+            data-zoom-slider=""
+            getAriaLabel={() => "Zoom level"}
+            className="shrink-0 **:data-[slot=slider-control]:min-w-0 **:data-[slot=slider-indicator]:bg-foreground/40 **:data-[slot=slider-thumb]:size-3 sm:**:data-[slot=slider-thumb]:size-3"
             min={ZOOM_PERCENT_OPTIONS[0]}
             max={ZOOM_PERCENT_OPTIONS[ZOOM_PERCENT_OPTIONS.length - 1]}
             value={Math.round(resolvedZoom)}
@@ -3972,6 +3999,7 @@ function PlaygroundApp(): React.JSX.Element {
             onClick={() => shiftZoom(1)}
             type="button"
           >
+            <Glass kind="button" />
             <HugeiconsIcon icon={PlusSignIcon} aria-hidden="true" className="size-3" />
           </button>
           <Select

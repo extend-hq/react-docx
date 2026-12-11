@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { MinusSignIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Checkbox as CheckboxPrimitive } from "@base-ui/react/checkbox";
@@ -19,6 +20,7 @@ export function Checkbox({
       data-slot="checkbox"
       {...props}
     >
+      <Glass kind="checkbox" checked={!!props.checked} />
       <CheckboxPrimitive.Indicator
         className="absolute -inset-px flex items-center justify-center rounded-[.25rem] text-primary-foreground data-unchecked:hidden data-checked:bg-primary data-indeterminate:text-foreground"
         data-slot="checkbox-indicator"

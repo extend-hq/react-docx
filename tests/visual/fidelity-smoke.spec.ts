@@ -48,6 +48,103 @@ function smokeDocx(documentXml = DOCUMENT_XML): Buffer {
   );
 }
 
+test("changes playground skins without losing the editor, agent draft or zoom controls", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "skins.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(),
+  });
+  const paragraph = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page one" }).first();
+  await expect(paragraph).toBeVisible();
+  await page.getByRole("button", { name: "Open agent", exact: true }).click();
+  const composer = page.getByRole("textbox", { name: "Message the assistant" });
+  await composer.fill("Keep this draft");
+  const slider = page.getByRole("slider", { name: "Zoom level" });
+  const track = page.locator('footer [data-slot="slider-track"]');
+  const readOnly = page.getByRole("switch", { name: /read only/i });
+  const picker = page.getByRole("button", { name: /^Theme,/ });
+  let edits = "";
+  for (const [skin, label] of [
+    ["glass", "Liquid Glass"], ["aqua", "Aqua"], ["terminal", "Terminal"],
+    ["win98", "Windows 98"], ["material", "Material You"], ["default", "Default"],
+  ]) {
+    await picker.click();
+    await page.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-skin", skin);
+    await expect(composer).toHaveValue("Keep this draft");
+    await expect(readOnly).not.toBeChecked();
+    await expect(page.locator("[data-clippy-sprite]")).toHaveCount(skin === "default" ? 1 : 0);
+    if (skin !== "default") {
+      await expect(page.locator(`[data-agent-symbol="${skin}"]`)).toHaveCount(3);
+    }
+    expect((await track.boundingBox())!.width).toBeGreaterThanOrEqual(150);
+    await expect(slider).toHaveAttribute("aria-valuenow", "100");
+    await paragraph.click();
+    await page.keyboard.press("Home");
+    await page.keyboard.type("x");
+    edits += "x";
+    await expect(paragraph).toContainText(edits + "Fidelity smoke page one");
+  }
+  await slider.press("ArrowRight");
+  await expect(slider).toHaveAttribute("aria-valuenow", "101");
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect((await track.boundingBox())!.width).toBeGreaterThanOrEqual(100);
+  await expect(page.getByRole("combobox", { name: "Zoom", exact: true })).toBeInViewport();
+});
+
+test("glass leaves switches, popup choices, keyboard zoom and live edit review interactive", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 25 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+    }, server.url);
+    await page.goto("/?skin=glass");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "review.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    await expect(page.locator("[data-docx-paragraph-host]").first()).toContainText("Fidelity smoke page one");
+    const readOnly = page.getByRole("switch", { name: /read only/i });
+    await expect(readOnly.locator("canvas[data-glass-control=switch]")).toBeAttached();
+    await readOnly.click();
+    await expect(readOnly).toBeChecked();
+    await readOnly.press("Space");
+    await expect(readOnly).not.toBeChecked();
+    const slider = page.getByRole("slider", { name: "Zoom level" });
+    await slider.press("ArrowRight");
+    await expect(slider).toHaveAttribute("aria-valuenow", "101");
+    await slider.press("ArrowLeft");
+    await page.locator('button[aria-label="Font"]').click();
+    await expect(page.locator('[data-slot="select-popup"] [data-mac-surface="popup"]')).toBeAttached();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Open agent", exact: true }).click();
+    await page.getByRole("button", { name: "Propose edits", exact: true }).click();
+    await page.getByRole("textbox", { name: "Message the assistant" })
+      .fill('replace "page one" with "first page" and replace "page two" with "second page"');
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    await expect(review).toBeVisible({ timeout: 15000 });
+    await expect(page.locator("[data-clippy-sprite]")).toHaveCount(0);
+    const second = review.getByRole("checkbox").nth(1);
+    await expect(second.locator("canvas[data-glass-control=checkbox]")).toBeAttached();
+    await second.click();
+    await expect(second).not.toBeChecked();
+    await page.getByRole("button", { name: /^Theme,/ }).click();
+    await page.getByRole("menuitemradio", { name: "Material You" }).click();
+    await expect(second).not.toBeChecked();
+    await review.getByRole("button", { name: /Accept/ }).click();
+    await expect(review).toHaveCount(0);
+    await expect(page.locator("[data-docx-paragraph-host]").first()).toContainText("Fidelity smoke first page");
+    await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page two" }).first()).toBeVisible();
+  } finally {
+    await server.close();
+  }
+});
+
 test("keeps an agent key across panel toggles and forgets it on reload", async ({ page }) => {
   await page.addInitScript(() => {
     const key = "react-docx-playground.agent.key.anthropic";

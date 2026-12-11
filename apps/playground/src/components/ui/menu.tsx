@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import { ArrowRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -66,6 +67,7 @@ export function MenuPopup({
           data-slot="menu-popup"
           {...props}
         >
+          <Glass kind="popup" />
           <div className="max-h-(--available-height) w-full overflow-y-auto p-1">
             {children}
           </div>

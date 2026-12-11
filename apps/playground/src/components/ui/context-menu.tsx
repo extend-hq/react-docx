@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { ContextMenu as ContextMenuPrimitive } from "@base-ui/react/context-menu";
 import { ArrowRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -65,6 +66,7 @@ export function ContextMenuPopup({
           data-slot="context-menu-popup"
           {...props}
         >
+          <Glass kind="popup" />
           <div className="max-h-(--available-height) w-full overflow-y-auto p-1">
             {children}
           </div>

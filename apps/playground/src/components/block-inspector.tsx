@@ -1,3 +1,4 @@
+import { Glass } from "@/skins/glass";
 import * as React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Download01Icon, Loading03Icon, SourceCodeIcon } from "@hugeicons/core-free-icons";
@@ -16,6 +17,7 @@ import {
   type StructuredDocument,
 } from "@extend-ai/react-docx";
 import { Button } from "./ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 import { Switch } from "./ui/switch";
 import { BlockContent, collectBlockImages } from "./block-content";
 
@@ -71,6 +73,7 @@ function WordInspector({ blocks, rootRef, showAll, showJson }: {
             onFocus={() => { setGeometry(undefined); setHovered(word); }}
             onBlur={() => setHovered(undefined)}
             onClick={() => { setSelected(word); if (rootRef.current) revealDocxSource(rootRef.current, word.sourceRefs[0]); }}>
+            <Glass kind="button" />
             <span className="min-w-0 flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{word.content}</span>
             <span className="text-[11px] text-muted-foreground">{active?.id === word.id && geometry?.fragments.length
               ? [...new Set(geometry.fragments.map(fragment => `p. ${fragment.pageIndex + 1}`))].join(", ")
@@ -164,6 +167,10 @@ export function BlockInspector({
       result.set(block.type, (result.get(block.type) ?? 0) + 1);
     return result;
   }, [allRows]);
+  const typeOptions = React.useMemo(() => [
+    { value: "all", label: "All block types" },
+    ...DOCUMENT_BLOCK_TYPES.map(value => ({ value, label: `${value} (${counts.get(value) ?? 0})` })),
+  ], [counts]);
   const filtered = React.useMemo(
     () => allRows.filter((row) => type === "all" || row.block.type === type),
     [allRows, type]
@@ -238,28 +245,31 @@ export function BlockInspector({
               <button key={mode} type="button" aria-pressed={!showJson && contentMode === mode}
                 className={`flex-1 rounded-sm px-2 py-1 text-xs capitalize ${!showJson && contentMode === mode ? "bg-background shadow-xs" : "text-muted-foreground"}`}
                 onClick={() => { setContentMode(mode); setShowJson(false); setActiveId(undefined); setSelectedId(undefined); if (mode === "words") setIncludeWords(true); }}>
+                <Glass kind="button" />
                 {mode}
               </button>
             ))}
           </div>
-          <select
-            aria-label="Filter block type"
-            className="w-full bg-background text-xs outline-offset-4"
+          <Select
+            items={typeOptions}
             value={type}
-            onChange={(event) => {
-              setType(event.target.value);
+            onValueChange={(value) => {
+              if (!value) return;
+              setType(value);
               setActiveId(undefined);
               setSelectedId(undefined);
               scrollRef.current?.scrollTo({ top: 0 });
             }}
           >
-            <option value="all">All block types</option>
-            {DOCUMENT_BLOCK_TYPES.map((type) => (
-              <option key={type} value={type}>
-                {type} ({counts.get(type) ?? 0})
-              </option>
-            ))}
-          </select>
+            <SelectTrigger aria-label="Filter block type" size="sm" className="text-xs sm:text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectPopup>
+              {typeOptions.map(({ value, label }) => (
+                <SelectItem key={value} value={value}>{label}</SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
           <label className="mt-3 flex items-center justify-between text-xs">
             Show all highlights
             <Switch
@@ -337,6 +347,7 @@ export function BlockInspector({
                         );
                     }}
                   >
+                    <Glass kind="button" />
                     <div className="mb-2 flex items-center gap-2 text-[11px] font-medium">
                       <span
                         className="size-2 rounded-sm"
