@@ -63,20 +63,15 @@ function heading(
 export function createWelcomeDocumentModel(): DocModel {
   return {
     nodes: [
-      heading(1, "A place for ideas."),
-      paragraph("A little room to think, write, and make something.", { fontSizePt: 13 }),
-      paragraph(""),
-      heading(2, "Welcome to the DOCX playground", { fontSizePt: 15 }),
+      heading(1, "DOCX playground"),
       paragraph(
-        "This document is yours to explore. Click anywhere in the text to make a change, or open a document of your own."
+        "Click the text to edit it, or use Open to load a DOCX."
       ),
       paragraph(""),
-      heading(2, "Try it out"),
+      heading(2, "Preview and download"),
       paragraph(
-        "Switch to read-only mode to preview a document, change the zoom, or export your edits as a DOCX."
+        "Turn on Read only to preview the document. Use Download to save a DOCX."
       ),
-      paragraph(""),
-      paragraph("Made for the browser, ready for your workflow.", { italic: true }),
     ],
     metadata: {
       sourceParts: 1,

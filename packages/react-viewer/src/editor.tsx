@@ -46942,45 +46942,50 @@ export function DocxEditorViewer({
     [resolveViewerMeasurementZoomScale]
   );
 
-  const selectAllDocumentText = React.useCallback((): void => {
-    const rootElement = viewerRootRef.current;
-    if (!rootElement) {
-      return;
-    }
+  const selectRangeOnViewer = React.useCallback(
+    (anchor: DocxTextRangeBoundary, focus: DocxTextRangeBoundary): void => {
+      const hasWrappedInput = Boolean(
+        activeWrappedParagraphSessionRef.current ||
+        wrappedParagraphPendingSelectionRef.current
+      );
+      wrappedParagraphPendingSelectionRef.current = undefined;
+      if (hasWrappedInput) {
+        flushSync(() => setActiveWrappedParagraphSession(undefined));
+      }
+      viewerRootRef.current?.focus({ preventScroll: true });
+      setSelectionFromDocxBoundaries(anchor, focus);
+    },
+    [setSelectionFromDocxBoundaries]
+  );
 
-    clearTableCellSelection();
-
-    const paragraphHosts = Array.from(
-      rootElement.querySelectorAll<HTMLElement>(
-        "[data-docx-paragraph-host='true'],[data-docx-wrapped-paragraph-root='true'][data-docx-wrapped-paragraph-location-key]"
-      )
+  const selectAllDocumentText = React.useCallback((): boolean => {
+    const paragraphHosts = viewerRootRef.current?.querySelectorAll<HTMLElement>(
+      "[data-docx-paragraph-host='true'][data-docx-paragraph-kind]"
     );
-    if (paragraphHosts.length === 0) {
-      return;
+    if (!paragraphHosts?.length) {
+      return false;
     }
 
     const firstHost = paragraphHosts[0];
     const lastHost = paragraphHosts[paragraphHosts.length - 1];
-    const firstLocation = parseParagraphLocationFromElement(firstHost);
-    const lastLocation = parseParagraphLocationFromElement(lastHost);
-    if (!firstLocation || !lastLocation) {
-      return;
+    const first = parseParagraphLocationFromElement(firstHost);
+    const last = parseParagraphLocationFromElement(lastHost);
+    if (!first || !last) {
+      return false;
     }
 
-    const startBoundary: DocxTextRangeBoundary = {
-      location: firstLocation,
-      offset: 0,
-    };
-    const endBoundary: DocxTextRangeBoundary = {
-      location: lastLocation,
-      offset: paragraphTextLengthFromElement(lastHost),
-    };
-
-    setSelectionFromDocxBoundaries(startBoundary, endBoundary);
+    cancelPendingSelectionIntent();
+    clearTableCellSelection();
+    selectRangeOnViewer(
+      { location: first, offset: 0 },
+      { location: last, offset: paragraphTextLengthFromElement(lastHost) }
+    );
+    return true;
   }, [
+    cancelPendingSelectionIntent,
     clearTableCellSelection,
     paragraphTextLengthFromElement,
-    setSelectionFromDocxBoundaries,
+    selectRangeOnViewer,
   ]);
 
   const resolveParagraphBoundaryFromSelectionPoint = React.useCallback(
@@ -49780,9 +49785,10 @@ export function DocxEditorViewer({
         return;
       }
 
-      event.preventDefault();
-      event.stopPropagation();
-      selectAllDocumentText();
+      if (selectAllDocumentText()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
     },
     [
       cancelPendingPointerSelectionReconcile,
@@ -52301,18 +52307,6 @@ export function DocxEditorViewer({
     [editor]
   );
 
-  const selectRangeFromWrappedParagraph = React.useCallback(
-    (anchor: DocxTextRangeBoundary, focus: DocxTextRangeBoundary): void => {
-      wrappedParagraphPendingSelectionRef.current = undefined;
-      if (activeWrappedParagraphSessionRef.current) {
-        flushSync(() => setActiveWrappedParagraphSession(undefined));
-      }
-      viewerRootRef.current?.focus({ preventScroll: true });
-      setSelectionFromDocxBoundaries(anchor, focus);
-    },
-    [setSelectionFromDocxBoundaries]
-  );
-
   const focusAfterParagraphSplit = React.useCallback((
     location: ParagraphLocation,
     split: { paragraphIndex: number; caretOffset: number }
@@ -52387,36 +52381,56 @@ export function DocxEditorViewer({
     }
   };
 
-  const handleViewerCopyOrCut = (event: React.ClipboardEvent<HTMLDivElement>): void => {
-    if (event.defaultPrevented || event.target !== event.currentTarget) return;
-    const range = currentViewerRange();
-    if (!range || compareTextRangeBoundaries(range.start, range.end) >= 0) return;
-    const cut = event.type === "cut";
-    if (cut && isReadOnly) return;
-    const slices = documentRangeSlices(editor.model, range);
-    const text = slices.map(slice => slice.text).join("\n");
-    if (!text || (cut && !replaceViewerSelection(""))) return;
-    event.clipboardData.setData("text/plain", text);
-    const html = renderStaticHtml(<div>{slices.map(({ paragraph, start, end, text }, index) => {
-      let offset = 0;
-      const content = paragraph.children.every(run => run.type === "text")
-        ? paragraph.children.map((run, at) => {
-            const from = Math.max(0, start - offset);
-            const to = Math.min(run.text.length, end - offset);
-            offset += run.text.length;
-            if (to <= from) return null;
-            const value = run.text.slice(from, to);
-            const style = runStyleToCss(run.style, "light");
-            return run.link
-              ? <a key={at} href={run.link} style={style}>{value}</a>
-              : <span key={at} style={style}>{value}</span>;
-          })
-        : text;
-      return <p key={index} style={{ whiteSpace: "pre-wrap" }}>{content}</p>;
-    })}</div>);
-    event.clipboardData.setData("text/html", html);
-    event.preventDefault();
-  };
+  React.useEffect(() => {
+    const root = viewerRootRef.current;
+    if (isReadOnly || !root) return;
+    const ownerDocument = root.ownerDocument;
+
+    // A model selection can dispatch its clipboard event outside the focused viewer.
+    const handleViewerCopyOrCut = (event: ClipboardEvent): void => {
+      if (
+        event.defaultPrevented ||
+        !event.clipboardData ||
+        ownerDocument.activeElement !== root
+      ) {
+        return;
+      }
+      const range = currentViewerRange();
+      if (!range || compareTextRangeBoundaries(range.start, range.end) >= 0) return;
+      const slices = documentRangeSlices(editor.model, range);
+      const text = slices.map(slice => slice.text).join("\n");
+      if (!text) return;
+
+      const html = renderStaticHtml(<div>{slices.map(({ paragraph, start, end, text }, index) => {
+        let offset = 0;
+        const content = paragraph.children.every(run => run.type === "text")
+          ? paragraph.children.map((run, at) => {
+              const from = Math.max(0, start - offset);
+              const to = Math.min(run.text.length, end - offset);
+              offset += run.text.length;
+              if (to <= from) return null;
+              const value = run.text.slice(from, to);
+              const style = runStyleToCss(run.style, "light");
+              return run.link
+                ? <a key={at} href={run.link} style={style}>{value}</a>
+                : <span key={at} style={style}>{value}</span>;
+            })
+          : text;
+        return <p key={index} style={{ whiteSpace: "pre-wrap" }}>{content}</p>;
+      })}</div>);
+      if (event.type === "cut" && !replaceViewerSelection("")) return;
+      event.clipboardData.setData("text/plain", text);
+      event.clipboardData.setData("text/html", html);
+      event.preventDefault();
+    };
+
+    ownerDocument.addEventListener("copy", handleViewerCopyOrCut);
+    ownerDocument.addEventListener("cut", handleViewerCopyOrCut);
+    return () => {
+      ownerDocument.removeEventListener("copy", handleViewerCopyOrCut);
+      ownerDocument.removeEventListener("cut", handleViewerCopyOrCut);
+    };
+  }, [currentViewerRange, editor.model, isReadOnly, replaceViewerSelection]);
 
   // Intent capture for the beforeinput-driven hosts (body paragraph hosts and
   // table-cell hosts without nested tables). Cancelable input events are
@@ -56455,7 +56469,7 @@ export function DocxEditorViewer({
             return;
           }
 
-          selectRangeFromWrappedParagraph(dragState.anchorBoundary, endBoundary);
+          selectRangeOnViewer(dragState.anchorBoundary, endBoundary);
         }}
         onPointerUp={(event) => {
           if (
@@ -56785,7 +56799,7 @@ export function DocxEditorViewer({
                       },
                     };
                     clearTableCellSelection();
-                    selectRangeFromWrappedParagraph(range.start, range.end);
+                    selectRangeOnViewer(range.start, range.end);
                   }
                   return;
                 }
@@ -56951,7 +56965,7 @@ export function DocxEditorViewer({
                         location: cloneTextRangeLocation(target),
                         offset: backwards ? paragraphText(targetParagraph).length : 0,
                       };
-                      selectRangeFromWrappedParagraph(anchor, focus);
+                      selectRangeOnViewer(anchor, focus);
                       return;
                     }
                   }
@@ -57128,7 +57142,7 @@ export function DocxEditorViewer({
                           location: cloneTextRangeLocation(target),
                           offset: targetOffset,
                         };
-                        selectRangeFromWrappedParagraph(anchor, focus);
+                        selectRangeOnViewer(anchor, focus);
                       } else if (targetSurface?.element.isConnected) {
                         setActiveWrappedParagraphSession(undefined);
                         focusWrappedParagraphRange(
@@ -66743,7 +66757,7 @@ export function DocxEditorViewer({
       data-docx-zoom-level={viewerZoom.level}
       data-docx-resolved-zoom={viewerZoom.resolvedZoom}
       ref={viewerRootRef}
-      tabIndex={isReadOnly ? undefined : -1}
+      tabIndex={-1}
       className={className}
       style={{
         position: "relative",
@@ -66774,8 +66788,6 @@ export function DocxEditorViewer({
       onKeyUp={onViewerKeyUp}
       onKeyDownCapture={onViewerKeyDown}
       onPasteCapture={handleViewerPaste}
-      onCopy={handleViewerCopyOrCut}
-      onCut={handleViewerCopyOrCut}
       onContextMenu={onViewerContextMenu}
     >
       {preview.error && <div role="alert">{preview.error}</div>}
