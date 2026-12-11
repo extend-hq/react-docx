@@ -266,17 +266,23 @@ test("clears visible highlights in tracked agent edits and restores them on undo
     await expect.poll(colors).toEqual(["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]);
     await changes.getByRole("button", { name: "Undo" }).click();
     await expect.poll(colors).toEqual(yellow);
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
-    const settings = page.getByRole("switch", { name: /Track direct edits/ });
-    await settings.scrollIntoViewIfNeeded();
-    await expect.poll(() => settings.evaluate((control) => {
-      const panel = control.closest(".overflow-y-auto")!;
-      return panel.scrollWidth - panel.clientWidth;
-    })).toBe(0);
   } finally {
     await server.close();
   }
+});
+
+test("keeps glass switches within the assistant settings at phone width", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?skin=glass");
+  await page.getByRole("button", { name: "Open agent", exact: true }).click();
+  const assistant = page.getByRole("complementary", { name: "Assistant" });
+  await assistant.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(assistant.getByRole("heading", { name: "Assistant settings" })).toBeVisible();
+  const control = assistant.getByRole("switch", { name: /Track direct edits/ });
+  await expect(control.locator("canvas[data-glass-control=switch]")).toBeAttached();
+  await control.scrollIntoViewIfNeeded();
+  const viewport = assistant.locator(".overflow-y-auto");
+  await expect.poll(() => viewport.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
 });
 
 test("keeps an agent key across panel toggles and forgets it on reload", async ({ page }) => {
