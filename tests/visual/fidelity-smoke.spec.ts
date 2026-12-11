@@ -595,6 +595,55 @@ async function selectTextOffsets(
   );
 }
 
+test("keeps typing in the new paragraph after splitting a heading or a table header", async ({ page }) => {
+  const heading = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>';
+  const table = `<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>
+    <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Column label</w:t></w:r></w:p></w:tc></w:tr>
+    <w:tr><w:tc><w:p><w:r><w:t>Cell value</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`;
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, `${heading}${table}<w:sectPr>`);
+  await page.goto("/");
+  const upload = page.locator('input[type="file"][accept*=".doc"]');
+  await upload.setInputFiles({
+    name: "headings.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  const header = page.locator("[data-docx-page-surface] tr").first().locator("[data-docx-paragraph-host]");
+  await expect(body.first()).toHaveText("First heading");
+  await selectTextOffsets(body.first(), 6, 6);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("new ");
+  await expect(body.nth(1)).toContainText("new heading");
+
+  await selectTextOffsets(header.first(), 12, 12);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Second");
+  await page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", " line\nLabel");
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true, cancelable: true, clipboardData,
+    }));
+  });
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type(" two");
+  await expect(header.nth(2)).toContainText("Label two");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const exported = await (await download).path();
+  await page.reload();
+  await upload.setInputFiles({
+    name: "reopened.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: await readFile(exported!),
+  });
+  await expect(body.nth(1)).toHaveText("new heading");
+  await expect(header).toHaveText(["Column label", "Second line", "Label two"]);
+  await expect(page.locator("[data-docx-page-surface] tr").nth(1)).toHaveText("Cell value");
+});
+
 test("keeps continued table paragraphs and following rows in flow", async ({ page }) => {
   const text = "A continued paragraph must keep every visible line inside its table cell. ".repeat(5);
   const paragraphs = Array.from({ length: 12 }, (_, i) => `<w:p><w:pPr><w:jc w:val="both"/><w:ind w:left="360"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Verdana" w:hAnsi="Verdana"/><w:sz w:val="21"/></w:rPr><w:t>${i + 1}. ${text}</w:t></w:r></w:p>`).join("");

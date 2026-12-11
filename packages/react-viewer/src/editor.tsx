@@ -40513,9 +40513,10 @@ export function DocxEditorViewer({
     start: number;
     end: number;
   } | null>(null);
-  const pendingRootCaretFocusRef = React.useRef<
-    DocxTextRangeBoundary | undefined
-  >(undefined);
+  const pendingCaretFocusRef = React.useRef<{
+    boundary: DocxTextRangeBoundary;
+    owner: Element | null;
+  } | undefined>(undefined);
   // Native selectionchange events are asynchronous. Keep the most recent
   // programmatic range in a synchronous guard long enough for React to commit
   // and for the replacement DOM to receive that range; otherwise a delayed
@@ -40987,8 +40988,7 @@ export function DocxEditorViewer({
     (value: number) => value + 1,
     0
   );
-  const [paragraphStructureEpoch, bumpParagraphStructureEpoch] =
-    React.useReducer((value: number) => value + 1, 0);
+  const bodyNodeCount = editor.model.nodes.length;
   const [paginationMeasurementEpoch, bumpPaginationMeasurementEpoch] =
     React.useReducer((value: number) => value + 1, 0);
   // Rendered wrap bands (page-body-local, zoom-normalized) captured after each
@@ -41240,7 +41240,6 @@ export function DocxEditorViewer({
       tableCellDraftsRef.current.clear();
       tableCellParagraphDraftsRef.current.clear();
       pendingTableCellFocusRef.current = undefined;
-      bumpParagraphStructureEpoch();
     }
 
     tableCellDraftsRef.current.forEach((_, draftKey) => {
@@ -46702,10 +46701,13 @@ export function DocxEditorViewer({
           normalizedRange.end
         ) === 0;
 
-      pendingRootCaretFocusRef.current =
-        isCollapsed && document.activeElement === viewerRootRef.current
-          ? normalizedRange.start
-          : undefined;
+      const owner = document.activeElement;
+      const editorOwnsFocus = owner === viewerRootRef.current ||
+        (owner instanceof HTMLElement && viewerRootRef.current?.contains(owner) &&
+          (owner.isContentEditable || owner === wrappedParagraphTextareaRef.current));
+      pendingCaretFocusRef.current = isCollapsed && editorOwnsFocus
+        ? { boundary: normalizedRange.start, owner }
+        : undefined;
 
       // Keep the synchronous selection invariant aligned with command-driven
       // changes. A selectionchange event for the collapse is delivered only
@@ -47893,7 +47895,8 @@ export function DocxEditorViewer({
   );
 
   const focusWrappedParagraphTextarea = React.useCallback((): void => {
-    scheduleDomWrite(() => {
+    // Let refs attach during the commit and restore focus before another input event.
+    queueMicrotask(() => {
       const textarea = wrappedParagraphTextareaRef.current;
       if (!textarea || !textarea.isConnected) {
         return;
@@ -48021,17 +48024,19 @@ export function DocxEditorViewer({
   );
 
   React.useLayoutEffect(() => {
-    const boundary = pendingRootCaretFocusRef.current;
-    pendingRootCaretFocusRef.current = undefined;
+    const pending = pendingCaretFocusRef.current;
+    pendingCaretFocusRef.current = undefined;
     if (
-      !boundary ||
+      !pending ||
       isReadOnly ||
-      document.activeElement !== viewerRootRef.current
+      (document.activeElement !== pending.owner &&
+        !(document.activeElement === document.body && !pending.owner?.isConnected))
     ) {
       return;
     }
 
     // Restore input focus after the model commits, before the next keystroke.
+    const { boundary } = pending;
     beginSelectionIntent();
     if (
       focusWrappedParagraphRange(
@@ -50651,7 +50656,7 @@ export function DocxEditorViewer({
     }
   }, [editor.model, selectedImage]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     activeWrappedParagraphSessionRef.current = activeWrappedParagraphSession;
   }, [activeWrappedParagraphSession]);
 
@@ -50722,7 +50727,7 @@ export function DocxEditorViewer({
     }
   }, [activeWrappedParagraphSession, editor.model, typography?.enableOpenTypeFeatures, typography?.adjustLineHeightInTable]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!activeWrappedParagraphSession) {
       return;
     }
@@ -52158,6 +52163,21 @@ export function DocxEditorViewer({
     [setSelectionFromDocxBoundaries]
   );
 
+  const focusAfterParagraphSplit = React.useCallback((
+    location: ParagraphLocation,
+    split: { paragraphIndex: number; caretOffset: number }
+  ): void => {
+    pendingCaretFocusRef.current = {
+      owner: document.activeElement,
+      boundary: {
+        location: location.kind === "paragraph"
+          ? { ...location, nodeIndex: split.paragraphIndex }
+          : { ...location, paragraphIndex: split.paragraphIndex },
+        offset: split.caretOffset,
+      },
+    };
+  }, []);
+
   const splitWrappedParagraph = React.useCallback(
     (location: ParagraphLocation, text: string, start: number, end: number, lines?: readonly string[]): boolean => {
       const paragraph = getParagraphAtLocation(editor.model, location).paragraph;
@@ -52167,15 +52187,10 @@ export function DocxEditorViewer({
         : editor.splitParagraphAtSelection(text, start, end, location, location, lines);
       if (!split) return false;
       setActiveWrappedParagraphSession(undefined);
-      focusParagraphLocationAtOffset(
-        location.kind === "paragraph"
-          ? { ...location, nodeIndex: split.paragraphIndex }
-          : { ...location, paragraphIndex: split.paragraphIndex },
-        split.caretOffset
-      );
+      focusAfterParagraphSplit(location, split);
       return true;
     },
-    [editor, focusParagraphLocationAtOffset]
+    [editor, focusAfterParagraphSplit]
   );
 
   const handleViewerPaste = (event: React.ClipboardEvent<HTMLDivElement>): void => {
@@ -52413,10 +52428,7 @@ export function DocxEditorViewer({
               location
             );
             if (insertedListItem !== undefined) {
-              focusParagraphAtOffset(
-                insertedListItem.paragraphIndex,
-                insertedListItem.caretOffset
-              );
+              focusAfterParagraphSplit(location, insertedListItem);
             }
             return;
           }
@@ -52427,10 +52439,7 @@ export function DocxEditorViewer({
             location
           );
           if (splitParagraph !== undefined) {
-            focusParagraphAtOffset(
-              splitParagraph.paragraphIndex,
-              splitParagraph.caretOffset
-            );
+            focusAfterParagraphSplit(location, splitParagraph);
           }
           return;
         }
@@ -52736,7 +52745,7 @@ export function DocxEditorViewer({
         const offsets = resolveTargetRangeOffsets(paragraphElement) ?? selectionOffsets;
         editingIntentContinuationRef.current = undefined;
         const split = editor.splitParagraphAtSelection(currentText, offsets.start, offsets.end, cellLocation);
-        if (split) focusParagraphLocationAtOffset({ ...cellLocation, paragraphIndex: split.paragraphIndex }, split.caretOffset);
+        if (split) focusAfterParagraphSplit(cellLocation, split);
         return;
       }
 
@@ -52822,8 +52831,7 @@ export function DocxEditorViewer({
       activeTableCellParagraphContext,
       cancelPendingPointerSelectionReconcile,
       editor,
-      focusParagraphAtOffset,
-      focusParagraphLocationAtOffset,
+      focusAfterParagraphSplit,
       splitWrappedParagraph,
       replaceViewerSelection,
       isReadOnly,
@@ -56834,25 +56842,19 @@ export function DocxEditorViewer({
                   if (sharesContainer && target && targetParagraph) {
                     event.preventDefault();
                     const backward = event.key === "Backspace";
-                    let collapsed: DocxTextRange | undefined;
-                    flushSync(() => {
-                      setActiveWrappedParagraphSession(undefined);
-                      collapsed = editor.deleteExpandedSelection({
-                        start: {
-                          location: cloneTextRangeLocation(backward ? target : location),
-                          offset: backward ? paragraphText(targetParagraph).length : currentText.length,
-                        },
-                        end: {
-                          location: cloneTextRangeLocation(backward ? location : target),
-                          offset: 0,
-                        },
-                      });
+                    const collapsed = editor.deleteExpandedSelection({
+                      start: {
+                        location: cloneTextRangeLocation(backward ? target : location),
+                        offset: backward ? paragraphText(targetParagraph).length : currentText.length,
+                      },
+                      end: {
+                        location: cloneTextRangeLocation(backward ? location : target),
+                        offset: 0,
+                      },
                     });
                     if (collapsed) {
-                      focusParagraphLocationAtOffset(
-                        paragraphLocationFromTextRangeLocation(collapsed.start.location),
-                        collapsed.start.offset
-                      );
+                      pendingCaretFocusRef.current = { boundary: collapsed.start, owner: textarea };
+                      setActiveWrappedParagraphSession(undefined);
                     }
                     return;
                   }
@@ -60451,7 +60453,7 @@ export function DocxEditorViewer({
       object,
       string
     >();
-  }, [paragraphStructureEpoch]);
+  }, [bodyNodeCount]);
 
   const resolveTableCellParagraphSliceSignature = (
     cell: TableNode["rows"][number]["cells"][number]
@@ -61804,12 +61806,12 @@ export function DocxEditorViewer({
         <div
           key={
             hasPartialLineRange
-              ? `epoch-${paragraphStructureEpoch}-node-${nodeIndex}-lines-${paragraphSegmentStartLine}-${paragraphSegmentEndLine}${
+              ? `count-${bodyNodeCount}-node-${nodeIndex}-lines-${paragraphSegmentStartLine}-${paragraphSegmentEndLine}${
                   options?.syntheticKeySuffix
                     ? `-${options.syntheticKeySuffix}`
                     : ""
                 }`
-              : `epoch-${paragraphStructureEpoch}-node-${nodeIndex}${
+              : `count-${bodyNodeCount}-node-${nodeIndex}${
                   options?.syntheticKeySuffix
                     ? `-${options.syntheticKeySuffix}`
                     : ""
@@ -62511,10 +62513,7 @@ export function DocxEditorViewer({
                 }
               );
               if (insertedListItem !== undefined) {
-                focusParagraphAtOffset(
-                  insertedListItem.paragraphIndex,
-                  insertedListItem.caretOffset
-                );
+                focusAfterParagraphSplit({ kind: "paragraph", nodeIndex }, insertedListItem);
               }
               return;
             }
@@ -62546,10 +62545,7 @@ export function DocxEditorViewer({
                 }
               );
               if (splitParagraph !== undefined) {
-                focusParagraphAtOffset(
-                  splitParagraph.paragraphIndex,
-                  splitParagraph.caretOffset
-                );
+                focusAfterParagraphSplit({ kind: "paragraph", nodeIndex }, splitParagraph);
               }
               return;
             }
@@ -64744,11 +64740,13 @@ export function DocxEditorViewer({
                                       event.stopPropagation();
                                       editingIntentContinuationRef.current = undefined;
                                       const start = selectionOffsets?.start ?? currentText.length;
+                                      const location: ParagraphLocation = {
+                                        kind: "table-cell", tableIndex: nodeIndex, rowIndex, cellIndex, paragraphIndex: activeParagraphIndex,
+                                      };
                                       const split = editor.splitParagraphAtSelection(
-                                        currentText, start, selectionOffsets?.end ?? start,
-                                        { kind: "table-cell", tableIndex: nodeIndex, rowIndex, cellIndex, paragraphIndex: activeParagraphIndex }
+                                        currentText, start, selectionOffsets?.end ?? start, location
                                       );
-                                      if (split) focusTableCellParagraphAtOffset(cellDraftKey, split.paragraphIndex, split.caretOffset);
+                                      if (split) focusAfterParagraphSplit(location, split);
                                       return;
                                     }
                                     if (isPlainEnterKey && !isListParagraph) {
