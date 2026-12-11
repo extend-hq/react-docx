@@ -167,14 +167,22 @@ test("plays original Clippy sprites in the empty state and during agent activity
       name: "activity.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       buffer: smokeDocx(),
     });
+    await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page one" }).first()).toBeVisible();
+    const scripts = /\.m?js(?:\?|$)/;
+    await page.route(scripts, route => route.abort());
     await page.getByRole("button", { name: "Open agent" }).click();
     const idle = page.locator('[data-clippy-sprite="IdleEyeBrowRaise"]');
+    await expect(idle.locator("..").locator("img")).toHaveCount(0);
     await expect(idle.locator("..")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     await expect.poll(() => page.evaluate(() => sessionStorage.getItem("IdleEyeBrowRaise")))
       .toMatch(/^-\d+px -186px$/);
+    const idleSheet = await idle.locator("div").evaluate(sprite => getComputedStyle(sprite).backgroundImage);
+    await page.unroute(scripts);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await expect(idle.locator("div")).toHaveCount(0);
-    await expect(page.locator('[data-clippy-sprite="IdleEyeBrowRaise"] + img')).toBeVisible();
+    const still = page.locator('[data-clippy-sprite="IdleEyeBrowRaise"] + [data-clippy-first-frame]');
+    await expect(still).toBeVisible();
+    expect(await still.evaluate(sprite => getComputedStyle(sprite).backgroundImage)).toBe(idleSheet);
     await page.emulateMedia({ reducedMotion: "no-preference" });
     const composer = page.getByRole("textbox", { name: "Message the assistant" });
     const send = async (prompt: string) => {
@@ -201,7 +209,7 @@ test("plays original Clippy sprites in the empty state and during agent activity
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.evaluate(() => sessionStorage.removeItem("Searching"));
     await send('find "first page"');
-    await expect(page.locator('[data-clippy-sprite="Searching"] + img')).toBeVisible();
+    await expect(page.locator('[data-clippy-sprite="Searching"] + [data-clippy-first-frame]')).toBeVisible();
     await expect(page.locator("[data-clippy-sprite] > div")).toHaveCount(0);
     await expect(page.locator("[data-clippy-sprite]")).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem("Searching"))).toBeNull();

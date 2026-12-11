@@ -1,7 +1,13 @@
 import * as React from "react";
-import type { initAgent } from "clippyjs";
+import { initAgent } from "clippyjs";
 import { MarkerIcon } from "@/components/ui/marker";
-import clippyImage from "./clippy.webp";
+import clippy from "clippyjs/agents/clippy";
+import { agent as idleAgent, map as idleMap } from "virtual:clippy-idle";
+
+const idle = {
+  agent: async () => ({ default: idleAgent }),
+  map: async () => ({ default: idleMap }),
+};
 
 export type ClippyAnimation = "CheckingSomething" | "Searching" | "Writing";
 
@@ -33,7 +39,7 @@ export function ClippySprite({ animation, large = false }: {
 }): React.ReactElement {
   const host = React.useRef<HTMLSpanElement>(null);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const spriteHost = host.current;
     if (!spriteHost) return;
     const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -52,12 +58,8 @@ export function ClippySprite({ animation, large = false }: {
       };
 
       void (async () => {
-        const [{ initAgent }, { default: clippy }] = await Promise.all([
-          import("clippyjs"),
-          import("clippyjs/agents/clippy"),
-        ]);
-        if (cancelled) return;
-        const player = await initAgent({ ...clippy, sound: async () => ({ default: {} }) });
+        const loaders = animation === "IdleEyeBrowRaise" ? idle : clippy;
+        const player = await initAgent({ ...loaders, sound: async () => ({ default: {} }) });
         if (cancelled) {
           player.dispose();
           return;
@@ -84,7 +86,9 @@ export function ClippySprite({ animation, large = false }: {
       data-clippy-large={large || undefined}
     >
       <span ref={host} data-clippy-sprite={animation} />
-      <img alt="" className={large ? "size-10 object-contain" : "size-5 object-contain"} src={clippyImage} />
+      <span data-clippy-first-frame="" style={{
+        width: idleAgent.framesize[0], height: idleAgent.framesize[1], backgroundImage: `url(${idleMap})`,
+      }} />
     </MarkerIcon>
   );
 }

@@ -1,4 +1,5 @@
 import path from "path";
+import { clippyIdleSprite } from "./clippy-idle-plugin";
 import { existsSync, readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, normalizePath, type Plugin } from "vite";
@@ -68,7 +69,7 @@ export default defineConfig({
     },
   },
   worker: { format: "es" },
-  plugins: [react(), tsconfigPaths(), tailwindcss(), builtViewerReloadsVanillaOnly()],
+  plugins: [clippyIdleSprite(), react(), tsconfigPaths(), tailwindcss(), builtViewerReloadsVanillaOnly()],
   optimizeDeps: {
     // The assistant's SDKs are imported only when a harness is first used.
     // Named here, they are prepared when the server starts. Found later, they
