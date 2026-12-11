@@ -5550,6 +5550,8 @@ export interface DocxEditorViewerProps {
   showTrackedChanges?: boolean;
   /** Places removed content in margin balloons by default. */
   revisionDisplay?: "balloons" | "inline";
+  /** Includes text and block insertions in the margin when using balloons. */
+  showInsertionBalloons?: boolean;
   /**
    * Custom renderer for tracked-change cards in the page gutter.
    */
@@ -40236,7 +40238,8 @@ export function DocxEditorViewer({
   onRequestPageReveal,
   headingStyles,
   showTrackedChanges,
-  revisionDisplay = "balloons",
+  revisionDisplay: requestedRevisionDisplay,
+  showInsertionBalloons = false,
   renderTrackedChangeCard,
   showComments,
   renderCommentCard,
@@ -40267,10 +40270,8 @@ export function DocxEditorViewer({
   const sourceEditor = React.useMemo(() => previewChanges
     ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges }
     : liveEditor, [previewChanges, preview.model, liveEditor]);
-  if (previewChanges) {
-    showTrackedChanges = true;
-    revisionDisplay = "inline";
-  }
+  if (previewChanges) showTrackedChanges = true;
+  const revisionDisplay = requestedRevisionDisplay ?? (previewChanges ? "inline" : "balloons");
   const featureCanonicalTableIdsRef = React.useRef(new Set<string>());
   const featureResizeSnapshotsRef = React.useRef(new Map<string, { address: number | string; signature: string; blockId?: string }>());
   React.useEffect(() => {
@@ -44015,7 +44016,7 @@ export function DocxEditorViewer({
 
     if (trackedChangesEnabled && revisionDisplay === "balloons") {
       editor.trackedChanges.forEach((change) => {
-        if (!trackedChangeUsesGutterBalloon(change)) {
+        if (!showInsertionBalloons && !trackedChangeUsesGutterBalloon(change)) {
           return;
         }
 
@@ -44056,6 +44057,7 @@ export function DocxEditorViewer({
     editor.comments,
     editor.trackedChanges,
     pageNodeSegmentsByPage,
+    showInsertionBalloons,
     trackedChangesEnabled,
     revisionDisplay,
   ]);

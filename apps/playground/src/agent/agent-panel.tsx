@@ -151,14 +151,6 @@ const UserRow = React.memo(function UserRow({
   );
 });
 
-function ClippyWorkingIcon(): React.ReactElement {
-  return (
-    <MarkerIcon className="flex h-5 w-7 justify-center">
-      <img alt="" className="size-5 object-contain" data-clippy-activity="working" src={clippyImage} />
-    </MarkerIcon>
-  );
-}
-
 const TOOL_ANIMATIONS = new Map<string, ClippyAnimation>([
   ["docx_read", "CheckingSomething"],
   ["docx_find", "Searching"],
@@ -361,7 +353,7 @@ function ToolRow({
               icon={summary.icon}
             />
           ) : summary.active ? (
-            <ClippyWorkingIcon />
+            <ClippySprite animation="Processing" />
           ) : (
             <MarkerIcon className="flex h-5 w-7 items-center justify-center">{summary.icon}</MarkerIcon>
           )}
@@ -600,7 +592,7 @@ const AssistantRow = React.memo(function AssistantRow({
 
         {waiting ? (
           <Marker className="text-[13px]">
-            {last ? <ClippyWorkingIcon /> : <ClippySprite animation="Thinking" />}
+            <ClippySprite animation={last ? "Processing" : "Thinking"} />
             <MarkerContent className="shimmer">
               {last ? "Working…" : "Thinking…"}
             </MarkerContent>

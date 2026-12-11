@@ -85,6 +85,8 @@ export default defineConfig({
       "@ai-sdk/google",
       "@ai-sdk/openai",
       "@anthropic-ai/sdk",
+      "clippyjs",
+      "clippyjs/agents/clippy",
       "openai",
       "openai/lib/responses/ResponseInputItems",
     ],

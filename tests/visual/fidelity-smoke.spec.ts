@@ -38,12 +38,12 @@ const DOCUMENT_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   </w:body>
 </w:document>`;
 
-function smokeDocx(): Buffer {
+function smokeDocx(documentXml = DOCUMENT_XML): Buffer {
   return Buffer.from(
     createZip([
       { name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
       { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
-      { name: "word/document.xml", content: DOCUMENT_XML },
+      { name: "word/document.xml", content: documentXml },
     ])
   );
 }
@@ -145,7 +145,7 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
 });
 
 test("plays original Clippy sprites in the empty state and during agent activity", async ({ page }) => {
-  const server = await startMockLlmServer({ chunkDelayMs: 20 });
+  const server = await startMockLlmServer({ chunkDelayMs: 75 });
   try {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.addInitScript(url => {
@@ -184,10 +184,12 @@ test("plays original Clippy sprites in the empty state and during agent activity
     await send('replace "page one" with "first page"');
     await expect(idle).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => [
-      sessionStorage.getItem("Thinking"), sessionStorage.getItem("CheckingSomething"), sessionStorage.getItem("Writing"),
+      sessionStorage.getItem("Thinking"), sessionStorage.getItem("CheckingSomething"),
+      sessionStorage.getItem("Processing"), sessionStorage.getItem("Writing"),
     ])).toEqual([
       expect.stringMatching(/^-\d+px -93px$/),
       expect.stringMatching(/^-\d+px -1488px$/),
+      expect.stringMatching(/^-\d+px -1023px$/),
       expect.stringMatching(/^-\d+px -1860px$/),
     ]);
     await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
@@ -206,6 +208,26 @@ test("plays original Clippy sprites in the empty state and during agent activity
   } finally {
     await server.close();
   }
+});
+
+test("shows an imported insertion in the revision margin", async ({ page }) => {
+  const added = "New first-page text";
+  const xml = DOCUMENT_XML.replace(
+    '<w:r><w:t>Fidelity smoke page one</w:t></w:r>',
+    `<w:ins w:id="1" w:author="Editor"><w:r><w:t>${added}</w:t></w:r></w:ins>`
+  );
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "insertion.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const canvas = page.getByTestId("docx-editor-viewer");
+  await expect(canvas.locator("[data-docx-paragraph-host]").filter({ hasText: added })).toBeVisible();
+  await page.getByRole("tab", { name: "Review", exact: true }).click();
+  await page.getByRole("switch", { name: /Show tracked changes/ }).click();
+  const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
+  await expect(balloons).toHaveCount(1);
+  await expect(balloons).toContainText(`Inserted: ${added}`);
 });
 
 for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
@@ -296,6 +318,15 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       const canvas = page.getByTestId("docx-editor-viewer");
       await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
       await expect(canvas.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+      await page.getByRole("tab", { name: "Review", exact: true }).click();
+      const showRevisions = page.getByRole("switch", { name: /Show tracked changes/ });
+      const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
+      await showRevisions.click();
+      await expect(balloons.filter({ hasText: "Inserted: first page" })).toBeVisible();
+      await expect(balloons.filter({ hasText: "Deleted: page one" })).toBeVisible();
+      await showRevisions.click();
+      await expect(balloons).toHaveCount(0);
+      await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
       const downloadEvent = page.waitForEvent("download");
       await page.getByRole("button", { name: "Download" }).click();
       const downloaded = await downloadEvent;
@@ -347,6 +378,11 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: replacement }).first()).toBeVisible();
       await expect(canvas.locator("[data-docx-revision-bar]:visible")).toHaveCount(0);
       await expect(review).toHaveCount(0);
+      await showRevisions.click();
+      await expect(balloons.filter({ hasText: `Inserted: ${replacement}` })).toBeVisible();
+      await expect(balloons.filter({ hasText: "Deleted: first page" })).toBeVisible();
+      await showRevisions.click();
+      await expect(balloons).toHaveCount(0);
       const revised = canvas.locator("[data-docx-paragraph-host]").filter({ hasText: "revised wording" }).first();
       await revised.click();
       await page.keyboard.press("End");

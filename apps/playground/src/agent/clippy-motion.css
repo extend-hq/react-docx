@@ -1,14 +1,3 @@
-@media (prefers-reduced-motion: no-preference) {
-  [data-clippy-activity="working"] {
-    transform-origin: 50% 83%;
-    animation: clippy-work 1.2s ease-in-out infinite;
-  }
-}
-
-@keyframes clippy-work {
-  50% { transform: translateY(-3px) scale(0.94, 1.05); }
-}
-
 [data-clippy-sprite] {
   position: absolute;
   inset: 0;

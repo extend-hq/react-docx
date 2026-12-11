@@ -28,7 +28,7 @@ export function ClippyToolIcon({ animation, active, justFinished, icon }: {
 }
 
 export function ClippySprite({ animation, large = false }: {
-  animation: ClippyAnimation | "Thinking" | "IdleEyeBrowRaise";
+  animation: ClippyAnimation | "Thinking" | "Processing" | "IdleEyeBrowRaise";
   large?: boolean;
 }): React.ReactElement {
   const host = React.useRef<HTMLSpanElement>(null);

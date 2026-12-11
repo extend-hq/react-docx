@@ -2020,7 +2020,7 @@ function PlaygroundApp(): React.JSX.Element {
   const agentRedlines = !showTrackedChanges &&
     agentRedlineDocument === editor.documentLoadNonce && editor.trackedChanges.length > 0;
   const visibleRedlines = showTrackedChanges || agentRedlines;
-  const visibleRevisionDisplay = agentRedlines ? "inline" : revisionDisplay;
+  const visibleRevisionDisplay = showTrackedChanges ? revisionDisplay : "inline";
   const seenAgentInsertions = React.useRef<Set<string> | undefined>(undefined);
   React.useLayoutEffect(() => {
     const seen = seenAgentInsertions.current;
@@ -3447,7 +3447,7 @@ function PlaygroundApp(): React.JSX.Element {
       <RibbonGroup className="gap-1">
         <RibbonToggle
           label="Show tracked changes"
-          checked={visibleRedlines}
+          checked={showTrackedChanges}
           onCheckedChange={checked => {
             setAgentRedlineDocument(undefined);
             setShowTrackedChanges(checked);
@@ -3460,7 +3460,7 @@ function PlaygroundApp(): React.JSX.Element {
         <Select
           items={REVISION_DISPLAY_ITEMS}
           value={visibleRevisionDisplay}
-          disabled={!visibleRedlines}
+          disabled={!showTrackedChanges}
           onValueChange={(value: string | null) => {
             if (value === "balloons" || value === "inline") {
               setAgentRedlineDocument(undefined);
@@ -3892,6 +3892,7 @@ function PlaygroundApp(): React.JSX.Element {
                 mode={isReadOnly ? "read-only" : "edit"}
                 showTrackedChanges={visibleRedlines}
                 revisionDisplay={visibleRevisionDisplay}
+                showInsertionBalloons
                 renderTrackedChangeCard={renderTrackedChangeCard}
                 showComments={showComments}
                 renderCommentCard={renderCommentCard}
