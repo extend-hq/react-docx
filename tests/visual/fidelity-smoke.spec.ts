@@ -64,6 +64,11 @@ test("changes playground skins without losing the editor, agent draft or zoom co
   const track = page.locator('footer [data-slot="slider-track"]');
   const readOnly = page.getByRole("switch", { name: /read only/i });
   const picker = page.getByRole("button", { name: /^Theme,/ });
+  const canvasBackground = () => page.locator("main > .bg-canvas").evaluate((element) => {
+    const style = getComputedStyle(element);
+    return [style.backgroundColor, style.backgroundImage];
+  });
+  const neutral = await canvasBackground();
   let edits = "";
   for (const [skin, label] of [
     ["glass", "Liquid Glass"], ["aqua", "Aqua"], ["terminal", "Terminal"],
@@ -72,6 +77,7 @@ test("changes playground skins without losing the editor, agent draft or zoom co
     await picker.click();
     await page.getByRole("menuitemradio", { name: label, exact: true }).click();
     await expect(page.locator("html")).toHaveAttribute("data-skin", skin);
+    if (skin === "glass" || skin === "aqua") expect(await canvasBackground()).toEqual(neutral);
     await expect(composer).toHaveValue("Keep this draft");
     await expect(readOnly).not.toBeChecked();
     await expect(page.locator("[data-clippy-sprite]")).toHaveCount(skin === "default" ? 1 : 0);
@@ -91,6 +97,41 @@ test("changes playground skins without losing the editor, agent draft or zoom co
   await page.setViewportSize({ width: 390, height: 844 });
   expect((await track.boundingBox())!.width).toBeGreaterThanOrEqual(100);
   await expect(page.getByRole("combobox", { name: "Zoom", exact: true })).toBeInViewport();
+});
+
+test("keeps glass popups inside the viewport and respects the motion preference", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/?skin=glass");
+  const orb = page.locator('header + [data-slot="tabs"] [data-agent-symbol="glass"] canvas');
+  const frame = () => orb.evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
+  const initial = await frame();
+  await expect.poll(async () => (await frame()) !== initial).toBe(true);
+  const picker = page.getByRole("button", { name: /^Theme,/ });
+  await expect(picker).toHaveAttribute("data-glass-host", "");
+  await expect(page.getByRole("link", { name: "Vanilla JS" })).toHaveCSS("font-size", "0px");
+  const overflow = () => page.evaluate(() => {
+    const root = document.documentElement;
+    return [root.scrollWidth - root.clientWidth, root.scrollHeight - root.clientHeight];
+  });
+  for (const trigger of [picker, page.getByRole("combobox", { name: "Zoom", exact: true })]) {
+    await trigger.click();
+    const popup = page.locator("[data-glass-popup][data-open]");
+    await expect(popup).toBeVisible();
+    await expect(popup.locator("..")).toHaveCSS("position", "fixed");
+    expect(await overflow()).toEqual([0, 0]);
+    await page.mouse.click(40, 570);
+    await expect(page.locator("[data-glass-popup]:visible")).toHaveCount(0);
+    expect(await overflow()).toEqual([0, 0]);
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const still = await frame();
+  await picker.click();
+  await expect(page.getByRole("menuitemradio")).toHaveCount(6);
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveAttribute("aria-expanded", "false");
+  expect((await frame()) === still).toBe(true);
 });
 
 test("keeps the full editor layout and applies glass menu choices to selected text", async ({ page }) => {

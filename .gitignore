@@ -58,7 +58,6 @@ packages/wasm/src/generated/docx_wasm_bg.wasm
 
 !docs/readme-assets/*.png
 !apps/playground/src/agent/clippy.webp
-!apps/playground/src/skins/golden-gate.webp
 
 # Local diagnostic artifacts
 *.trace/

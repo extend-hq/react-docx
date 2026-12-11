@@ -66,6 +66,7 @@ export function MenuPopup({
         anchor={anchor}
         className="z-50"
         data-slot="menu-positioner"
+        positionMethod={glass ? "fixed" : undefined}
         side={side}
         sideOffset={glass ? 8 : sideOffset}
       >

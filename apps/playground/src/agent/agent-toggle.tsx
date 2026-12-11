@@ -32,7 +32,7 @@ export const AgentToggle = React.memo(function AgentToggle({
       size="sm"
       variant="ghost"
     >
-      <AgentSymbol><img alt="" className="-mx-0.5 size-5 shrink-0 object-contain" src={clippyImage} /></AgentSymbol>
+      <AgentSymbol active={running}><img alt="" className="-mx-0.5 size-5 shrink-0 object-contain" src={clippyImage} /></AgentSymbol>
       {open ? "Close agent" : "Open agent"}
       {running && !open ? (
         <span

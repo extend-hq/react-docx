@@ -61,6 +61,7 @@ export function PopoverPopup({
         anchor={anchor}
         className="z-50 h-(--positioner-height) w-(--positioner-width) max-w-(--available-width) transition-[top,left,right,bottom,transform] data-instant:transition-none"
         data-slot="popover-positioner"
+        positionMethod={glass ? "fixed" : undefined}
         side={side}
         sideOffset={sideOffset}
       >

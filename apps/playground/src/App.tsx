@@ -97,7 +97,6 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { useTheme } from "next-themes";
 import { useSkin } from "./skins/skin";
 import { Glass } from "./skins/glass";
-import desktop from "./skins/golden-gate.webp";
 import { ThemeMenu } from "./skins/theme-menu";
 
 import type { AgentKeys } from "@/agent/settings";
@@ -3645,8 +3644,6 @@ function PlaygroundApp(): React.JSX.Element {
         className="hidden"
         onChange={(event) => void onInsertImage(event)}
       />
-
-      {skin === "glass" && <img data-desktop="" src={desktop} alt="" draggable={false} />}
 
       {/* Title bar */}
       <header className="flex h-11 shrink-0 items-center gap-3 px-3">

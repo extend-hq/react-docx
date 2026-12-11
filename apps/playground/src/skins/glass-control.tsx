@@ -1,12 +1,12 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { drawTrack, roundRect, scaleOptics } from "./liquid-glass/controls/glass/draw";
 import {
-  PRESS,
   pressedLens,
   saturate,
   sliderOptics,
   stepSpring,
 } from "./liquid-glass/controls/glass/physics";
+import { SPRINGS } from "./liquid-glass/engine";
 import { useGlassCanvas } from "./liquid-glass/controls/glass/useGlassCanvas";
 
 type Props = { kind: "switch" | "checkbox"; checked: boolean } | { kind: "slider"; fraction: number };
@@ -44,8 +44,9 @@ export default function GlassControl(props: Props) {
         return false;
       }
       const crossing = kind === "switch" && Math.abs(pos.x - target) > 0.08;
-      const move = stepSpring(pos, target, kind === "slider" ? 30 : 16, kind === "switch" ? 0.75 : 1, dt);
-      const swell = stepSpring(press, active || crossing ? 1 : 0, PRESS.omega, PRESS.zeta, dt);
+      const travel = kind === "slider" ? SPRINGS.drag : SPRINGS.slide;
+      const move = stepSpring(pos, target, travel.omega, travel.zeta, dt);
+      const swell = stepSpring(press, active || crossing ? 1 : 0, SPRINGS.press.omega, SPRINGS.press.zeta, dt);
       return move || swell;
     },
     draw(bg, _fg, tokens) {

@@ -1082,7 +1082,7 @@ export const AgentPanel = React.memo(function AgentPanel({
           </>
         ) : (
           <>
-            <AgentSymbol><img alt="" className="size-5 shrink-0 object-contain" src={clippyImage} /></AgentSymbol>
+            <AgentSymbol active={state.running}><img alt="" className="size-5 shrink-0 object-contain" src={clippyImage} /></AgentSymbol>
             <h2 className="font-semibold text-[13px]">Assistant</h2>
             <span className="min-w-0 truncate text-muted-foreground text-xs">
               {harnessInfo(settings.harness).label}

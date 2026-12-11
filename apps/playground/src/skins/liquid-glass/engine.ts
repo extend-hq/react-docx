@@ -508,11 +508,12 @@ export const LIGHT = {
   fade: 0.42,
 }
 
-/** Every spring the kit uses. Hover width/height bounce out of phase: the glass wobbles like a drop. */
+const response = (seconds: number, damping: number) => ({ omega: 2 * Math.PI / seconds, zeta: damping })
+
 export const SPRINGS = {
-  press: { omega: 16, zeta: 0.6 },
-  hoverX: { omega: 17, zeta: 0.42 },
-  hoverY: { omega: 12, zeta: 0.34 },
+  press: response(0.16, 0.82),
+  hoverX: response(0.2, 0.8),
+  hoverY: response(0.23, 0.85),
   /** A droplet separating from the body: slow, one small overshoot. */
   dropletOut: { omega: 5, zeta: 0.72 },
   /** The droplet melting back in (pointer leaves or presses). */
@@ -522,7 +523,7 @@ export const SPRINGS = {
   budOut: { omega: 10.8, zeta: 0.75 },
   budIn: { omega: 31.46, zeta: 1 },
   /** A lens sliding to the newly selected option. */
-  slide: { omega: 14, zeta: 0.75 },
+  slide: response(0.25, 0.85),
   /** A dragged lens following the finger. */
   drag: { omega: 40, zeta: 0.999 },
 } as const
@@ -666,11 +667,10 @@ export type GlassTempo = 'default' | 'quick'
 /** What `quick` plays the motions at. Popups: × their pace. Menu: its spring times (seconds). */
 export const QUICK = {
   /** The stretch (Select, Dropdown Menu): 2.12 × as fast opening (in place by 250 ms), 1.12 × closing (gone by 200 ms). */
-  stretch: { open: 2.12, close: 1.12 },
+  stretch: { open: 2.12, close: 1.12, itemsAt: 0.6, itemsGap: 0.01, itemsFade: 0.17 },
   /** The morph (Popover, Dropdown Menu `over`): the way down included, in place by 250 ms; back in by 200 ms. */
   morph: { open: 3.4, close: 2.08 },
-  /** The growing menu (Menu): MENU.open and MENU.close in place of Glass HQ's 0.42 and 0.32. */
-  menu: { open: 0.4, close: 0.27 },
+  menu: { open: 0.4, close: 0.22 },
 }
 let tempoNow: GlassTempo = 'default'
 const tempoListeners = new Set<() => void>()

@@ -45,7 +45,7 @@ export function ClippySprite({ animation, large = false }: SpriteProps): React.R
       className={`relative flex items-center justify-center ${large ? "h-11 w-14" : "h-5 w-7"}`}
       data-clippy-large={large || undefined}
     >
-      <AgentSymbol><SpritePlayer animation={animation} /></AgentSymbol>
+      <AgentSymbol active={animation !== "IdleEyeBrowRaise"}><SpritePlayer animation={animation} /></AgentSymbol>
     </MarkerIcon>
   );
 }

@@ -146,6 +146,7 @@ export function SelectPopup({
         anchor={anchor}
         className="z-50 select-none"
         data-slot="select-positioner"
+        positionMethod={glass ? "fixed" : undefined}
         side={side}
         sideOffset={glass ? 12 : sideOffset}
       >
