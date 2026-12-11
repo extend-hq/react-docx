@@ -226,7 +226,7 @@ The edits:
 - insertParagraphs {after | before, paragraphs}: add paragraphs next to a block, or at the end of the document when neither is given. A new paragraph is formatted like the block named in "after" or "before", as if the user had pressed Enter there: same style, list and indent. A heading, a short line set out as one in bold or larger type, or a table does not pass its look on: next to one, a new paragraph is formatted like the body text on its other side, or as normal text. With "heading" it gets that heading style. Give one entry per paragraph; a line break inside "text" stays inside that paragraph.
 - deleteBlock {block}: remove a paragraph or a whole table, with everything in it.
 - setParagraphStyle {block, heading?, align?, layout?}: set heading (1 to 9, 0 for body), alignment, spacing, indents, list or pagination. lineSpacing is a multiple, firstLinePt is negative for a hanging indent, list level starts at 0.
-- formatText {block, find?, occurrence?, style}: format quoted text, or the whole paragraph if find is omitted. Supply only the properties to change. False clears a flag.
+- formatText {block, find?, occurrence?, style}: format quoted text, or the whole paragraph if find is omitted. Supply only the properties to change. False clears a flag. Set highlight to "none" to clear text highlighting, including mixed colors.
 - insertTable {before? | after?, rows}: insert a table of text cells. Every row must have the same number of columns.
 - editTable {block, action, index, values?}: use the table id and a one-based position. Insert before that position or append at count + 1. Supply one string per new cell or omit values. Requires an unmerged rectangular table.
 - splitParagraph {block, find, occurrence?}: split immediately before the quoted text, preserving the two parts.
@@ -238,6 +238,7 @@ Use the paragraph id to edit text and formatting inside table cells. Leave locke
 const INSTRUCTIONS = `You can read and edit the Word document the user has open, with the docx_read, docx_find and docx_edit tools.
 
 - Read before you edit. Block ids and quoted text must come from a read or find result in this conversation: never guess them. On a long document, read the outline first, then the parts you need.
+- For formatting requests, use docx_read with formatting enabled to identify affected blocks and verify the applied changes.
 - Make the smallest edit that does the job. To change a few words, quote those words with replaceText instead of rewriting the paragraph: text you leave alone keeps its formatting and links.
 - Copy quoted text exactly as the document has it.
 - Send the edits you have ready in one docx_edit call. Each is applied or refused on its own, so read the result: it lists any that were refused, with the reason. Do not send again the ones that were applied.

@@ -29,6 +29,65 @@ async function edit(agent: DocxAgent, ...ops: unknown[]) {
 }
 
 describe("rich document operations", () => {
+  it.each(["apply", "propose"] as const)(
+    "keeps cleared highlights out of the current text during %s and after reopening",
+    async (edits) => {
+      const { doc, agent, reopen, xml } = await setup(
+        '<w:p><w:r><w:t>Plain</w:t></w:r><w:r><w:rPr><w:b/><w:highlight w:val="yellow"/></w:rPr><w:t>Title</w:t></w:r></w:p>' +
+        '<w:p><w:r><w:rPr><w:i/><w:highlight w:val="green"/></w:rPr><w:t>Body</w:t></w:r></w:p>',
+        { edits, trackChanges: true }
+      );
+      const highlights = (model: ReturnType<typeof doc.getModel>) =>
+        model.nodes.flatMap((node) => node.type === "paragraph"
+          ? node.children.map((child) => child.type === "text" && child.style?.highlight)
+          : []);
+      const source = doc.getModel();
+      await edit(agent, ...["body/0", "body/1"].map((block) => ({
+        op: "formatText", block, style: { highlight: "none" },
+      })));
+      const tracked = await reopen();
+      expect(highlights(tracked)).toEqual([undefined, undefined, undefined]);
+      expect(tracked.nodes[0]).toMatchObject({
+        children: [{ text: "Plain" }, { text: "Title", style: { bold: true } }],
+      });
+      expect(tracked.nodes[1]).toMatchObject({
+        children: [{ text: "Body", style: { italic: true } }],
+      });
+      const { revisions } = await extractDocumentReview(tracked);
+      expect(revisions.flatMap((r) => r.properties?.before
+        .filter((p) => p.name === "w:highlight").map((p) => p.attributes?.["w:val"]) ?? []
+      )).toEqual(["yellow", "green"]);
+      if (edits === "propose") {
+        expect(doc.getModel()).toBe(source);
+        expect(agent.getProposal()?.accept().ok).toBe(true);
+        expect(await xml()).not.toContain("<w:highlight");
+      }
+      expect(highlights(doc.getModel())).toEqual([undefined, undefined, undefined]);
+      expect(doc.undo()).toBe(true);
+      expect(highlights(doc.getModel())).toEqual([undefined, "yellow", "green"]);
+      expect(doc.redo()).toBe(true);
+      expect(highlights(await reopen())).toEqual([undefined, undefined, undefined]);
+    }
+  );
+
+  it("keeps adjacent and replacement colors when clearing part of a tracked run", async () => {
+    const { agent, reopen } = await setup(
+      '<w:p><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>abc</w:t></w:r></w:p>',
+      { trackChanges: true }
+    );
+    await edit(
+      agent,
+      { op: "formatText", block: "body/0", find: "b", style: { highlight: "none" } },
+      { op: "formatText", block: "body/0", find: "c", style: { highlight: "cyan" } }
+    );
+    const paragraph = (await reopen()).nodes[0]!;
+    expect(paragraph.type).toBe("paragraph");
+    if (paragraph.type !== "paragraph") return;
+    const expected = ["yellow", undefined, "cyan"];
+    expect(paragraph.children.map((r) => r.type === "text" && r.style?.highlight)).toEqual(expected);
+    expect(paragraph.sourceRunProvenance?.runs.map((r) => r.style?.highlight)).toEqual(expected);
+  });
+
   it("patches a quoted range across runs, preserving other properties and one undo step", async () => {
     const { agent, doc, reopen, xml } = await setup(
       "<w:p><w:r><w:t>start ab</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>cd end</w:t></w:r></w:p>"

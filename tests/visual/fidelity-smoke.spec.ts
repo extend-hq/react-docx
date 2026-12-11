@@ -217,6 +217,7 @@ test("glass leaves switches, popup choices, keyboard zoom and live edit review i
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const review = page.getByRole("region", { name: "Proposed edits" });
     await expect(review).toBeVisible({ timeout: 15000 });
+    await expect(review).toHaveCSS("overflow", "visible");
     await expect(page.locator("[data-clippy-sprite]")).toHaveCount(0);
     const second = review.getByRole("checkbox").nth(1);
     await expect(second.locator("canvas[data-glass-control=checkbox]")).toBeAttached();
@@ -229,6 +230,50 @@ test("glass leaves switches, popup choices, keyboard zoom and live edit review i
     await expect(review).toHaveCount(0);
     await expect(page.locator("[data-docx-paragraph-host]").first()).toContainText("Fidelity smoke first page");
     await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page two" }).first()).toBeVisible();
+  } finally {
+    await server.close();
+  }
+});
+
+test("clears visible highlights in tracked agent edits and restores them on undo", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "google-adk", provider: "google", trackChanges: true, baseURLs: { google: url + "/v1beta" },
+      }));
+    }, server.url);
+    const body = ["Title", "Body"].map(label =>
+      `<w:p><w:r><w:t>${label}</w:t></w:r><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>marked</w:t></w:r></w:p>`
+    ).join("");
+    await page.goto("/?skin=glass");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "review.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, body + "<w:sectPr>")),
+    });
+    const marks = page.locator("[data-docx-paragraph-host]").getByText("marked", { exact: true });
+    const colors = () => marks.evaluateAll(runs => runs.map(run => getComputedStyle(run).backgroundColor));
+    const yellow = ["rgb(255, 245, 157)", "rgb(255, 245, 157)"];
+    await expect.poll(colors).toEqual(yellow);
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("textbox", { name: "Message the assistant" })
+      .fill('clear highlights in "Title" and clear highlights in "Body"');
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const changes = page.locator('[data-slot="changes-card"]');
+    await expect(changes).toContainText("2 changes in the document");
+    await expect(changes).toHaveCSS("overflow", "visible");
+    await expect.poll(colors).toEqual(["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]);
+    await changes.getByRole("button", { name: "Undo" }).click();
+    await expect.poll(colors).toEqual(yellow);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = page.getByRole("switch", { name: /Track direct edits/ });
+    await settings.scrollIntoViewIfNeeded();
+    await expect.poll(() => settings.evaluate((control) => {
+      const panel = control.closest(".overflow-y-auto")!;
+      return panel.scrollWidth - panel.clientWidth;
+    })).toBe(0);
   } finally {
     await server.close();
   }

@@ -1216,6 +1216,7 @@ function parseInstruction(instruction) {
 function parseEdit(text) {
   let match;
   if ((match = /^bold\s+"([^"]+)"$/i.exec(text))) return { kind: "bold", anchor: match[1] };
+  if ((match = /^clear highlights in\s+"([^"]+)"$/i.exec(text))) return { kind: "clearHighlights", anchor: match[1] };
   if ((match = /^table\s+after\s+"([^"]+)"$/i.exec(text))) return { kind: "table", anchor: match[1] };
   if ((match = /^replace\s+"([^"]*)"\s+with\s+"([^"]*)"$/i.exec(text))) {
     return { kind: "replace", find: match[1], replace: match[2] };
@@ -1271,6 +1272,8 @@ function opFor(edit, blocks) {
   switch (edit.kind) {
     case "bold":
       return { op: "formatText", block: block.id, find: edit.anchor, style: { bold: true } };
+    case "clearHighlights":
+      return { op: "formatText", block: block.id, style: { highlight: "none" } };
     case "table":
       return { op: "insertTable", after: block.id, rows: [["A", "B"], ["C", "D"]] };
     case "replace":
@@ -1294,6 +1297,8 @@ function describeStep(step) {
     switch (edit.kind) {
       case "bold":
         return `made "${edit.anchor}" bold`;
+      case "clearHighlights":
+        return `cleared highlights in "${edit.anchor}"`;
       case "table":
         return `inserted a table after "${edit.anchor}"`;
       case "replace":

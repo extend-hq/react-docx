@@ -660,17 +660,17 @@ export const HANDED_ON = new WeakSet<Event>()
  * The kit's two tempos. `default`: every motion at the time it was made with. `quick`: the same
  * motions in less time, after Emil Kowalski's rules for interface motion: a list or a menu that opens
  * is in place within 2% by 250 ms and gone by 200 (closing a little faster than opening), a
- * disclosure by 300, a label that changes by 250. Only the time changes, never the shape. The page's tempo is `setGlassTempo`'s
+ * disclosure by 300, a label that changes by 250. The page's tempo is `setGlassTempo`'s
  * (it also marks <html data-glass-tempo>); a component's `tempo` prop overrides it for that one.
  */
 export type GlassTempo = 'default' | 'quick'
-/** What `quick` plays the motions at. Popups: × their pace. Menu: its spring times (seconds). */
+/** Quick menus and selects share the opening spring and the start of the content reveal. */
 export const QUICK = {
   /** The stretch (Select, Dropdown Menu): 2.12 × as fast opening (in place by 250 ms), 1.12 × closing (gone by 200 ms). */
   stretch: { open: 2.12, close: 1.12, itemsAt: 0.6, itemsGap: 0.01, itemsFade: 0.17 },
   /** The morph (Popover, Dropdown Menu `over`): the way down included, in place by 250 ms; back in by 200 ms. */
   morph: { open: 3.4, close: 2.08 },
-  menu: { open: 0.4, close: 0.22 },
+  menu: { contentTo: 0.98, close: 0.22 },
 }
 let tempoNow: GlassTempo = 'default'
 const tempoListeners = new Set<() => void>()

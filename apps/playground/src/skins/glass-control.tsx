@@ -12,6 +12,9 @@ import { useGlassCanvas } from "./liquid-glass/controls/glass/useGlassCanvas";
 type Props = { kind: "switch" | "checkbox"; checked: boolean } | { kind: "slider"; fraction: number };
 
 const accent = "#007aff";
+// The thumb travels slightly past the stop before settling at the end of the toggle.
+const toggle = { omega: 13.87, zeta: 0.72, duration: 0.29 };
+const travel = { switch: toggle, slider: SPRINGS.drag, checkbox: SPRINGS.slide };
 const sizes = {
   switch: { unit: 19 / 60, rest: { w: 81, h: 51 }, held: { w: 125, h: 79 } },
   slider: { unit: 7 / 32, rest: { w: 132, h: 68 }, held: { w: 245, h: 120 } },
@@ -24,8 +27,9 @@ export default function GlassControl(props: Props) {
   const { unit, rest, held } = sizes[kind];
   const target = props.kind === "slider" ? saturate(props.fraction) : Number(props.checked);
   const [length, setLength] = useState(0);
-  const motion = useRef({ pos: { x: target, v: 0 }, press: { x: 0, v: 0 } });
-  const width = length + 48;
+  const motion = useRef({ pos: { x: target, v: 0 }, press: { x: 0, v: 0 }, target, elapsed: 0 });
+  const side = kind === "switch" ? 16 : 24;
+  const width = length + 2 * side;
   const height = 84;
   const { canvasRef } = useGlassCanvas({
     width,
@@ -35,17 +39,28 @@ export default function GlassControl(props: Props) {
     step(dt, reduced) {
       const host = canvasRef.current?.parentElement;
       const active = host?.matches(":active, [data-dragging], :has([data-dragging])");
-      const { pos, press } = motion.current;
+      const state = motion.current;
+      const { pos, press } = state;
       if (reduced) {
+        state.target = target;
+        state.elapsed = toggle.duration;
         pos.x = target;
         pos.v = 0;
         press.x = active ? 1 : 0;
         press.v = 0;
         return false;
       }
-      const crossing = kind === "switch" && Math.abs(pos.x - target) > 0.08;
-      const travel = kind === "slider" ? SPRINGS.drag : SPRINGS.slide;
-      const move = stepSpring(pos, target, travel.omega, travel.zeta, dt);
+      const { omega, zeta } = travel[kind];
+      if (kind === "switch") {
+        state.elapsed = state.target === target ? state.elapsed + dt : dt;
+        state.target = target;
+        if (state.elapsed >= toggle.duration) {
+          pos.x = target;
+          pos.v = 0;
+        }
+      }
+      const move = stepSpring(pos, target, omega, zeta, dt);
+      const crossing = kind === "switch" && Math.abs(pos.x - target) > 0.4;
       const swell = stepSpring(press, active || crossing ? 1 : 0, SPRINGS.press.omega, SPRINGS.press.zeta, dt);
       return move || swell;
     },
@@ -62,7 +77,7 @@ export default function GlassControl(props: Props) {
         restRefraction: box ? optics.refraction * 0.55 : optics.restRefraction,
       });
       const inset = toggled ? 45 * unit : (rest.w * unit) / 2;
-      const cx = box ? 24 + length / 2 : 24 + inset + pos.x * Math.max(0, length - 2 * inset);
+      const cx = side + (box ? length / 2 : inset + pos.x * Math.max(0, length - 2 * inset));
       const cy = 24;
       if (box) {
         roundRect(bg, cx - 8, cy - 8, 16, 16, 4);
@@ -86,11 +101,11 @@ export default function GlassControl(props: Props) {
         lens.radius = lens.hy * 0.55;
       } else {
         drawTrack(bg, {
-          x: 24,
+          x: side,
           y: cy,
           length,
           height: toggled ? 19 : 7,
-          fillEnd: toggled ? 24 + length : cx,
+          fillEnd: toggled ? side + length : cx,
           track: tokens.track,
           accent,
           fillOpacity: toggled ? p : 1,
@@ -129,7 +144,7 @@ export default function GlassControl(props: Props) {
         height,
         position: "absolute",
         pointerEvents: "none",
-        left: -24,
+        left: -side,
         top: "calc(50% - 24px)",
       }}
     />

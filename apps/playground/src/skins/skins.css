@@ -505,10 +505,14 @@ html[data-skin="glass"] {
     color: #0059bf;
   }
   & [data-slot="switch"] {
+    --toggle-motion: 290ms linear(0, 0.012, 0.037, 0.075, 0.121, 0.174, 0.232, 0.292,
+        0.354, 0.416, 0.476, 0.534, 0.591, 0.644, 0.694, 0.74, 0.782, 0.821, 0.856,
+        0.887, 0.914, 0.938, 0.959, 0.977, 0.993, 1.005, 1.016, 1.024, 1.03, 1);
     box-shadow: inset 0 1px 2px #0e193c14;
     width: 43px;
     height: 19px;
     padding: 2px;
+    transition: background-color var(--toggle-motion);
   }
   & [data-slot="switch-thumb"],
   & [data-slot="slider-thumb"] {
@@ -518,8 +522,18 @@ html[data-skin="glass"] {
   & [data-slot="switch"][data-checked] {
     background: #007aff;
   }
+  & [data-slot="switch-thumb"] {
+    width: 25px;
+    transition: translate var(--toggle-motion), scale 100ms;
+  }
   & [data-slot="switch-thumb"][data-checked] {
-    translate: 24px 0;
+    translate: 14px 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    & [data-slot="switch"],
+    & [data-slot="switch-thumb"] {
+      transition: none;
+    }
   }
   & main > aside {
     background: rgb(255 255 255 / 76%);
@@ -540,6 +554,35 @@ html[data-skin="glass"] {
   & main > aside form {
     padding: 5px 12px 12px;
   }
+  & [data-slot="message-scroller-item"] {
+    overflow-clip-margin: 14px;
+  }
+  @supports not (overflow-clip-margin: 14px) {
+    & [data-slot="message-scroller-item"] {
+      content-visibility: visible;
+    }
+  }
+  & [data-slot="changes-card"] {
+    overflow: visible;
+    border-radius: 15px;
+  }
+  & [data-slot="changes-card"] > div:first-child {
+    border-radius: 15px 15px 0 0;
+    padding-inline-end: 8px;
+  }
+  & [data-slot="changes-card"] > ul {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding: 6px;
+  }
+  & [data-slot="changes-card"] li button {
+    padding-inline: 5px;
+    border-radius: 8px;
+  }
+  & [data-slot="changes-card"] > button {
+    border-radius: 0 0 15px 15px;
+  }
   & [data-slot="bubble"][data-align="end"] [data-slot="bubble-content"] {
     background: #0779ee;
     color: #fff;
@@ -549,6 +592,7 @@ html[data-skin="glass"] {
     line-height: 1.5;
   }
   & [data-slot="message-content"] > section {
+    overflow: visible;
     background: #ffffffbf;
     border: 0;
     box-shadow: 0 1px 3px #1f23261c, 0 0 0 0.5px #15181914;

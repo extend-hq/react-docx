@@ -582,8 +582,8 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
     syncOrientation()
     const mo = new MutationObserver(() => syncOrientation())
     mo.observe(root, { attributes: true, attributeFilter: ['aria-orientation', 'data-orientation'] })
-    const io = new IntersectionObserver(([entry]) => {
-      view.visible = entry.isIntersecting
+    const io = new IntersectionObserver((entries) => {
+      view.visible = entries[entries.length - 1].isIntersecting
     })
     io.observe(root)
     const ro = new ResizeObserver(() => {

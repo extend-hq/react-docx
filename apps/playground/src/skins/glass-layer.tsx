@@ -19,6 +19,7 @@ export default function Layer(props: Props) {
         trigger={button ? "button,a,[role=button],[role=combobox]" : undefined}
         tint={button ? 0.7 : kind === "tools" ? 0.74 : 0.88}
         blur={button ? 5 : kind === "popup" ? 22 : 10}
+        restHeight={kind === "composer" ? 28 : undefined}
         except="[data-docx-editor-root], input, textarea, [contenteditable], [data-slot=message-scroller-content], [data-mac-surface], :has(> [data-mac-surface])"
       />
     </span>

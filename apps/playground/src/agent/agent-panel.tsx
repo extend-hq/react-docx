@@ -451,7 +451,7 @@ function ChangesCard({
   const inert = message.reverted || message.detached;
   const shown = expanded ? changes : changes.slice(0, SHOWN_CHANGES);
   return (
-    <div className="overflow-hidden rounded-lg border bg-background shadow-xs/5">
+    <div data-slot="changes-card" className="overflow-hidden rounded-lg border bg-background shadow-xs/5">
       <div className="flex h-8 items-center gap-2 border-b bg-muted/40 ps-2.5 pe-1">
         <span className="font-medium text-xs">
           {message.reverted
