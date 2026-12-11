@@ -2082,3 +2082,5 @@ export function parseParagraphsFromClipboard(
     return undefined;
   }
 }
+
+export { scanBalancedXml, decodeXmlText, escapeXmlText, type XmlElementRange } from "./xml";

@@ -1,3 +1,4 @@
+import { createDocxAgentRevisions, type DocxRevisionAuthor } from "./revisions";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import { applyDocxOps, type DocxApplyOpsResult } from "./apply";
 import { findDocxBlock, indexDocxBlocks } from "./blocks";
@@ -22,6 +23,8 @@ import type {
 } from "./types";
 
 export interface DocxSessionOptions extends DocxLossPolicy {
+  /** Record direct edits as native Word revisions with optional reviewer metadata. Defaults to false. */
+  trackChanges?: boolean | DocxRevisionAuthor;
   /** Refuse every edit made through this session, whatever the store allows. */
   readOnly?: boolean;
 }
@@ -67,6 +70,9 @@ export function createDocxSession(
 ): DocxAgentSession {
   // What an edit made here touched is known exactly, so it is remembered
   // against the model the edit produced. Any other change is compared.
+  const revisions = store.agentRevisions ?? createDocxAgentRevisions();
+  const author = typeof options.trackChanges === "object" ? options.trackChanges : {};
+  const workingCopy = (model: DocModel) => options.trackChanges ? revisions.workingCopy(model, author) : model;
   const ownTouched = new WeakMap<DocModel, DocxBlockId[]>();
   const listeners = new Set<(event: DocxChangeEvent) => void>();
   let stopListening: (() => void) | undefined;
@@ -185,7 +191,7 @@ export function createDocxSession(
 
   return {
     ...(options.allowLoss === undefined ? {} : { allowLoss: options.allowLoss }),
-    getModel: () => store.getModel(),
+    getModel: () => workingCopy(store.getModel()),
     getRevision: () => store.getRevision(),
 
     apply(ops: DocxOp[], applyOptions: DocxApplyOptions = {}): DocxApplyResult {
@@ -196,7 +202,8 @@ export function createDocxSession(
       const run: { outcome?: DocxApplyOpsResult } = {};
       store.commit(
         (model) => {
-          const outcome = applyDocxOps(model, ops, {
+          const clean = workingCopy(model);
+          const outcome = applyDocxOps(clean, ops, {
             ...(options.allowLoss === undefined
               ? {}
               : { allowLoss: options.allowLoss }),
@@ -205,8 +212,13 @@ export function createDocxSession(
               : { onRefusal: applyOptions.onRefusal }),
           });
           run.outcome = outcome;
-          if (!outcome.ok || outcome.model === model) {
+          if (!outcome.ok || outcome.model === clean) {
             return undefined;
+          }
+          if (options.trackChanges) {
+            const marked = revisions.record(model, outcome.model, author);
+            ownTouched.set(marked, outcome.touched);
+            return marked;
           }
           ownTouched.set(outcome.model, outcome.touched);
           return outcome.model;

@@ -20,7 +20,10 @@
   },
   "dependencies": {
     "@extend-ai/react-docx-doc-model": "workspace:*",
-    "@extend-ai/react-docx-editor-ops": "workspace:*"
+    "@extend-ai/react-docx-editor-ops": "workspace:*",
+    "@extend-ai/react-docx-ooxml-core": "workspace:*",
+    "@extend-ai/react-docx-wasm": "workspace:*",
+    "diff": "8.0.3"
   },
   "scripts": {
     "build": "tsup src/index.ts --format esm,cjs --dts --sourcemap --clean",

@@ -9,6 +9,6 @@ export async function openDocxAgentDocument(bytes: ArrayBuffer | Uint8Array): Pr
   DocxDocumentStore & { getDocxBytes(): Promise<ArrayBuffer> }
 > {
   const { model, package: originalPackage } = await buildDocModelFromBytes(bytes);
-  const store = createDocxMemoryStore(model);
-  return { ...store, getDocxBytes: () => serializeDocx(store.getModel(), originalPackage) };
+  const store = createDocxMemoryStore(model, { getPackage: () => originalPackage, serialize: value => serializeDocx(value, originalPackage) });
+  return { ...store, getDocxBytes: store.getDocxBytes! };
 }

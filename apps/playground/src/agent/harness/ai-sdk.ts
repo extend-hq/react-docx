@@ -51,6 +51,7 @@ import {
   CUT_OFF,
   ReasoningEvents,
   STOPPED_FIRST,
+  showsThoughts,
   ToolCallEvents,
   TurnUsage,
   abortError,
@@ -395,15 +396,6 @@ function providerOptionsFor(
     default:
       return {};
   }
-}
-
-/**
- * Whether a Gemini model can be asked for summaries of its thinking. The
- * provider package passes the setting on without checking, and the models
- * from before thinking reject it.
- */
-function showsThoughts(model: string): boolean {
-  return /^gemini-/.test(model) && !/^gemini-(?:1\.|2\.0)/.test(model);
 }
 
 /**

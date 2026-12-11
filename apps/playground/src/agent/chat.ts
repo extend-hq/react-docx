@@ -10,6 +10,7 @@ import {
   type DocxBlockId,
   type DocxBlockIndex,
   type DocxDocumentStore,
+  type DocxProposal,
 } from "@extend-ai/react-docx/agent";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import {
@@ -97,6 +98,8 @@ export interface ChatAssistantMessage {
   usage?: { inputTokens: number; outputTokens: number };
   /** What the turn came to in the document, block by block. */
   changes: ChatChange[];
+  proposal?: DocxProposal;
+  proposalDecision?: string;
   /** The user took this turn's changes out again. */
   reverted: boolean;
   /**
@@ -134,6 +137,8 @@ export interface AgentTurnOptions {
   readOnly: boolean;
   /** Show added paragraphs in the document while they are being written. */
   streamEdits: boolean;
+  proposeEdits?: boolean;
+  trackChanges?: boolean;
 }
 
 export interface AgentChat {
@@ -208,7 +213,8 @@ export function editedBlocks(part: ChatPart): DocxBlockId[] | undefined {
     part.type !== "tool" ||
     part.name !== EDIT_TOOL ||
     part.state !== "done" ||
-    !part.result
+    !part.result ||
+    part.result.structuredContent?.proposed === true
   ) {
     return undefined;
   }
@@ -344,6 +350,36 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     );
   };
 
+  const pending = new Map<DocxProposal, () => void>();
+  let decisions: string[] = [];
+  const clearProposals = () => {
+    for (const [proposal, unsubscribe] of pending) {
+      unsubscribe();
+      proposal.discard();
+    }
+    pending.clear();
+    decisions = [];
+  };
+
+  const watchProposal = (proposal: DocxProposal, messageId: string) => {
+    const unsubscribe = proposal.subscribe(() => {
+      const { status, edits, acceptedIndices } = proposal.getSnapshot();
+      if (status === "open") return;
+      unsubscribe();
+      pending.delete(proposal);
+      const total = edits.length;
+      const count = acceptedIndices.length;
+      const quantity = total === 1 ? "edit" : `${total} edits`;
+      const label = count > 0 && count < total
+        ? `Accepted ${count} of ${total} edits`
+        : `${status === "discarded" ? "Rejected" : "Accepted"} ${quantity}`;
+      decisions.push(`${label}. Re-read the current document before relying on earlier proposed text.`);
+      replace(messageId, current => ({ ...current, proposal: undefined, proposalDecision: label }));
+      publish();
+    });
+    pending.set(proposal, unsubscribe);
+  };
+
   const applyEvent = (
     message: ChatAssistantMessage,
     event: AgentTurnEvent
@@ -457,7 +493,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
             state: event.result.isError ? "failed" : "done",
           }),
           changes:
-            tool.name === EDIT_TOOL
+            tool.name === EDIT_TOOL && event.result.structuredContent?.proposed !== true
               ? mergeChanges(
                   message.changes,
                   changesIn(event.result),
@@ -489,13 +525,14 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     conversation?.value.reset();
     conversation = undefined;
     bases.clear();
+    clearProposals();
     if (messages.length === 0) {
       return;
     }
     messages = [
       ...messages.map((message) =>
         message.role === "assistant" && !message.detached
-          ? { ...message, detached: true }
+          ? { ...message, proposal: undefined, detached: true }
           : message
       ),
       {
@@ -545,6 +582,8 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         turnId,
         readOnly: turn.readOnly,
         streaming: turn.streamEdits,
+        trackChanges: turn.trackChanges,
+        edits: turn.proposeEdits ? "propose" : "apply",
         signal: controller.signal,
         onStreamText: addition => { for (const listener of streamListeners) listener(addition); },
       });
@@ -552,12 +591,11 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       // What the user is looking at goes in front of what they typed, in a
       // tag of its own so that the model can tell the two apart.
       const note = kit.getContext();
-      const context =
-        note === undefined
-          ? undefined
-          : `<document_context>\n${note}\n</document_context>`;
+      const contextText = [...decisions, note].filter(Boolean).join("\n");
+      decisions = [];
+      const context = contextText ? `<document_context>\n${contextText}\n</document_context>` : undefined;
       const stopFollowing = live?.subscribe(publishSoon);
-      bases.set(turnId, store.getModel());
+      if (!turn.proposeEdits) bases.set(turnId, store.getModel());
       running = { controller, getWriting: () => live?.getWriting() ?? [] };
 
       // A conversation is kept in its harness's own format, and a provider
@@ -613,11 +651,17 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         if (running?.controller === controller) {
           running = undefined;
         }
+        const proposal = kit.getProposal();
         if (mine !== generation) {
+          proposal?.discard();
           return;
         }
+        const attached = messages.some(m => m.id === messageId && m.role === "assistant" && !m.detached);
+        if (proposal && attached) watchProposal(proposal, messageId);
+        else proposal?.discard();
         replace(messageId, (message) => ({
           ...message,
+          ...(proposal && attached ? { proposal } : {}),
           parts: settled(message),
           ...update(message),
         }));
@@ -683,6 +727,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       conversation?.value.reset();
       conversation = undefined;
       bases.clear();
+      clearProposals();
       messages = [];
       publish();
     },
@@ -725,6 +770,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       generation += 1;
       running?.controller.abort();
       running = undefined;
+      clearProposals();
       stopListening();
       if (notifyTimer !== undefined) {
         clearTimeout(notifyTimer);

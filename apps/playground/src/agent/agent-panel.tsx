@@ -68,6 +68,7 @@ import type {
 } from "./chat";
 import { createEditFollower } from "./follow";
 import type { LiveEditWriting } from "@extend-ai/react-docx/agent";
+import { ProposalCard } from "./proposal-card";
 import { Markdown } from "./markdown";
 import {
   PROVIDERS,
@@ -268,7 +269,7 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
           : 0;
       const label =
         touched > 0
-          ? `Edited ${plural(touched, "block")}${
+          ? `${structured?.proposed ? "Proposed edits to" : "Edited"} ${plural(touched, "block")}${
               refused > 0 ? ` · ${refused} refused` : ""
             }`
           : refused > 0
@@ -511,12 +512,14 @@ const AssistantRow = React.memo(function AssistantRow({
   writing,
   onReveal,
   onRevert,
+  readOnly,
   onOpenSettings,
 }: {
   message: ChatAssistantMessage;
   writing: readonly LiveEditWriting[];
   onReveal(block: DocxBlockId): void;
   onRevert(messageId: string): void;
+  readOnly: boolean;
   onOpenSettings(): void;
 }): React.ReactElement {
   const working = message.status === "working";
@@ -567,6 +570,8 @@ const AssistantRow = React.memo(function AssistantRow({
           </Marker>
         ) : null}
 
+        {message.proposal && !message.detached && <ProposalCard proposal={message.proposal} readOnly={readOnly} />}
+        {message.proposalDecision && <p className="text-xs text-muted-foreground" role="status">{message.proposalDecision}</p>}
         <ChangesCard message={message} onReveal={onReveal} onRevert={onRevert} />
 
         {message.status === "failed" && message.error ? (
@@ -630,6 +635,7 @@ function Transcript({
   writing,
   onReveal,
   onRevert,
+  readOnly,
   onOpenSettings,
 }: {
   messages: readonly ChatMessage[];
@@ -637,6 +643,7 @@ function Transcript({
   writing: readonly LiveEditWriting[];
   onReveal(block: DocxBlockId): void;
   onRevert(messageId: string): void;
+  readOnly: boolean;
   onOpenSettings(): void;
 }): React.ReactElement {
   const lastId = messages[messages.length - 1]?.id;
@@ -667,6 +674,7 @@ function Transcript({
                     onOpenSettings={onOpenSettings}
                     onReveal={onReveal}
                     onRevert={onRevert}
+                    readOnly={readOnly}
                     // Only the turn under way has anything being written.
                     writing={message.id === lastId ? writing : NO_WRITING}
                   />
@@ -766,6 +774,8 @@ function Composer({
   running,
   ready,
   readOnly,
+  proposeEdits,
+  onProposeEditsChange,
   modelName,
   onSend,
   onStop,
@@ -775,6 +785,8 @@ function Composer({
   running: boolean;
   ready: boolean;
   readOnly: boolean;
+  proposeEdits: boolean;
+  onProposeEditsChange(value: boolean): void;
   modelName: string;
   onSend(prompt: string): boolean;
   onStop(): void;
@@ -848,6 +860,20 @@ function Composer({
             <HugeiconsIcon icon={SlidersHorizontalIcon} aria-hidden="true" className="size-3.5! shrink-0" />
             <span className="truncate">{ready ? modelName : "Set up a model"}</span>
           </button>
+          {!readOnly && (
+            <button
+              aria-label="Propose edits"
+              aria-pressed={proposeEdits}
+              className={cn("flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
+                proposeEdits ? "bg-brand/10 text-brand" : "text-muted-foreground")}
+              onClick={() => onProposeEditsChange(!proposeEdits)}
+              title="Review suggested changes before applying them"
+              type="button"
+            >
+              <HugeiconsIcon icon={PencilEdit02Icon} aria-hidden="true" className="size-3.5!" />
+              Propose edits
+            </button>
+          )}
           {selection ? (
             <span
               className="flex h-6 min-w-0 items-center gap-1 rounded-md bg-brand/8 px-1.5 text-foreground/80 text-xs dark:bg-brand/16"
@@ -908,6 +934,7 @@ function HeaderButton({
 }
 
 export interface AgentPanelProps {
+  onShowRedlines(): void;
   keys: AgentKeys;
   onKeyChange(provider: AgentProviderId, key: string): void;
   /** The editor's document, as the assistant's tools reach it. */
@@ -928,6 +955,7 @@ export const AgentPanel = React.memo(function AgentPanel({
   onKeyChange,
   store,
   viewerRootRef,
+  onShowRedlines,
   readOnly,
   onClose,
 }: AgentPanelProps): React.ReactElement {
@@ -969,9 +997,12 @@ export const AgentPanel = React.memo(function AgentPanel({
       setView("settings");
       return false;
     }
+    if (!readOnly && !settings.proposeEdits && settings.trackChanges) onShowRedlines();
     void chat.send(prompt, config, {
       readOnly,
       streamEdits: settings.streamEdits,
+      proposeEdits: settings.proposeEdits,
+      trackChanges: settings.trackChanges,
     });
     return true;
   };
@@ -999,7 +1030,7 @@ export const AgentPanel = React.memo(function AgentPanel({
   return (
     <aside
       aria-label="Assistant"
-      className="flex min-h-0 w-[400px] max-w-[45vw] shrink-0 flex-col overflow-hidden border-s bg-background"
+      className="flex min-h-0 w-[400px] max-w-[45vw] shrink-0 flex-col overflow-hidden border-s bg-background max-sm:absolute max-sm:inset-y-0 max-sm:end-0 max-sm:z-20 max-sm:w-full max-sm:max-w-full"
     >
       <div className="flex h-10 shrink-0 items-center gap-1.5 border-b ps-3 pe-1.5">
         {view === "settings" ? (
@@ -1069,6 +1100,7 @@ export const AgentPanel = React.memo(function AgentPanel({
                 onOpenSettings={openSettings}
                 onReveal={reveal}
                 onRevert={revert}
+                readOnly={readOnly}
                 running={state.running}
                 writing={state.writing}
               />
@@ -1080,6 +1112,8 @@ export const AgentPanel = React.memo(function AgentPanel({
             onOpenSettings={openSettings}
             onSend={send}
             onStop={() => chat.stop()}
+            proposeEdits={settings.proposeEdits}
+            onProposeEditsChange={proposeEdits => changeSettings({ ...settings, proposeEdits })}
             readOnly={readOnly}
             ready={ready}
             running={state.running}

@@ -181,6 +181,40 @@ describe("backend agent extension", () => {
     expect(document.undo()).toBe(false);
   });
 
+  it("asks for a fresh review when the paragraph being rewritten has changed", async () => {
+    const document = await open();
+    const block = document.getModel().nodes[0]!.blockId!;
+    const agent = createDocxAgent(document, { edits: "propose" });
+    await agent.callTool("docx_edit", { ops: [{ op: "setText", block, text: "Suggested" }] });
+    const proposal = agent.getProposal()!;
+    await createDocxAgent(document).callTool("docx_edit", { ops: [{ op: "setText", block, text: "Newer wording" }] });
+    expect(proposal.accept({ matchReview: true }).ok).toBe(false);
+    expect(bodyTexts(document.getModel())).toEqual(["Newer wording"]);
+    expect(proposal.getSnapshot()).toMatchObject({ status: "open", edits: [{ before: "Newer wording", after: "Suggested" }] });
+    expect(proposal.accept({ matchReview: true }).ok).toBe(true);
+    expect(document.undo()).toBe(true);
+    expect(bodyTexts(document.getModel())).toEqual(["Newer wording"]);
+  });
+
+  it("keeps dependent edits pending when their prerequisite is unchecked", async () => {
+    const document = await open();
+    const agent = createDocxAgent(document, { edits: "propose" });
+    const block = document.getModel().nodes[0]!.blockId!;
+    await agent.callTool("docx_edit", { ops: [
+      { op: "setText", block, text: "Intermediate" },
+      { op: "setText", block, text: "Final" },
+    ] });
+    const proposal = agent.getProposal()!;
+    proposal.setSelected(0, false);
+    expect(proposal.getSnapshot().edits.map(item => item.before)).toEqual(["Original", "Intermediate"]);
+    expect(proposal.accept({ only: proposal.getSnapshot().selected, matchReview: true }).ok).toBe(false);
+    expect(document.canUndo()).toBe(false);
+    proposal.setSelected(0, true);
+    expect(proposal.accept({ only: proposal.getSnapshot().selected, matchReview: true }).ok).toBe(true);
+    expect(proposal.getSnapshot().acceptedIndices).toEqual([0, 1]);
+    expect(bodyTexts(document.getModel())).toEqual(["Final"]);
+  });
+
   it("supports proposal and read-only turns", async () => {
     const document = await open();
     const readonly = createDocxAgent(document, { readOnly: true, streaming: true });

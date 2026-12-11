@@ -129,6 +129,46 @@ Use `onStreamText` for transient visual feedback. Each callback identifies the b
 
 To use the same tools with a live viewer, pass `getDocxEditorStore(editor)` from the main entry point to `createDocxAgent`. Its `getContext()` provides the current selection and visible blocks. Set `edits: "propose"` to review edits through `getProposal()`, or `edits: "off"` for a read-only tool list.
 
+### Reviewing proposed edits
+
+Create the agent with `edits: "propose"` and pass its `onProposal` callback a React state setter. Render `DocxProposalReview` from `@extend-ai/react-docx` once the turn finishes. Its default controls show the proposed changes and let the user accept all, accept a selection, or reject all. Accepting a selection applies it in one undo step and discards the unchecked edits.
+
+Use `renderReview` to provide your own design-system components. The callback receives the edit descriptions, before and after values, selection, status, errors, and decision handlers. For example, an app that reviews a turn as a whole can render:
+
+```tsx
+<DocxProposalReview
+  proposal={proposal}
+  renderReview={({ edits, status, canAccept, accept, reject, error }) => {
+    if (status !== "open") return <span>{status}</span>;
+    return (
+      <section aria-label="Proposed edits">
+        {edits.map((edit, i) => (
+          <p key={i}>{edit.label} <del>{edit.before}</del> <ins>{edit.after}</ins></p>
+        ))}
+        {error && <p role="alert">{error}</p>}
+        <Button onClick={reject}>Reject</Button>
+        <Button disabled={!canAccept} onClick={accept}>Accept</Button>
+      </section>
+    );
+  }}
+/>
+```
+
+Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can read `proposal.getSnapshot()`, subscribe to changes with `proposal.subscribe(listener)`, and use `proposal.accept({ only: indices, matchReview: true })` or `proposal.discard()`. The viewer shows open proposals as inline redlines. Downloading the document with a proposal open saves every pending edit as a native Word tracked change. The checkboxes control which edits **Accept selected** applies. Accepting finalizes the selected edits, and rejecting removes the proposal from the document and future downloads.
+
+Direct edits write ordinary content by default. Pass `trackChanges: true` to record direct edits as native Word revisions, or supply reviewer metadata:
+
+```ts
+const agent = createDocxAgent(store, {
+  edits: "apply",
+  trackChanges: { author: "Assistant" },
+});
+```
+
+An optional ISO timestamp can be supplied as `date`. To display these direct edits inline, set `showTrackedChanges` and `revisionDisplay="inline"` on `DocxEditorViewer`. Native redlines appear when an edit tool call completes. The same options work with any harness using the document tools. Both the editor download and `getDocxBytes()` on a document opened with `openDocxAgentDocument` include pending revisions. If proposals conflict, resolve them in the review controls before downloading.
+
+For a custom document store, attach `createDocxAgentRevisions(() => originalPackage)` as `store.agentRevisions` and serialize `store.agentRevisions.project(store.getModel())` when saving. Built-in stores handle this automatically. When creating proposals directly with the lower-level primitives, register each open proposal with `store.agentRevisions.stage(proposal)` to include it in the viewer and exports.
+
 ## Supported formats
 
 The parser decides the format from the file's bytes, not its name. The file name is only checked against the extensions below when a file is opened through `editor.importDocxFile` or dropped on the viewer.

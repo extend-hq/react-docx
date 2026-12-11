@@ -45,6 +45,20 @@ export const HARNESSES: readonly HarnessInfo[] = [
       "OpenAI's own SDK: the Responses API, or Chat Completions for compatible servers.",
     providers: ["openai"],
   },
+  {
+    id: "langchain",
+    label: "LangChain",
+    packageName: "langchain",
+    description: "A LangGraph-backed agent running the document tools with OpenAI.",
+    providers: ["openai"],
+  },
+  {
+    id: "google-adk",
+    label: "Google ADK",
+    packageName: "@google/adk",
+    description: "Google’s agent runner with Gemini and an in-memory session.",
+    providers: ["google"],
+  },
 ];
 
 export interface ModelInfo {
@@ -121,6 +135,8 @@ export interface AgentSettings {
   openaiApi: "auto" | AgentOpenAIApi;
   /** Show paragraphs in the document while the assistant is writing them. */
   streamEdits: boolean;
+  proposeEdits: boolean;
+  trackChanges: boolean;
   /**
    * Scroll the document to each change as the assistant makes it. Off by
    * default: the page then only moves when the user moves it.
@@ -139,6 +155,8 @@ export const DEFAULT_SETTINGS: AgentSettings = {
   baseURLs: { anthropic: "", openai: "", google: "" },
   openaiApi: "auto",
   streamEdits: true,
+  proposeEdits: false,
+  trackChanges: false,
   followEdits: false,
 };
 
@@ -213,6 +231,8 @@ export function loadSettings(): AgentSettings {
         ? stored.openaiApi
         : "auto",
     streamEdits: stored.streamEdits !== false,
+    proposeEdits: stored.proposeEdits === true,
+    trackChanges: stored.trackChanges === true,
     followEdits: stored.followEdits === true,
   });
 }

@@ -315,6 +315,12 @@ export function AgentSettingsView({
         <section className="flex flex-col gap-4">
           <h3 className="font-medium text-[13px]">Editing</h3>
           <SwitchRow
+            checked={settings.trackChanges}
+            label="Track direct edits in Word"
+            hint="Save direct edits as revisions you can accept or reject in Word."
+            onCheckedChange={checked => change({ trackChanges: checked })}
+          />
+          <SwitchRow
             checked={settings.streamEdits}
             hint="New paragraphs and replacement text appear progressively in the document as edits arrive."
             label="Show edits while they are written"

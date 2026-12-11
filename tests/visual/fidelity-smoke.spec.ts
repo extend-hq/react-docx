@@ -1,4 +1,6 @@
 import path from "node:path";
+import { readFile } from "node:fs/promises";
+import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
 import { fileURLToPath } from "node:url";
 
 import { expect, test, type Locator } from "@playwright/test";
@@ -141,6 +143,75 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
     await server.close();
   }
 });
+
+for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
+  test(`reviews proposed edits and tracks direct edits with ${harness}`, async ({ page }) => {
+    const server = await startMockLlmServer({ chunkDelayMs: 0 });
+    try {
+      await page.addInitScript(({ url, harness }) => {
+        localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+          harness, provider: harness === "anthropic-sdk" ? "anthropic" : harness === "google-adk" ? "google" : "openai",
+          openaiApi: "responses", baseURLs: { openai: url + "/v1", anthropic: url, google: url + "/v1beta" },
+        }));
+      }, { url: server.url, harness });
+      await page.goto("/");
+      await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+        name: "review.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: smokeDocx(),
+      });
+      const paragraph = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page one" }).first();
+      await expect(paragraph).toBeVisible();
+      await page.getByRole("button", { name: "Open agent" }).click();
+      const mode = page.getByRole("button", { name: "Propose edits" });
+      await mode.click();
+      await expect(mode).toHaveAttribute("aria-pressed", "true");
+      const composer = page.getByRole("textbox", { name: "Message the assistant" });
+      const review = page.getByRole("region", { name: "Proposed edits" });
+      const send = async (prompt: string) => {
+        await composer.fill(prompt);
+        await page.getByRole("button", { name: "Send", exact: true }).click();
+        await expect(review).toBeVisible();
+      };
+      await send('replace "page one" with "first page" and replace "page two" with "second page"');
+      const canvas = page.getByTestId("docx-editor-viewer");
+      await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+      const downloadEvent = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const downloaded = await downloadEvent;
+      const bytes = await readFile((await downloaded.path())!);
+      const xml = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+      expect(xml).toContain("<w:ins ");
+      expect(xml).toContain("<w:delText");
+      await expect(review.locator("del")).toHaveText(["page one", "page two"]);
+      await expect(review.locator("ins")).toHaveText(["first page", "second page"]);
+      await review.getByRole("checkbox").nth(1).uncheck();
+      await page.getByRole("button", { name: "Close agent" }).click();
+      await page.getByRole("button", { name: "Open agent" }).click();
+      await expect(review.getByRole("checkbox").nth(1)).not.toBeChecked();
+      await review.getByRole("button", { name: "Accept selected (1)" }).click();
+      const edited = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke first page" }).first();
+      await expect(edited).toBeVisible();
+      await expect(canvas.locator("[data-docx-tracked-change]")).toHaveCount(0);
+      await expect(page.getByText("Accepted 1 of 2 edits", { exact: true })).toBeVisible();
+      await send('replace "first page" with "rejected wording"');
+      await review.getByRole("button", { name: "Reject", exact: true }).click();
+      await expect(page.getByText("Rejected edit", { exact: true })).toBeVisible();
+      await expect(edited).toBeVisible();
+      await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "page two" }).first()).toBeVisible();
+      await mode.click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("switch", { name: /Track direct edits in Word/ }).click();
+      await page.getByRole("button", { name: "Back to the conversation" }).click();
+      await composer.fill('replace "first page" with "revised wording"');
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({hasText:"revised wording"}).first()).toBeVisible();
+      await expect(review).toHaveCount(0);
+    } finally {
+      await server.close();
+    }
+  });
+}
 
 test("keeps automatic text lines clear while honoring explicit exact spacing", async ({ page }) => {
   const paragraph = (rule: string, spacing: number) => `<w:p><w:pPr><w:jc w:val="both"/><w:spacing w:line="${spacing}" w:lineRule="${rule}"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Verdana" w:hAnsi="Verdana"/><w:sz w:val="21"/></w:rPr><w:t>Upper glyphs</w:t><w:br/><w:t>Lower glyphs</w:t></w:r></w:p>`;

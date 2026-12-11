@@ -76,6 +76,11 @@ export default defineConfig({
     // goes for every path a harness imports from, not only a package's root.
     include: [
       "ai",
+      "langchain",
+      "@langchain/core/messages",
+      "@langchain/core/tools",
+      "@langchain/openai",
+      "@google/adk",
       "@ai-sdk/anthropic",
       "@ai-sdk/google",
       "@ai-sdk/openai",

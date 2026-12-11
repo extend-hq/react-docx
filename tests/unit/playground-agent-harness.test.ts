@@ -425,7 +425,14 @@ async function expectFreshStart(bench: Bench): Promise<void> {
   ]);
 }
 
-describe.each(TARGETS)("agent harness: $name", (target) => {
+const ALL_TARGETS = [
+  ...TARGETS,
+  target("langchain", "openai"),
+  target("langchain", "openai", "responses"),
+  target("google-adk", "google"),
+];
+
+describe.each(ALL_TARGETS)("agent harness: $name", (target) => {
   it("streams the reply and executes tools with the model's call IDs and the user's context", async () => {
     const bench = await openBench(target);
     const prompt = 'replace "two" with "2"';
@@ -447,7 +454,9 @@ describe.each(TARGETS)("agent harness: $name", (target) => {
     else expect(turn.reasoning).toBe("");
     expect(turn.requests).toHaveLength(3);
     for (const request of turn.requests) {
-      expect(request).toMatchObject({ path: endpointOf(target), system: SYSTEM, model: target.model });
+      expect(request).toMatchObject({ path: endpointOf(target), model: target.model });
+      if (target.harness === "google-adk") expect(request.system).toContain(SYSTEM);
+      else expect(request.system).toBe(SYSTEM);
       expect(request.conversation[0]).toEqual({ role: "user", text: `${context}\n\n${prompt}` });
     }
     const usage = turn.events.filter(event => event.type === "usage");
@@ -859,7 +868,7 @@ describe("agent harness: the API address", () => {
     }
   );
 
-  it.each(TARGETS)("ignores a slash at the end of the address: $name", async (target) => {
+  it.each(ALL_TARGETS)("ignores a slash at the end of the address: $name", async (target) => {
     const bench = await openBench(target);
     const turn = await bench.send("long", {
       baseURL: `${addressOf(target.provider, server.url)}/`,
@@ -878,7 +887,7 @@ describe("agent harness: a server that cannot be reached", () => {
   it("is a network error in every harness", async () => {
     const port = await closedPort();
     const errors = await Promise.all(
-      TARGETS.map(async (target) => {
+      ALL_TARGETS.map(async (target) => {
         const bench = await openBench(target);
         const turn = await bench.send("long", {
           baseURL: addressOf(target.provider, `http://127.0.0.1:${port}`),
@@ -1316,7 +1325,7 @@ describe("agent harness: an OpenAI model that takes no tools over Chat Completio
 
 describe("loadHarness", () => {
   it("rejects an id it does not know", async () => {
-    await expect(loadHarness("langchain" as AgentHarnessId)).rejects.toBeInstanceOf(
+    await expect(loadHarness("unknown-sdk" as AgentHarnessId)).rejects.toBeInstanceOf(
       AgentHarnessError
     );
   });

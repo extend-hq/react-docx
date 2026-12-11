@@ -12,6 +12,10 @@ export function loadHarness(id: AgentHarnessId): Promise<AgentHarnessModule> {
       return import("./anthropic-sdk");
     case "openai-sdk":
       return import("./openai-sdk");
+    case "langchain":
+      return import("./langchain");
+    case "google-adk":
+      return import("./google-adk");
     case "ai-sdk":
       return import("./ai-sdk");
     default:

@@ -3731,7 +3731,7 @@ function PlaygroundApp(): React.JSX.Element {
       </Tabs>
 
       {/* Document canvas */}
-      <main className="flex min-h-0 min-w-0 flex-1 border-t">
+      <main className="flex min-h-0 min-w-0 flex-1 border-t max-sm:relative">
         {navigationPaneOpen ? (
           <aside
             aria-label="Navigation"
@@ -3868,6 +3868,7 @@ function PlaygroundApp(): React.JSX.Element {
         ) : null}
         {showAgent ? (
           <AgentPanel
+            onShowRedlines={() => { setRevisionDisplay("inline"); setShowTrackedChanges(true); }}
             keys={agentKeys}
             onKeyChange={changeAgentKey}
             store={agentStore}

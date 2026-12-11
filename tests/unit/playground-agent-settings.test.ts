@@ -81,6 +81,8 @@ describe("the assistant's settings", () => {
       baseURLs: { anthropic: "", openai: "http://localhost:1/v1", google: "" },
       openaiApi: "responses",
       streamEdits: false,
+      proposeEdits: true,
+      trackChanges: true,
       followEdits: true,
     };
     saveSettings(chosen);

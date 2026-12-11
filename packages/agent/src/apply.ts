@@ -1027,6 +1027,15 @@ export function applyDocxOps(
   ops: readonly unknown[],
   options: DocxApplyOpsOptions = {}
 ): DocxApplyOpsResult {
+  return applyDocxOpsWithSteps(model, ops, options);
+}
+
+export function applyDocxOpsWithSteps(
+  model: DocModel,
+  ops: readonly unknown[],
+  options: DocxApplyOpsOptions,
+  onStep?: (op: DocxOp, before: DocModel) => void
+): DocxApplyOpsResult {
   if (!Array.isArray(ops)) {
     return {
       ok: false,
@@ -1042,7 +1051,9 @@ export function applyDocxOps(
   const refused: DocxOpError[] = [];
   for (let at = 0; at < ops.length; at += 1) {
     try {
-      const step = runOp(current, parseOp(ops[at]), options);
+      const op = parseOp(ops[at]);
+      const step = runOp(current, op, options);
+      onStep?.(op, current);
       current = step.model;
       results.push({ index: at, ...step.result });
       for (const id of [

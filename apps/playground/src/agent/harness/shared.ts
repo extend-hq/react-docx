@@ -96,9 +96,6 @@ export function baseURLOf(config: AgentModelConfig): string | undefined {
  * address with `/v1` already on it and adds `/messages`. So an address is
  * accepted with or without `/v1`, and each harness gets the form its client
  * needs.
- *
- * No other provider needs this. OpenAI's two clients agree, both taking the
- * address with `/v1`, and Google has only the one client.
  */
 export function anthropicBaseURLOf(
   config: AgentModelConfig,
@@ -118,14 +115,17 @@ export function anthropicBaseURLOf(
  * address gets the Responses API, the only one over which its current models
  * take tool calls. A custom address gets Chat Completions, which is what
  * compatible servers and gateways implement.
- *
- * Both OpenAI harnesses ask here, so the two cannot come to disagree.
  */
 export function openaiApiOf(config: AgentModelConfig): AgentOpenAIApi {
   if (config.openaiApi === "responses" || config.openaiApi === "chat") {
     return config.openaiApi;
   }
   return baseURLOf(config) === undefined ? "responses" : "chat";
+}
+
+/** Gemini models with support for thought summaries. */
+export function showsThoughts(model: string): boolean {
+  return /^gemini-/.test(model) && !/^gemini-(?:1\.|2\.0)/.test(model);
 }
 
 /** One conversation answers one message at a time. */

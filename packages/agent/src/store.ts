@@ -1,3 +1,5 @@
+import { createDocxAgentRevisions, type DocxAgentRevisions } from "./revisions";
+import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import {
   ensureDocModelBlockIds,
   type DocModel,
@@ -12,6 +14,7 @@ import type { DocxBlockId, DocxChangeOrigin } from "./types";
  * over the in-memory store below or over the store an open editor provides.
  */
 export interface DocxDocumentStore {
+  readonly agentRevisions?: DocxAgentRevisions;
   getModel(): DocModel;
   /** Increases by one with every change to the model, whoever made it. */
   getRevision(): number;
@@ -91,6 +94,7 @@ export interface DocxStoreView {
 }
 
 export interface DocxMemoryStoreOptions {
+  getPackage?: () => OoxmlPackage | undefined;
   /** Makes the store read-only, with this as the reason given. */
   readOnlyReason?: string;
   /** Undo steps kept. Default 100, the editor's own limit. */
@@ -200,7 +204,9 @@ export function createDocxMemoryStore(
     }
   };
 
+  const agentRevisions = createDocxAgentRevisions(options.getPackage);
   const store: DocxMemoryStore = {
+    agentRevisions,
     getModel: () => current,
     getRevision: () => revision,
     getReadOnlyReason: () => options.readOnlyReason,
@@ -269,6 +275,7 @@ export function createDocxMemoryStore(
     canRedo: () => future.length > 0,
 
     load(next: DocModel): void {
+      agentRevisions.clear();
       past = [];
       future = [];
       openGroup = undefined;
@@ -285,7 +292,7 @@ export function createDocxMemoryStore(
 
   const serialize = options.serialize;
   if (serialize) {
-    store.getDocxBytes = () => serialize(current);
+    store.getDocxBytes = async () => serialize(agentRevisions.project(current));
   }
   return store;
 }

@@ -999,11 +999,14 @@ function decide(conversation) {
   ).length;
   if (editReplies >= steps.length) {
     const failed = results.findLast((result) => result.name === "docx_edit" && result.isError);
+    const proposed = results.some((result) => result.name === "docx_edit" && result.text.startsWith("Proposed "));
     return {
       thinking: "Every step has been tried. Time to report.",
       text: failed
         ? `The change could not be made: ${failed.text.split("\n")[0]}`
-        : `Done: ${steps.flatMap((step) => describeStep(step)).join("; ")}.`,
+        : proposed
+          ? "The proposed edits are ready for review."
+          : `Done: ${steps.flatMap((step) => describeStep(step)).join("; ")}.`,
       calls: [],
     };
   }

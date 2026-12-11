@@ -4,17 +4,8 @@ import type {
   DocxToolStreamEvent,
 } from "@extend-ai/react-docx/agent";
 
-/**
- * The seam between the chat panel and the code that talks to a model.
- *
- * A harness is one way of running the model's tool loop: the Vercel AI SDK,
- * Anthropic's SDK, OpenAI's SDK. Each takes the same harness-neutral tools
- * and reports the same events, so the panel does not know which one is
- * running. That is the point the playground is making: the document tools
- * plug into whatever an app already uses.
- */
-
-export type AgentHarnessId = "ai-sdk" | "anthropic-sdk" | "openai-sdk";
+/** Each harness runs the same document tools and reports the same events to the panel. */
+export type AgentHarnessId = "ai-sdk" | "anthropic-sdk" | "openai-sdk" | "langchain" | "google-adk";
 
 export type AgentProviderId = "anthropic" | "openai" | "google";
 

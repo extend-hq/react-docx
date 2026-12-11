@@ -1,6 +1,7 @@
 export * from "./types";
 export * from "./tool";
 export * from "./store";
+export { createDocxAgentRevisions, type DocxAgentRevisions, type DocxRevisionAuthor } from "./revisions";
 export {
   applyDocxOps,
   pinDocxOps,
@@ -43,6 +44,9 @@ export {
   createDocxProposal,
   type DocxProposal,
   type DocxProposalResult,
+  type DocxProposalEdit,
+  type DocxProposalAcceptOptions,
+  type DocxProposalSnapshot,
 } from "./proposal";
 export {
   createDocxTools,

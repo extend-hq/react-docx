@@ -1,3 +1,4 @@
+import { initWasm } from "@extend-ai/react-docx-wasm";
 import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type LiveEdits } from "./live-edit";
 import { createDocxSession, type DocxSessionOptions } from "./session";
 import type { DocxDocumentStore } from "./store";
@@ -28,10 +29,16 @@ let nextTurn = 0;
 /** Creates document tools and optional live previews for a single model turn. */
 export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOptions = {}): DocxAgent {
   const turnId = options.turnId ?? globalThis.crypto?.randomUUID?.() ?? `turn-${Date.now()}-${++nextTurn}`;
-  const session = createDocxSession(store, options);
+  const session = createDocxSession(store, options.edits === "propose" ? { ...options, trackChanges: false } : options);
   const edits = options.readOnly ? "off" : options.edits ?? "apply";
-  const kit = createDocxTools(session, { ...options, edits });
-  const live = options.streaming && edits === "apply"
+  const kit = createDocxTools(session, {
+    ...options, edits,
+    onProposal(proposal) {
+      store.agentRevisions?.stage(proposal, typeof options.trackChanges === "object" ? options.trackChanges : undefined, { allowLoss: options.allowLoss });
+      options.onProposal?.(proposal);
+    },
+  });
+  const live = options.streaming && edits === "apply" && !options.trackChanges
     ? createLiveEdits({ store, session, tools: kit.tools, onText: options.onStreamText })
     : undefined;
   const calls = new Map<string, Promise<AgentToolResult>>();
@@ -51,11 +58,12 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
       const id = context?.toolCallId;
       const previous = id === undefined ? undefined : calls.get(id);
       if (previous) return previous;
-      const result = Promise.resolve().then(() =>
-        settled || options.signal?.aborted
+      const result = Promise.resolve().then(async () => {
+        if (tool.name === "docx_edit" && (options.trackChanges || edits === "propose")) await initWasm();
+        return settled || options.signal?.aborted
           ? errorResult("The turn was stopped.")
-          : tool.execute(input, { ...context, turnId })
-      );
+          : tool.execute(input, { ...context, turnId });
+      });
       if (id !== undefined) calls.set(id, result);
       return result;
     },

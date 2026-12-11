@@ -138,6 +138,7 @@ import {
   resolveFixedTableGridWidths,
   resolveTableRowHeight,
 } from "@extend-ai/react-docx-layout-engine";
+import { createDocxAgentRevisions } from "@extend-ai/react-docx-agent";
 import { serializeDocx } from "@extend-ai/react-docx-serializer";
 import {
   createSectionPageNumberTracker,
@@ -31006,13 +31007,17 @@ export function useDocxEditor(
   const [basePackage, setBasePackage] = React.useState<
     OoxmlPackage | undefined
   >(options.document?.package);
+  const revisionPackage = React.useRef(basePackage);
+  revisionPackage.current = basePackage;
+  const [agentRevisions] = React.useState(() => createDocxAgentRevisions(() => revisionPackage.current));
   const [documentLoadNonce, setDocumentLoadNonce] = React.useState<number>(0);
   const [historyRevision, setHistoryRevision] = React.useState(0);
   const documentLoadNonceRef = React.useRef(0);
   const advanceDocumentLoadNonce = React.useCallback((): void => {
+    agentRevisions.clear();
     documentLoadNonceRef.current += 1;
     setDocumentLoadNonce(documentLoadNonceRef.current);
-  }, []);
+  }, [agentRevisions]);
   const [fileName, setFileName] = React.useState<string>(
     options.initialFileName ?? options.document?.fileName ?? "(new document)"
   );
@@ -32231,10 +32236,12 @@ export function useDocxEditor(
       throw new Error(OPEN_DOCUMENT_VIEW_ONLY_REASON);
     }
     let transformedModel: DocModel;
+    let projected: DocModel;
     try {
       transformedModel = pendingExportModelTransformerRef.current
         ? pendingExportModelTransformerRef.current(sourceModel, documentLoadNonceRef.current)
         : sourceModel;
+      projected = agentRevisions.project(transformedModel);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Could not apply pending changes for export.");
       throw error;
@@ -32243,16 +32250,22 @@ export function useDocxEditor(
       dispatchEditorTransaction(() => ({ model: transformedModel }));
     }
 
-    const exportModel = await prepareImagePaintBoundsForExport(transformedModel, basePackage);
+    const exportModel = await prepareImagePaintBoundsForExport(projected, basePackage);
     return serializeDocx(exportModel, basePackage);
-  }, [basePackage, dispatchEditorTransaction]);
+  }, [agentRevisions, basePackage, dispatchEditorTransaction]);
 
   const exportDocx = React.useCallback(async (): Promise<void> => {
     if (isOpenDocumentModel(canonicalEditorStateRef.current.model)) {
       setStatus(OPEN_DOCUMENT_VIEW_ONLY_REASON);
       return;
     }
-    const output = await getDocxBytes();
+    let output: ArrayBuffer;
+    try {
+      output = await getDocxBytes();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not export the document.");
+      return;
+    }
     const format = wordDownloadFormat(basePackage?.parts.get("[Content_Types].xml")?.content);
     const blob = new Blob([output], { type: format.mime });
 
@@ -36528,6 +36541,7 @@ export function useDocxEditor(
     };
 
     return {
+      agentRevisions,
       getModel: () => canonicalEditorStateRef.current.model,
       getRevision: () => storeRevisionRef.current,
       getReadOnlyReason: () =>
@@ -40156,6 +40170,9 @@ function renderHeaderNode(
   );
 }
 
+const noReviewSubscription = () => () => {};
+const noReviewVersion = () => 0;
+
 export function DocxEditorViewer({
   editor,
   className,
@@ -40184,7 +40201,31 @@ export function DocxEditorViewer({
   mode = "edit",
 }: DocxEditorViewerProps): React.JSX.Element {
   const typography = editor.model.metadata?.compatibility;
-  const sourceEditor = editor;
+  const liveEditor = editor;
+  const revisions = documentStoreByController.get(viewerZoomControllerKey(liveEditor))?.agentRevisions;
+  const revisionVersion = React.useSyncExternalStore(
+    revisions?.subscribe ?? noReviewSubscription,
+    revisions?.version ?? noReviewVersion,
+    noReviewVersion
+  );
+  const preview = React.useMemo(() => {
+    try {
+      return { model: revisions?.project(liveEditor.model) ?? liveEditor.model };
+    } catch (error) {
+      return { model: liveEditor.model, error: error instanceof Error ? error.message : String(error) };
+    }
+  }, [revisions, revisionVersion, liveEditor.model]);
+  const previewChanges = React.useMemo(() => preview.model === liveEditor.model
+    ? undefined
+    : collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce),
+    [preview.model, liveEditor.model, liveEditor.documentLoadNonce]);
+  const sourceEditor = React.useMemo(() => previewChanges
+    ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges }
+    : liveEditor, [previewChanges, preview.model, liveEditor]);
+  if (previewChanges) {
+    showTrackedChanges = true;
+    revisionDisplay = "inline";
+  }
   const featureCanonicalTableIdsRef = React.useRef(new Set<string>());
   const featureResizeSnapshotsRef = React.useRef(new Map<string, { address: number | string; signature: string; blockId?: string }>());
   React.useEffect(() => {
@@ -66452,6 +66493,7 @@ export function DocxEditorViewer({
       onCut={handleViewerCopyOrCut}
       onContextMenu={onViewerContextMenu}
     >
+      {preview.error && <div role="alert">{preview.error}</div>}
       {hideDocumentUntilPaginationSettled ? (
         <div
           data-docx-initial-layout-overlay="true"

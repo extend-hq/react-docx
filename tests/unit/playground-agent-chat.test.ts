@@ -203,6 +203,23 @@ describe("playground agent chat", () => {
     expect(createConversation).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["reset", "load", "dispose"])("invalidates a pending proposal on %s", async action => {
+    const { chat, respond, store, replies } = await open();
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", { ops: [{ op: "setText", block: idAt(store.getModel(), 0), text: "Proposed" }] });
+    });
+    await chat.send("Suggest an edit", CONFIG, { ...APPLY, proposeEdits: true, streamEdits: true });
+    const proposal = replies()[0]!.proposal!;
+    expect(proposal.getSnapshot().edits[0]).toMatchObject({ before: "Alpha", after: "Proposed" });
+    expect(replies()[0]!.changes).toEqual([]);
+    expect(store.canUndo()).toBe(false);
+    if (action === "reset") chat.reset();
+    if (action === "dispose") chat.dispose();
+    if (action === "load") store.load((await loadDocx(p("Another document"))).model);
+    expect(proposal.status).toBe("discarded");
+    expect(proposal.accept().ok).toBe(false);
+  });
+
   it.each(["reset", "load"])("handles conversation history on %s", async action => {
     const { store, chat, respond, reset, replies, createConversation } = await open();
     const block = idAt(store.getModel(), 0);

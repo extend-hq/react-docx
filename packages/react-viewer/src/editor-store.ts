@@ -19,6 +19,7 @@ import type {
  * agent or a script. This is what those use instead.
  */
 export interface DocxDocumentStore {
+  readonly agentRevisions: import("@extend-ai/react-docx-agent").DocxAgentRevisions;
   /** The current document. Models are values: an edit makes a new one. */
   getModel(): DocModel;
   /** Increases by one with every change to the document, whoever made it. */
