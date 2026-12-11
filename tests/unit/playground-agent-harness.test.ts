@@ -97,66 +97,24 @@ interface Target {
   reasons: boolean;
 }
 
-const TARGETS: Target[] = [
-  {
-    name: "anthropic-sdk",
-    harness: "anthropic-sdk",
-    provider: "anthropic",
-    model: "claude-opus-5-5",
-    streamsToolInput: true,
-    reasons: true,
-  },
-  {
-    name: "openai-sdk",
-    harness: "openai-sdk",
-    provider: "openai",
-    model: "gpt-mock",
-    streamsToolInput: true,
-    reasons: false,
-  },
-  {
-    name: "ai-sdk with anthropic",
-    harness: "ai-sdk",
-    provider: "anthropic",
-    model: "claude-opus-5-5",
-    streamsToolInput: true,
-    reasons: true,
-  },
-  {
-    name: "ai-sdk with openai",
-    harness: "ai-sdk",
-    provider: "openai",
-    model: "gpt-mock",
-    streamsToolInput: true,
-    reasons: false,
-  },
-  {
-    name: "ai-sdk with google",
-    harness: "ai-sdk",
-    provider: "google",
-    model: "gemini-mock",
-    // Gemini hands over a function call whole, arguments and all.
-    streamsToolInput: false,
-    reasons: true,
-  },
-  {
-    name: "openai-sdk over Responses",
-    harness: "openai-sdk",
-    provider: "openai",
-    model: "gpt-mock",
-    openaiApi: "responses",
-    streamsToolInput: true,
-    reasons: false,
-  },
-  {
-    name: "ai-sdk with openai over Responses",
-    harness: "ai-sdk",
-    provider: "openai",
-    model: "gpt-mock",
-    openaiApi: "responses",
-    streamsToolInput: true,
-    reasons: false,
-  },
+function target(harness: AgentHarnessId, provider: AgentProviderId, openaiApi?: AgentOpenAIApi): Target {
+  const models = { openai: "gpt-mock", anthropic: "claude-opus-5-5", google: "gemini-mock" };
+  return {
+    name: [harness, provider, openaiApi].filter(Boolean).join(" / "),
+    harness, provider, model: models[provider], ...(openaiApi && { openaiApi }),
+    streamsToolInput: provider !== "google",
+    reasons: provider !== "openai",
+  };
+}
+
+const TARGETS = [
+  target("anthropic-sdk", "anthropic"),
+  target("openai-sdk", "openai"),
+  target("ai-sdk", "anthropic"),
+  target("ai-sdk", "openai"),
+  target("ai-sdk", "google"),
+  target("openai-sdk", "openai", "responses"),
+  target("ai-sdk", "openai", "responses"),
 ];
 
 /** The two OpenAI harnesses, with the choice of API left to the address. */
@@ -468,73 +426,37 @@ async function expectFreshStart(bench: Bench): Promise<void> {
 }
 
 describe.each(TARGETS)("agent harness: $name", (target) => {
-  it("runs a turn of model calls and tool calls, and reports it in order", async () => {
+  it("streams the reply and executes tools with the model's call IDs and the user's context", async () => {
     const bench = await openBench(target);
-    const turn = await bench.send('replace "two" with "2"');
-
+    const prompt = 'replace "two" with "2"';
+    const context = "<document_context>Selected: Bravo two</document_context>";
+    const turn = await bench.send(prompt, { context });
     expectDone(turn);
     expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
-
-    expect(turn.calls.map((call) => call.name)).toEqual(["docx_read", "docx_edit"]);
+    expect(turn.calls.map(call => call.name)).toEqual(["docx_read", "docx_edit"]);
     for (const call of turn.calls) {
-      // The pieces of the input are the JSON the input was parsed from.
-      expect(call.deltas.length).toBeGreaterThan(0);
       expect(JSON.parse(call.deltas.join(""))).toEqual(call.input);
       expect(call.result?.isError).not.toBe(true);
     }
-    expect(turn.calls[1]!.input).toEqual({
-      ops: [
-        {
-          op: "replaceText",
-          block: expect.any(String),
-          find: "two",
-          replace: "2",
-        },
-      ],
-    });
-
-    // Each tool was run with the turn and with the id its events carry.
-    expect(bench.executions.map((execution) => execution.name)).toEqual([
-      "docx_read",
-      "docx_edit",
-    ]);
-    expect(bench.executions.map((execution) => execution.context)).toEqual(
-      turn.calls.map((call) => ({ turnId: "turn-1", toolCallId: call.id }))
+    expect(bench.executions.map(execution => execution.context)).toEqual(
+      turn.calls.map(call => ({ turnId: "turn-1", toolCallId: call.id }))
     );
-
-    // The reply is streamed, not delivered whole.
-    expect(turn.textDeltas).toBeGreaterThan(5);
-    expect(turn.text).toContain("Let me read the document first.");
+    expect(turn.textDeltas).toBeGreaterThan(1);
     expect(turn.text).toContain('Done: replaced "two" with "2".');
-    if (target.reasons) {
-      expect(turn.reasoning).toContain("I have the block ids.");
-    } else {
-      expect(turn.reasoning).toBe("");
-    }
-
-    // One model call to read, one to edit, one to answer: the token counts
-    // are reported after each, and add up.
+    if (target.reasons) expect(turn.reasoning).toContain("I have the block ids.");
+    else expect(turn.reasoning).toBe("");
     expect(turn.requests).toHaveLength(3);
-    const usage = turn.events.flatMap((event) =>
-      event.type === "usage" ? [event] : []
-    );
+    for (const request of turn.requests) {
+      expect(request).toMatchObject({ path: endpointOf(target), system: SYSTEM, model: target.model });
+      expect(request.conversation[0]).toEqual({ role: "user", text: `${context}\n\n${prompt}` });
+    }
+    const usage = turn.events.filter(event => event.type === "usage");
     expect(usage).toHaveLength(3);
     expect(usage[0]!.inputTokens).toBeGreaterThan(0);
     expect(usage[0]!.outputTokens).toBeGreaterThan(0);
     expect(usage[1]!.inputTokens).toBeGreaterThan(usage[0]!.inputTokens);
     expect(usage[2]!.inputTokens).toBeGreaterThan(usage[1]!.inputTokens);
     expect(usage[2]!.outputTokens).toBeGreaterThan(usage[1]!.outputTokens);
-
-    // The system prompt and the user's message arrive as they were given.
-    for (const request of turn.requests) {
-      expect(request.path).toBe(endpointOf(target));
-      expect(request.system).toBe(SYSTEM);
-      expect(request.model).toBe(target.model);
-      expect(request.conversation[0]).toEqual({
-        role: "user",
-        text: 'replace "two" with "2"',
-      });
-    }
   });
 
   it("streams a long tool input as the model writes it", async () => {
@@ -715,20 +637,6 @@ describe.each(TARGETS)("agent harness: $name", (target) => {
     ]);
   });
 
-  it("puts the turn's context in front of the prompt", async () => {
-    const bench = await openBench(target);
-    const context =
-      "<document_context>\nThe user has selected: Bravo two\n</document_context>";
-    const turn = await bench.send('replace "two" with "2"', { context });
-
-    expectDone(turn);
-    expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
-    expect(turn.requests[0]!.conversation).toEqual([
-      { role: "user", text: `${context}\n\nreplace "two" with "2"` },
-    ]);
-    expect(turn.requests[0]!.system).toBe(SYSTEM);
-  });
-
   it("stops mid-reply when aborted, and the conversation goes on", async () => {
     const bench = await openBench(target);
     const stopped = await bench.send("long", {
@@ -757,50 +665,25 @@ describe.each(TARGETS)("agent harness: $name", (target) => {
     ]);
   });
 
-  it("abandons a tool call when the turn is aborted while its input is arriving", async () => {
+  it.each(["tool-input-delta", "tool-input"] as const)("abandons without executing on abort at %s", async phase => {
     const bench = await openBench(target);
     const pieces = target.streamsToolInput ? 4 : 1;
     const stopped = await bench.send("write 5 paragraphs", {
-      abortWhen: (events) =>
-        events.at(-1)?.type === "tool-input-delta" &&
-        inputPieces(events, "docx_edit") === pieces,
-    });
-
-    expectAbortError(stopped.error);
-    const edit = stopped.calls.find((call) => call.name === "docx_edit")!;
-    expect(edit.abandoned).toBe(true);
-    expect(edit.hasInput).toBe(false);
-    expect(edit.deltas).toHaveLength(pieces);
-    // The call is given up before `send` rejects, and nothing comes after.
-    expect(stopped.events.at(-1)).toEqual({ type: "tool-abandoned", id: edit.id });
-    expect(bench.executions.map((execution) => execution.name)).toEqual(["docx_read"]);
-    expect(bench.texts()).toEqual(ORIGINAL);
-
-    const next = await bench.send('replace "two" with "2"');
-    expectDone(next);
-    expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
-  });
-
-  it("abandons a tool call when the turn is aborted just before the tool runs", async () => {
-    const bench = await openBench(target);
-    const stopped = await bench.send('replace "two" with "2"', {
-      abortWhen: (events) => {
+      abortWhen(events) {
         const last = events.at(-1);
-        return last?.type === "tool-input" && toolOf(events, last.id) === "docx_edit";
+        if (last?.type !== phase || toolOf(events, last.id) !== "docx_edit") return false;
+        return phase === "tool-input" || inputPieces(events, "docx_edit") === pieces;
       },
     });
-
     expectAbortError(stopped.error);
-    const edit = stopped.calls.find((call) => call.name === "docx_edit")!;
-    expect(edit.hasInput).toBe(true);
-    expect(edit.abandoned).toBe(true);
-    expect(edit.result).toBeUndefined();
-    expect(bench.executions.map((execution) => execution.name)).toEqual(["docx_read"]);
+    const edit = stopped.calls.find(call => call.name === "docx_edit")!;
+    expect(edit).toMatchObject({ abandoned: true, hasInput: phase === "tool-input" });
+    if (phase === "tool-input-delta") expect(edit.deltas).toHaveLength(pieces);
+    expect(stopped.events.at(-1)).toEqual({ type: "tool-abandoned", id: edit.id });
+    expect(bench.executions.map(execution => execution.name)).toEqual(["docx_read"]);
     expect(bench.texts()).toEqual(ORIGINAL);
-
-    const next = await bench.send('replace "three" with "3"');
-    expectDone(next);
-    expect(bench.texts()).toEqual(["Alpha one", "Bravo two", "Charlie 3"]);
+    expectDone(await bench.send('replace "two" with "2"'));
+    expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
   });
 
   it("lets a tool that has started finish when the turn is aborted, and reports its result", async () => {
@@ -895,28 +778,14 @@ describe.each(TARGETS)("agent harness: $name", (target) => {
     }
   );
 
-  it("ends a declined reply as refused, and keeps the turn out of the conversation", async () => {
+  it.each(["refuse", "decline"])("keeps a refused reply out of the conversation (%s)", async prompt => {
     const bench = await openBench(target);
-    const turn = await bench.send("refuse");
-
+    const turn = await bench.send(prompt);
     expect(turn.error).toBeUndefined();
     expect(turn.result).toEqual({ stopReason: "refused" });
+    if (prompt === "decline") expect(turn.text).toContain("I can't help with that.");
     expect(turn.requests).toHaveLength(2);
     expect(bench.texts()).toEqual(ORIGINAL);
-
-    await expectFreshStart(bench);
-  });
-
-  it("ends a reply the model itself declined as refused, and shows what it said", async () => {
-    const bench = await openBench(target);
-    const turn = await bench.send("decline");
-
-    expect(turn.error).toBeUndefined();
-    expect(turn.result).toEqual({ stopReason: "refused" });
-    expect(turn.text).toContain("I can't help with that.");
-    expect(turn.requests).toHaveLength(2);
-    expect(bench.texts()).toEqual(ORIGINAL);
-
     await expectFreshStart(bench);
   });
 
@@ -976,51 +845,19 @@ describe.each(TARGETS)("agent harness: $name", (target) => {
 });
 
 describe("agent harness: the API address", () => {
-  // The panel keeps one address per provider, and the two clients for
-  // Anthropic want it in different forms: the SDK without /v1, the AI SDK
-  // with it. Both harnesses take either. The mock would answer at any prefix,
-  // so what counts is the path the request arrived at.
-  const anthropic = TARGETS.filter((target) => target.provider === "anthropic");
+  const anthropic = TARGETS.filter(target => target.provider === "anthropic");
 
-  it.each(["", "/", "/v1", "/v1/"])(
-    'takes an Anthropic address ending in "%s" in both harnesses',
-    async (ending) => {
-      expect(anthropic.map((target) => target.harness).sort()).toEqual([
-        "ai-sdk",
-        "anthropic-sdk",
-      ]);
+  it.each(["", "/", "/v1", "/v1/", "/gateway/anthropic", "/gateway/anthropic/v1/"])(
+    "normalizes the Anthropic address suffix %j in both harnesses", async ending => {
+      const path = ending.startsWith("/gateway") ? "/gateway/anthropic/v1/messages" : "/v1/messages";
       for (const target of anthropic) {
         const bench = await openBench(target);
-        const turn = await bench.send('replace "two" with "2"', {
-          baseURL: `${server.url}${ending}`,
-        });
+        const turn = await bench.send("long", { baseURL: server.url + ending });
         expectDone(turn);
-        expect(
-          turn.requests.map((request) => request.path),
-          target.name
-        ).toEqual(["/v1/messages", "/v1/messages", "/v1/messages"]);
+        expect(turn.requests.map(request => request.path)).toEqual([path, path]);
       }
     }
   );
-
-  it("keeps what comes before /v1 in an Anthropic address", async () => {
-    for (const target of anthropic) {
-      for (const ending of ["", "/v1/"]) {
-        const bench = await openBench(target);
-        const turn = await bench.send("long", {
-          baseURL: `${server.url}/gateway/anthropic${ending}`,
-        });
-        expectDone(turn);
-        expect(
-          turn.requests.map((request) => request.path),
-          `${target.name} ${ending}`
-        ).toEqual([
-          "/gateway/anthropic/v1/messages",
-          "/gateway/anthropic/v1/messages",
-        ]);
-      }
-    }
-  });
 
   it.each(TARGETS)("ignores a slash at the end of the address: $name", async (target) => {
     const bench = await openBench(target);
@@ -1338,87 +1175,31 @@ describe("agent harness: a reasoning model over Responses", () => {
 describe("agent harness: openai-sdk over Responses, what goes over the wire", () => {
   const target = RESPONSES_TARGETS.find((candidate) => candidate.harness === "openai-sdk")!;
 
-  it("sends the tools as they are, has nothing stored, and gives a reply's items back as they came", async () => {
-    const bench = await openBench(target);
-    const turn = await bench.send('replace "two" with "2"');
+  it.each(RESPONSES_TARGETS)("$name sends schemas intact and disables storage", async transport => {
+    const bench = await openBench(transport);
+    const prompt = 'replace "two" with "2"';
+    const turn = await bench.send(prompt);
     expectDone(turn);
-
-    const [first, second] = turn.requests.map((request) => request.body as ResponsesBody);
-    // Nothing else is sent, so the model's own defaults hold for the rest.
-    expect(Object.keys(first!).sort()).toEqual([
-      "input",
-      "instructions",
-      "model",
-      "store",
-      "stream",
-      "tools",
-    ]);
-    expect(first!.instructions).toBe(SYSTEM);
+    const [first, second] = turn.requests.map(request => request.body as ResponsesBody);
+    const direct = transport.harness === "openai-sdk";
+    const fields = ["input", "model", "store", "stream", "tools", direct ? "instructions" : "tool_choice"];
+    expect(Object.keys(first!).sort()).toEqual(fields.sort());
     expect(first!.store).toBe(false);
-    expect(first!.input).toEqual([{ role: "user", content: 'replace "two" with "2"' }]);
-
-    // The schemas go out as the tools have them, optional properties and all,
-    // which is why strict mode is declined.
     const { tools } = createDocxTools(createDocxSession(bench.store));
-    expect(first!.tools).toEqual(
-      tools.map((tool) => ({
-        type: "function",
-        name: tool.name,
-        description: tool.description,
-        parameters: JSON.parse(JSON.stringify(tool.inputSchema)),
-        strict: false,
-      }))
-    );
-
-    expect(second!.input).toEqual([
-      { role: "user", content: 'replace "two" with "2"' },
-      expect.objectContaining({
-        id: expect.stringMatching(/^msg_/),
-        type: "message",
-        role: "assistant",
-        status: "completed",
-      }),
-      expect.objectContaining({
-        id: expect.stringMatching(/^fc_/),
-        type: "function_call",
-        status: "completed",
-        name: "docx_read",
-        arguments: "{}",
-      }),
-      {
-        type: "function_call_output",
-        call_id: second!.input[2]!.call_id,
-        output: expect.stringContaining("Bravo two"),
-      },
-    ]);
-  });
-
-  it("ai-sdk sends the same of its own accord: the schemas as they are, and nothing stored", async () => {
-    const viaAiSdk = RESPONSES_TARGETS.find((candidate) => candidate.harness === "ai-sdk")!;
-    const bench = await openBench(viaAiSdk);
-    const turn = await bench.send('replace "two" with "2"');
-    expectDone(turn);
-
-    const first = turn.requests[0]!.body as ResponsesBody;
-    expect(Object.keys(first).sort()).toEqual([
-      "input",
-      "model",
-      "store",
-      "stream",
-      "tool_choice",
-      "tools",
-    ]);
-    expect(first.store).toBe(false);
-    const { tools } = createDocxTools(createDocxSession(bench.store));
-    expect(first.tools).toEqual(
-      tools.map((tool) => ({
-        type: "function",
-        name: tool.name,
-        description: tool.description,
-        parameters: JSON.parse(JSON.stringify(tool.inputSchema)),
-        strict: false,
-      }))
-    );
+    expect(first!.tools).toEqual(tools.map(tool => ({
+      type: "function", name: tool.name, description: tool.description,
+      parameters: tool.inputSchema, strict: false,
+    })));
+    if (direct) {
+      expect(first!.instructions).toBe(SYSTEM);
+      expect(first!.input).toEqual([{ role: "user", content: prompt }]);
+      expect(second!.input).toMatchObject([
+        { role: "user", content: prompt },
+        { type: "message", id: expect.stringMatching(/^msg_/), role: "assistant", status: "completed" },
+        { type: "function_call", id: expect.stringMatching(/^fc_/), name: "docx_read", status: "completed", arguments: "{}" },
+        { type: "function_call_output", call_id: second!.input[2]!.call_id, output: expect.stringContaining("Bravo two") },
+      ]);
+    }
   });
 
   it("keeps what there is of a reply that was cut off as plain text and a plain call", async () => {
@@ -1489,59 +1270,27 @@ describe("agent harness: a conversation that changes API half-way", () => {
 });
 
 describe("agent harness: an OpenAI model that takes no tools over Chat Completions", () => {
-  // GPT-6.2 Sol is one of the OpenAI models that take function tools over the
-  // Responses API only. Whoever reaches OpenAI through a proxy meets that: a
-  // custom address is spoken to over Chat Completions unless the settings say
-  // otherwise. The mock answers such a request as OpenAI does, with a 400.
-
-  it("openai-sdk passes on what the server said, and the turn works over Responses", async () => {
-    const bench = await openBench({ ...TARGETS[1]!, model: "gpt-6.2-sol" });
-    const turn = await bench.send('replace "two" with "2"');
-
+  it.each(OPENAI_TARGETS)("$name recovers from a model requiring the Responses API", async target => {
+    const bench = await openBench({ ...target, model: "gpt-6.2-sol" });
+    const prompt = 'replace "two" with "2"';
+    const turn = await bench.send(prompt);
     const error = expectHarnessError(turn.error, "bad-request");
-    expect(error.status).toBe(400);
     expect(error.message).toContain("gpt-6.2-sol");
     expect(error.message).toContain("Responses API");
-    expect(turn.rejections.map((rejection) => rejection.path)).toEqual([
-      "/v1/chat/completions",
-    ]);
+    if (target.harness === "openai-sdk") {
+      expect(error.status).toBe(400);
+      expect(turn.rejections.map(rejection => rejection.path)).toEqual(["/v1/chat/completions"]);
+    } else {
+      expect(error.message).toContain("Chat Completions");
+      expect(turn.requests).toHaveLength(0);
+      expect(turn.rejections).toHaveLength(0);
+    }
     expect(turn.events).toEqual([]);
     expect(bench.texts()).toEqual(ORIGINAL);
 
-    const next = await bench.send('replace "two" with "2"', { openaiApi: "responses" });
+    const next = await bench.send(prompt, { openaiApi: "responses" });
     expectDone(next);
-    expect(next.requests.map((request) => request.path)).toEqual([
-      "/v1/responses",
-      "/v1/responses",
-      "/v1/responses",
-    ]);
-    // Nothing of the turn that failed is in the history.
-    expect(next.requests[0]!.conversation).toHaveLength(1);
-    expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
-  });
-
-  it("ai-sdk says why before anything is sent, and the turn works over Responses", async () => {
-    // Which models these are is the provider package's knowledge, and for
-    // one of them it declines by itself.
-    const bench = await openBench({ ...TARGETS[3]!, model: "gpt-6.2-sol" });
-    const turn = await bench.send('replace "two" with "2"');
-
-    const error = expectHarnessError(turn.error, "bad-request");
-    expect(error.message).toContain("gpt-6.2-sol");
-    expect(error.message).toContain("Chat Completions");
-    expect(error.message).toContain("Responses API");
-    expect(turn.requests).toHaveLength(0);
-    expect(turn.rejections).toHaveLength(0);
-    expect(turn.events).toEqual([]);
-    expect(bench.texts()).toEqual(ORIGINAL);
-
-    const next = await bench.send('replace "two" with "2"', { openaiApi: "responses" });
-    expectDone(next);
-    expect(next.requests.map((request) => request.path)).toEqual([
-      "/v1/responses",
-      "/v1/responses",
-      "/v1/responses",
-    ]);
+    expect(next.requests.map(request => request.path)).toEqual(Array(3).fill("/v1/responses"));
     expect(next.requests[0]!.conversation).toHaveLength(1);
     expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
   });

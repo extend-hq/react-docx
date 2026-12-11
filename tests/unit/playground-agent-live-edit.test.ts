@@ -1,5 +1,4 @@
-import * as React from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { captureEditor } from "./editor-fixtures";
 import { describe, expect, it } from "vitest";
 import {
   applyDocxOps,
@@ -16,11 +15,7 @@ import {
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import { createLiveEdits } from "../../packages/agent/src/live-edit";
 import type { AgentToolCall } from "../../apps/playground/src/agent/types";
-import {
-  getDocxEditorStore,
-  useDocxEditor,
-  type DocxEditorController,
-} from "../../packages/react-viewer/src/editor";
+import { getDocxEditorStore } from "../../packages/react-viewer/src/editor";
 import { bodyTexts, idAt, loadDocx, p } from "./agent-fixtures";
 
 const BODY =
@@ -87,14 +82,8 @@ async function open(
 /** The same, over the store of a real editor and its undo history. */
 async function openEditor(body = BODY): Promise<Opened> {
   const { model } = await loadDocx(body);
-  let editor: DocxEditorController | undefined;
-  renderToStaticMarkup(
-    React.createElement(function EditorProbe(): null {
-      editor = useDocxEditor({ starterModel: model });
-      return null;
-    })
-  );
-  return follow(getDocxEditorStore(editor!));
+  const editor = captureEditor(model);
+  return follow(getDocxEditorStore(editor));
 }
 
 /**

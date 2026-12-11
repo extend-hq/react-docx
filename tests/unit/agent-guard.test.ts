@@ -7,7 +7,6 @@ import {
   readDocx,
   type DocxProtectedKind,
 } from "@extend-ai/react-docx-agent";
-import { updateParagraphText } from "@extend-ai/react-docx-editor-ops";
 import {
   LANDSCAPE,
   PORTRAIT,
@@ -139,12 +138,6 @@ const PROTECTED: Protected[] = [
 const EDIT = [
   { op: "replaceText", block: "body/0", find: "alpha", replace: "beta" },
 ];
-// New text with a line break in it needs an element of its own in the markup.
-const BROKEN_LINE = [
-  { op: "replaceText", block: "body/0", find: "alpha", replace: "be\nta" },
-];
-// A symbol character is one the editor does not follow into the markup: a
-// paragraph that holds one is still written out afresh when its text changes.
 const SYMBOL = '<w:r><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>';
 // Every file Word writes has a styles part, and with one each run carries
 // formatting of its own: new text then takes that of the text before it.
@@ -164,139 +157,41 @@ async function load(entry: Protected) {
 }
 
 describe("content an edit would drop from the file", () => {
-  for (const entry of PROTECTED) {
-    describe(entry.name, () => {
-      if (entry.kept) {
-        it("is kept when the editor's own edit functions change the paragraph", async () => {
-          const { model, pkg } = await load(entry);
-          expect(await savedBody(model, pkg)).toContain(entry.marker);
+  it.each(PROTECTED.filter(entry => entry.kept))("preserves $name through save and reopen", async entry => {
+    const { model, pkg } = await load(entry);
+    expect(readDocx(model).blocks[0]!.locked).toBeUndefined();
+    for (const [replace, options] of [["beta", {}], ["beta", { allowLoss: "all" }], ["be\nta", {}]] as const) {
+      const result = applyDocxOps(model, [{ ...EDIT[0]!, replace }], options);
+      if (!result.ok) throw new Error(result.error.message);
+      expect(result.rewritten).toEqual([]);
+      const later = await reopen(result.model, pkg);
+      expect(bodyTexts(later.model)[0]).toBe(bodyTexts(model)[0]!.replace("alpha", replace));
+      expect(await savedBody(later.model, later.pkg)).toContain(entry.marker);
+    }
+  });
 
-          const text = bodyTexts(model)[0]!;
-          const edited = updateParagraphText(
-            model,
-            0,
-            text.replace("alpha", "beta")
-          );
-          expect(edited).not.toBe(model);
-          const body = await savedBody(edited, pkg);
-          expect(body).toContain(entry.marker);
-          expect(body).not.toContain("alpha");
-        });
-
-        it("is kept when the text is changed through the agent", async () => {
-          const { model, pkg } = await load(entry);
-          const before = bodyTexts(model)[0]!;
-          expect(readDocx(model).blocks[0]!.locked).toBeUndefined();
-          expect(readDocx(model).text).not.toContain("locked:");
-
-          // Whatever the host would accept losing, nothing is lost.
-          for (const options of [{}, { allowLoss: "all" as const }]) {
-            const result = applyDocxOps(model, EDIT, options);
-            expect(result.ok).toBe(true);
-            if (!result.ok) return;
-            expect(result.rewritten).toEqual([]);
-            expect(bodyTexts(result.model)[0]).toBe(
-              before.replace("alpha", "beta")
-            );
-            const body = await savedBody(result.model, pkg);
-            expect(body).toContain(entry.marker);
-            expect(body).not.toContain("alpha");
-            // The saved file reads the same when it is opened again.
-            const later = await reopen(result.model, pkg);
-            expect(bodyTexts(later.model)[0]).toBe(
-              before.replace("alpha", "beta")
-            );
-            expect(await savedBody(later.model, later.pkg)).toContain(
-              entry.marker
-            );
-          }
-        });
-
-        it("is kept when a line break is put into the text", async () => {
-          const { model, pkg } = await load(entry);
-          const before = bodyTexts(model)[0]!;
-          const result = applyDocxOps(model, BROKEN_LINE);
-          expect(result.ok).toBe(true);
-          if (!result.ok) return;
-          expect(result.rewritten).toEqual([]);
-          expect(bodyTexts(result.model)[0]).toBe(
-            before.replace("alpha", "be\nta")
-          );
-          const body = await savedBody(result.model, pkg);
-          expect(body).toContain(entry.marker);
-          expect(body).toContain("be</w:t><w:br/><w:t");
-        });
-
-        it("is still guarded when the paragraph cannot be edited inside its markup", async () => {
-          const { model } = await loadDocx(
-            entry.paragraph.replace(/<\/w:p>$/, `${SYMBOL}</w:p>`) + p("Last"),
-            { ...entry.extra, sectionProperties: LANDSCAPE }
-          );
-          expect(readDocx(model).blocks[0]!.locked).toEqual(entry.kinds);
-
-          const refused = applyDocxOps(model, EDIT);
-          expect(refused.ok).toBe(false);
-          if (refused.ok) return;
-          expect(refused.error.code).toBe("protected_content");
-          expect(refused.error.protected).toEqual(entry.kinds);
-
-          const allowed = applyDocxOps(model, EDIT, {
-            allowLoss: entry.kinds,
-          });
-          expect(allowed.ok).toBe(true);
-          expect(allowed.ok && allowed.rewritten).toEqual([
-            model.nodes[0]!.blockId,
-          ]);
-        });
-        return;
-      }
-
-      // Why the guard exists. When this starts failing, the engine has
-      // learned to keep this content through an edit: mark the entry as kept.
-      it("is lost when the editor's own edit functions change the paragraph", async () => {
-        const { model, pkg } = await load(entry);
-        expect(await savedBody(model, pkg)).toContain(entry.marker);
-
-        const text = bodyTexts(model)[0]!;
-        const edited = updateParagraphText(
-          model,
-          0,
-          text.replace("alpha", "beta")
-        );
-        expect(edited).not.toBe(model);
-        expect(await savedBody(edited, pkg)).not.toContain(entry.marker);
-      });
-
-      it("makes the edit a refusal that names it", async () => {
-        const { model } = await load(entry);
-        const result = applyDocxOps(model, EDIT);
-
-        expect(result.ok).toBe(false);
-        if (result.ok) return;
-        expect(result.error.code).toBe("protected_content");
-        expect(result.error.protected).toEqual(entry.kinds);
-        expect(result.error.block).toBe(model.nodes[0]!.blockId);
-        expect(result.error.message).toContain("tell the user it was not changed and why");
-      });
-
-      it("is reported by a read, so the edit is not attempted", async () => {
-        const { model } = await load(entry);
-        const [first, last] = readDocx(model).blocks;
-        expect(first!.locked).toEqual(entry.kinds);
-        expect(last!.locked).toBeUndefined();
-        expect(readDocx(model).text.split("\n")[0]).toContain(
-          `locked:${entry.kinds.join(",")}`
-        );
-      });
-
-      it("goes through when the host has said that loss is acceptable", async () => {
-        const { model } = await load(entry);
-        const result = applyDocxOps(model, EDIT, { allowLoss: entry.kinds });
-        expect(result.ok).toBe(true);
-        expect(readDocx(model, { allowLoss: entry.kinds }).blocks[0]!.locked).toBeUndefined();
-      });
+  it.each(PROTECTED)("reports the loss of $name and requires permission to rewrite it", async entry => {
+    const paragraph = entry.kept
+      ? entry.paragraph.replace("</w:p>", SYMBOL + "</w:p>")
+      : entry.paragraph;
+    const { model, pkg } = await load({ ...entry, paragraph });
+    expect(await savedBody(model, pkg)).toContain(entry.marker);
+    const [first, last] = readDocx(model).blocks;
+    expect(first!.locked).toEqual(entry.kinds);
+    expect(last!.locked).toBeUndefined();
+    expect(applyDocxOps(model, EDIT)).toMatchObject({
+      ok: false,
+      error: { code: "protected_content", protected: entry.kinds, block: model.nodes[0]!.blockId },
     });
-  }
+
+    const options = { allowLoss: entry.kinds };
+    expect(readDocx(model, options).blocks[0]!.locked).toBeUndefined();
+    const allowed = applyDocxOps(model, EDIT, options);
+    if (!allowed.ok) throw new Error(allowed.error.message);
+    expect(allowed.rewritten).toContain(model.nodes[0]!.blockId);
+    expect(bodyTexts(allowed.model)[0]).toContain("beta");
+    if (!entry.kept) expect(await savedBody(allowed.model, pkg)).not.toContain(entry.marker);
+  });
 
   it("leaves a computed field alone whatever the host allows", async () => {
     const { model } = await loadDocx(

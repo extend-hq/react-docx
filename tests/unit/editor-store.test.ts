@@ -1,5 +1,4 @@
-import * as React from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { captureEditor } from "./editor-fixtures";
 import { describe, expect, it } from "vitest";
 import type {
   DocModel,
@@ -8,8 +7,6 @@ import type {
 } from "@extend-ai/react-docx-doc-model";
 import {
   getDocxEditorStore,
-  useDocxEditor,
-  type DocxEditorController,
   type DocxEditorSelection,
   type DocxTextRange,
 } from "../../packages/react-viewer/src/editor";
@@ -389,17 +386,6 @@ describe("store change hub", () => {
     expect(seen).toEqual([]);
   });
 });
-
-function captureEditor(starterModel: DocModel): DocxEditorController {
-  let controller: DocxEditorController | undefined;
-  renderToStaticMarkup(
-    React.createElement(function EditorProbe(): null {
-      controller = useDocxEditor({ starterModel });
-      return null;
-    })
-  );
-  return controller!;
-}
 
 function threeParagraphs(): DocModel {
   return model([
