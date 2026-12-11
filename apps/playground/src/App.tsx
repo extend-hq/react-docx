@@ -1,4 +1,5 @@
 import * as React from "react";
+import { flushSync } from "react-dom";
 import {
   type DocModel,
   type DocxBorderContext,
@@ -2014,8 +2015,12 @@ function PlaygroundApp(): React.JSX.Element {
   const { selectedFormField, updateSelectedFormFieldWidget } =
     useDocxFormFields(editor);
   const [revisionDisplay, setRevisionDisplay] = React.useState<"balloons" | "inline">("balloons");
-  const { showTrackedChanges, setShowTrackedChanges } =
-    useDocxTrackChanges(editor);
+  const { showTrackedChanges, setShowTrackedChanges } = useDocxTrackChanges(editor);
+  const [agentRedlineDocument, setAgentRedlineDocument] = React.useState<number>();
+  const agentRedlines = !showTrackedChanges &&
+    agentRedlineDocument === editor.documentLoadNonce && editor.trackedChanges.length > 0;
+  const visibleRedlines = showTrackedChanges || agentRedlines;
+  const visibleRevisionDisplay = agentRedlines ? "inline" : revisionDisplay;
   const { comments, showComments, setShowComments } = useDocxComments(editor);
   const [themeReady, setThemeReady] = React.useState(false);
 
@@ -3427,8 +3432,11 @@ function PlaygroundApp(): React.JSX.Element {
       <RibbonGroup className="gap-1">
         <RibbonToggle
           label="Show tracked changes"
-          checked={showTrackedChanges}
-          onCheckedChange={setShowTrackedChanges}
+          checked={visibleRedlines}
+          onCheckedChange={checked => {
+            setAgentRedlineDocument(undefined);
+            setShowTrackedChanges(checked);
+          }}
         >
           {editor.trackedChanges.length > 0 ? (
             <CountBadge count={editor.trackedChanges.length} />
@@ -3436,10 +3444,12 @@ function PlaygroundApp(): React.JSX.Element {
         </RibbonToggle>
         <Select
           items={REVISION_DISPLAY_ITEMS}
-          value={revisionDisplay}
-          disabled={!showTrackedChanges}
+          value={visibleRevisionDisplay}
+          disabled={!visibleRedlines}
           onValueChange={(value: string | null) => {
             if (value === "balloons" || value === "inline") {
+              setAgentRedlineDocument(undefined);
+              setShowTrackedChanges(true);
               setRevisionDisplay(value);
             }
           }}
@@ -3839,7 +3849,24 @@ function PlaygroundApp(): React.JSX.Element {
           className="relative min-h-0 min-w-0 flex-1 overflow-auto bg-canvas [scrollbar-gutter:stable]"
         >
           <div className="flex min-h-full min-w-full w-max justify-center px-6 py-5">
-            <div ref={blockViewerRootRef}>
+            <div
+              ref={blockViewerRootRef}
+              onPointerDownCapture={event => {
+                if (!agentRedlines || isReadOnly || event.button !== 0) return;
+                const target = event.target;
+                if (target instanceof Element && target.closest("[data-docx-page-surface]") &&
+                    !target.closest("button, a, input, select, textarea, [role=button]")) {
+                  flushSync(() => setAgentRedlineDocument(undefined));
+                }
+              }}
+              tabIndex={agentRedlines && !isReadOnly ? 0 : undefined}
+              onFocus={event => {
+                if (!agentRedlines || isReadOnly || event.target !== event.currentTarget) return;
+                const surface = event.currentTarget;
+                flushSync(() => setAgentRedlineDocument(undefined));
+                surface.querySelector<HTMLElement>('[contenteditable="true"]')?.focus();
+              }}
+            >
               <DocxEditorViewer
                 editor={editor}
                 zoom={zoomPercent}
@@ -3847,8 +3874,8 @@ function PlaygroundApp(): React.JSX.Element {
                 pageGapBackgroundColor={pageGapBackgroundColor}
                 pageVirtualization={{}}
                 mode={isReadOnly ? "read-only" : "edit"}
-                showTrackedChanges={showTrackedChanges}
-                revisionDisplay={revisionDisplay}
+                showTrackedChanges={visibleRedlines}
+                revisionDisplay={visibleRevisionDisplay}
                 renderTrackedChangeCard={renderTrackedChangeCard}
                 showComments={showComments}
                 renderCommentCard={renderCommentCard}
@@ -3868,7 +3895,7 @@ function PlaygroundApp(): React.JSX.Element {
         ) : null}
         {showAgent ? (
           <AgentPanel
-            onShowRedlines={() => { setRevisionDisplay("inline"); setShowTrackedChanges(true); }}
+            onShowRedlines={() => setAgentRedlineDocument(editor.documentLoadNonce)}
             keys={agentKeys}
             onKeyChange={changeAgentKey}
             store={agentStore}

@@ -30443,7 +30443,7 @@ function updateParagraphTextAtLocation(
   options?: ParagraphTextUpdateOptions
 ): DocModel {
   if (location.kind === "paragraph") {
-    return updateParagraphText(model, location.nodeIndex, text, options);
+    return updateParagraphText(model, location.nodeIndex, text, { ...options, preserveTextRevisions: true });
   }
 
   return updateTableCellParagraphText(
@@ -30453,7 +30453,7 @@ function updateParagraphTextAtLocation(
     location.cellIndex,
     location.paragraphIndex,
     text,
-    options
+    { ...options, preserveTextRevisions: true }
   );
 }
 
@@ -30675,7 +30675,7 @@ function updateSectionParagraphTextAtLocation(
               scopedModel,
               normalizedLocation.nodeIndex,
               text,
-              options
+              { ...options, preserveTextRevisions: true }
             )
           : updateTableCellParagraphText(
               scopedModel,
@@ -30684,7 +30684,7 @@ function updateSectionParagraphTextAtLocation(
               normalizedLocation.cellIndex,
               normalizedLocation.paragraphIndex ?? 0,
               text,
-              options
+              { ...options, preserveTextRevisions: true }
             );
 
       section.nodes = updatedScopedModel.nodes;
@@ -34278,6 +34278,7 @@ export function useDocxEditor(
           targetLocation.nodeIndex,
           textForCurrentParagraph,
           {
+            preserveTextRevisions: true,
             insertedStyle: cloneTextStyle(pendingRunStyle),
           }
         );
@@ -35982,6 +35983,7 @@ export function useDocxEditor(
             : undefined);
 
         return updateParagraphText(current, nodeIndex, text, {
+          preserveTextRevisions: true,
           insertedStyle,
         });
       });
@@ -36036,6 +36038,7 @@ export function useDocxEditor(
           cellIndex,
           text,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -36091,6 +36094,7 @@ export function useDocxEditor(
           paragraphIndex,
           text,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -36204,6 +36208,7 @@ export function useDocxEditor(
           cellIndex,
           text,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -51854,6 +51859,7 @@ export function DocxEditorViewer({
           paragraphIndex,
           nextText,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -51905,6 +51911,7 @@ export function DocxEditorViewer({
           cellIndex,
           nextText,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );

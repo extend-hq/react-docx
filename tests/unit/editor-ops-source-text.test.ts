@@ -115,11 +115,11 @@ function replaceRange(
 }
 
 /** One call a keystroke, the way the editor types. */
-function typeAt(model: DocModel, offset: number, typed: string): DocModel {
+function typeAt(model: DocModel, offset: number, typed: string, options?: UpdateTextOptions): DocModel {
   let next = model;
   let at = offset;
   for (const character of typed) {
-    next = replaceRange(next, at, at, character);
+    next = replaceRange(next, at, at, character, options);
     at += character.length;
   }
   return next;
@@ -640,6 +640,23 @@ describe("a paragraph the editor patched before", () => {
     expect(runTexts(paragraphAt(next))).toEqual(["Ends", "\t", "a "]);
     expect(await savedBody(next, pkg)).toContain(`<w:pPr>${PORTRAIT}</w:pPr>`);
     await expectSavedAsHeld(next, pkg);
+  });
+});
+
+describe("manual typing beside tracked text", () => {
+  const deletion = '<w:del w:id="6" w:author="A"><w:r><w:delText>older</w:delText></w:r></w:del>';
+  const insertion = '<w:ins w:id="7" w:author="A"><w:r><w:t>newer</w:t></w:r></w:ins>';
+
+  it("retains both revisions across edits to ordinary text and at insertion boundaries", async () => {
+    const { model, pkg } = await loadDocx('<w:p><w:r><w:t>Before</w:t></w:r>' + deletion + insertion + '</w:p>');
+    const options = { preserveTextRevisions: true };
+    let next = replaceRange(model, 0, 6, "Prior", options);
+    next = typeAt(next, 5, " ", options);
+    next = typeAt(next, 11, " again", options);
+    const xml = await savedBody(next, pkg);
+    expect(xml).toContain(deletion);
+    expect(xml).toContain(insertion);
+    expect(bodyTexts((await reopen(next, pkg)).model)[0]).toBe("Prior newer again");
   });
 });
 

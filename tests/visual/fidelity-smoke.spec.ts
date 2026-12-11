@@ -207,6 +207,20 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({hasText:"revised wording"}).first()).toBeVisible();
       await expect(review).toHaveCount(0);
+      const revised = canvas.locator("[data-docx-paragraph-host]").filter({ hasText: "revised wording" }).first();
+      await revised.click();
+      await page.keyboard.press("End");
+      await page.keyboard.type(" by hand");
+      await expect(revised).toContainText("revised wording by hand");
+      const manualDownload = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const updated = await readFile((await (await manualDownload).path())!);
+      const updatedXml = (await parseDocx(updated)).parts.get("word/document.xml")!.content;
+      expect(updatedXml).toContain(" by hand");
+      const insertion = updatedXml.match(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)?.join("");
+      expect(insertion).toContain("revised wording");
+      expect(insertion).not.toContain("by hand");
+      expect(updatedXml).toMatch(/<w:delText[^>]*>first page<\/w:delText>/);
     } finally {
       await server.close();
     }

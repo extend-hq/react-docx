@@ -14,7 +14,7 @@ import {
 
 /**
  * Markup whose text is not changed by rewriting a `w:t` where it stands:
- * tracked changes (new words would be credited to whoever made the change),
+ * compound revisions,
  * fields and content controls (their text is worked out from something else),
  * note references, and embedded content with paragraphs of its own. A
  * paragraph that holds any of these is edited the way it was before.
@@ -99,6 +99,7 @@ interface Markup {
   pieces: Piece[];
   /** Every `w:t` in a run, with or without text. */
   textElements: Array<{ element: XmlElementRange; run: XmlElementRange }>;
+  insertions: Map<number, XmlElementRange>;
   /** The run properties of the paragraph mark, as written. */
   markProperties: string;
   /** The run properties of a run, as written. */
@@ -123,8 +124,22 @@ function readMarkup(xml: string): Markup | undefined {
   }
   const byStart = new Map<number, XmlElementRange>();
   let root: XmlElementRange | undefined;
+  const visible: XmlElementRange[] = [];
+  const insertions = new Map<number, XmlElementRange>();
+  let deletionEnd = -1;
   for (const element of scan.elements) {
-    if (NOT_EDITED_IN_PLACE.has(element.tagName)) {
+    if (element.start < deletionEnd) continue;
+    const parent = element.parentStart === undefined ? undefined : byStart.get(element.parentStart);
+    const textRevision = parent?.tagName === "w:p" || parent?.tagName === "w:hyperlink";
+    if (textRevision && element.tagName === "w:del") {
+      deletionEnd = element.end;
+      continue;
+    }
+    const insertion = textRevision && element.tagName === "w:ins"
+      ? element : parent && insertions.get(parent.start);
+    if (insertion) insertions.set(element.start, insertion);
+    visible.push(element);
+    if (NOT_EDITED_IN_PLACE.has(element.tagName) && insertion !== element) {
       return undefined;
     }
     byStart.set(element.start, element);
@@ -151,7 +166,7 @@ function readMarkup(xml: string): Markup | undefined {
   let paragraphProperties: XmlElementRange | undefined;
   let markProperties = "";
   // The scan lists elements in document order, a parent before its children.
-  for (const element of scan.elements) {
+  for (const element of visible) {
     const parent =
       element.parentStart === undefined
         ? undefined
@@ -174,7 +189,7 @@ function readMarkup(xml: string): Markup | undefined {
             ? undefined
             : byStart.get(above.parentStart)
       ) {
-        if (!RUN_WRAPPERS.has(above.tagName)) {
+        if (!RUN_WRAPPERS.has(above.tagName) && insertions.get(above.start) !== above) {
           return undefined;
         }
       }
@@ -221,6 +236,7 @@ function readMarkup(xml: string): Markup | undefined {
     root,
     pieces,
     textElements,
+    insertions,
     markProperties,
     runProperties,
     bookmarks,
@@ -669,13 +685,15 @@ export function editParagraphSourceText(
   source: ParagraphNode,
   target: ParagraphNode["children"],
   text: string,
-  insertedStyle: TextStyle | undefined
+  insertedStyle: TextStyle | undefined,
+  preserveTextRevisions = false
 ): ParagraphNode | undefined {
   styleKeys = new WeakMap();
   if (
     !source.sourceXml ||
-    // Fragments of tracked changes and comment ranges are counted in runs.
-    source.reviewContent?.length ||
+    (!preserveTextRevisions && (source.reviewContent?.length || /<w:(?:ins|del)\b/.test(source.sourceXml))) ||
+    // Only deleted runs may be left out of the visible text.
+    source.reviewContent?.some(fragment => !/^<w:del\b/.test(fragment.sourceXml)) ||
     source.commentRanges?.length ||
     !isPlainText(source.children) ||
     !isPlainText(target)
@@ -757,6 +775,27 @@ export function editParagraphSourceText(
     piece.text.slice(clamp(end - offsets[index]!, piece.text.length))
   );
   const typedHere = typedTokens(typed);
+
+  // At the edge of a pending insertion, newly typed text belongs outside the revision.
+  if (typed && start === end && markup.insertions.size) {
+    for (const [index, piece] of pieces.entries()) {
+      const insertion = markup.insertions.get(piece.element.start);
+      if (!insertion) continue;
+      const atStart = start === offsets[index] &&
+        markup.insertions.get(pieces[index - 1]?.element.start ?? -1) !== insertion;
+      const atEnd = start === offsets[index]! + piece.text.length &&
+        markup.insertions.get(pieces[index + 1]?.element.start ?? -1) !== insertion;
+      if (!atStart && !atEnd) continue;
+      const newRuns = runsFor(typedHere, old[index]!);
+      const runs = old.slice();
+      runs.splice(atStart ? index : index + 1, 0, ...newRuns);
+      if (!sameFormatting(runs, shown)) continue;
+      const props = markup.runProperties.get(piece.element.parentStart!) ?? "";
+      const at = atStart ? insertion.start : insertion.end;
+      const next = xml.slice(0, at) + `<w:r>${props}${write(typedHere, "<w:t>")}</w:r>` + xml.slice(at);
+      return finished(source, markup, next, runs, text);
+    }
+  }
 
   const planFor = (receiver?: { index: number; where: Where }): Token[][] =>
     pieces.map((piece, index) => {

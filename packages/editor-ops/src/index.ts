@@ -61,6 +61,7 @@ export interface InsertParagraphOptions {
 }
 
 export interface UpdateTextOptions {
+  preserveTextRevisions?: boolean;
   insertedStyle?: TextStyle;
 }
 
@@ -487,7 +488,8 @@ function updatedParagraphNodeText(
       source,
       paragraph.children,
       text,
-      options?.insertedStyle
+      options?.insertedStyle,
+      options?.preserveTextRevisions
     );
     if (kept) return kept;
     paragraph.sourceXml = undefined;
