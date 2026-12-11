@@ -375,6 +375,17 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await expect(page.getByText("Rejected edit", { exact: true })).toBeVisible();
       await expect(edited).toBeVisible();
       await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "page two" }).first()).toBeVisible();
+      await send('bold "first page" and table after "page two"');
+      await expect(review.getByText("Format text", { exact: true })).toBeVisible();
+      await expect(review.getByText("Insert table", { exact: true })).toBeVisible();
+      const pendingDownload = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const pending = await readFile((await (await pendingDownload).path())!);
+      const pendingXml = (await parseDocx(pending)).parts.get("word/document.xml")!.content;
+      expect(pendingXml).toContain("<w:rPrChange ");
+      expect(pendingXml).toMatch(/<w:trPr><w:ins /);
+      await review.getByRole("button", { name: "Reject all", exact: true }).click();
+      await expect(review).toHaveCount(0);
       await mode.click();
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       await page.getByRole("switch", { name: /Track direct edits in Word/ }).click();

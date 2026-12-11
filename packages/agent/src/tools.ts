@@ -1,5 +1,6 @@
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
-import { applyDocxOps, type DocxApplyOpsOptions } from "./apply";
+import { textStyle, paragraphLayout } from "./format";
+import { OP_NAMES, applyDocxOps, type DocxApplyOpsOptions } from "./apply";
 import { paragraphText } from "./text";
 import { findDocxBlock, indexDocxBlocks, shortDocxBlockId } from "./blocks";
 import { createDocxProposal, type DocxProposal } from "./proposal";
@@ -21,7 +22,27 @@ import type {
   DocxOpResult,
 } from "./types";
 
+type ToolOperation = (typeof OP_NAMES)[number];
+
+const operationFields: Record<ToolOperation, string[]> = {
+  replaceText: ["block", "find", "occurrence", "replace"],
+  setText: ["block", "text"],
+  formatText: ["block", "find", "occurrence", "style"],
+  setParagraphStyle: ["block", "heading", "align", "layout"],
+  insertParagraphs: ["after", "before", "paragraphs"],
+  deleteBlock: ["block"],
+  insertTable: ["after", "before", "rows"],
+  editTable: ["block", "action", "index", "values"],
+  addComment: ["block", "find", "occurrence", "text"],
+  splitParagraph: ["block", "find", "occurrence"],
+  joinParagraphs: ["block", "next", "text"],
+};
+
 export interface DocxToolsOptions {
+  /** Only advertise and execute these edits. An empty list disables writing. */
+  operations?: readonly ToolOperation[];
+  /** Used when creating document comments. */
+  commentAuthor?: string;
   /**
    * What the edit tool does. "apply" changes the document at once. "propose"
    * collects the edits for the user to accept or discard. "off" leaves the
@@ -62,6 +83,11 @@ const READ_SCHEMA: JsonSchema = {
       description:
         "A block id or the continuation cursor from a previous read. Leave out to start at the beginning.",
     },
+    formatting: {
+      type: "boolean",
+      description:
+        "Include paragraph and text formatting tags. Mixed means a property varies within the paragraph.",
+    },
     outline: {
       type: "boolean",
       description:
@@ -85,7 +111,7 @@ const FIND_SCHEMA: JsonSchema = {
 };
 
 // One flat object for every kind of edit, with the fields each kind needs
-// spelled out in the descriptions. A union of five schemas would say the same
+// spelled out in the descriptions. A union of schemas would say the same
 // thing more strictly, but not every model API accepts unions, and the edits
 // are checked again when they run.
 const EDIT_SCHEMA: JsonSchema = {
@@ -99,47 +125,43 @@ const EDIT_SCHEMA: JsonSchema = {
         properties: {
           op: {
             type: "string",
-            enum: [
-              "replaceText",
-              "setText",
-              "insertParagraphs",
-              "deleteBlock",
-              "setParagraphStyle",
-            ],
+            enum: [...OP_NAMES],
           },
-          block: {
+          block: { type: "string", description: "Id of the block to change." },
+          next: { type: "string", description: "Id of the following paragraph to join." },
+          style: textStyle.schema,
+          layout: paragraphLayout.schema,
+          rows: { type: "array", items: { type: "array", items: { type: "string" } } },
+          action: {
             type: "string",
-            description:
-              "Id of the block to change. For every op except insertParagraphs.",
+            enum: ["insertRow", "deleteRow", "insertColumn", "deleteColumn"],
           },
+          index: { type: "integer", description: "One-based row or column position." },
+          values: { type: "array", items: { type: "string" } },
           find: {
             type: "string",
-            description:
-              "replaceText: the text to replace, copied exactly from the document.",
+            description: "Exact text to replace, format or comment on.",
           },
           replace: {
             type: "string",
-            description:
-              "replaceText: what to put in its place. Empty to delete the text.",
+            description: "replaceText: what to put in its place. Empty to delete the text.",
           },
           occurrence: {
             type: "integer",
-            description:
-              "replaceText: which match to replace, counting from 1, when the text occurs more than once in the block.",
+            description: "Which match to target, counting from 1 when the quote repeats.",
           },
           text: {
             type: "string",
-            description: "setText: the paragraph's new text.",
+            description:
+              "New paragraph text, comment text or separator between joined paragraphs.",
           },
           after: {
             type: "string",
-            description:
-              "insertParagraphs: id of the block to add the paragraphs after.",
+            description: "Id of the block to insert after.",
           },
           before: {
             type: "string",
-            description:
-              "insertParagraphs: id of the block to add the paragraphs before. Leave out both to add at the end.",
+            description: "Id of the block to insert before. Omit both to append.",
           },
           paragraphs: {
             type: "array",
@@ -203,9 +225,15 @@ The edits:
 - setText {block, text}: replace a paragraph's whole text, in one formatting. For empty paragraphs, empty table cells and complete rewrites.
 - insertParagraphs {after | before, paragraphs}: add paragraphs next to a block, or at the end of the document when neither is given. A new paragraph is formatted like the block named in "after" or "before", as if the user had pressed Enter there: same style, list and indent. A heading, a short line set out as one in bold or larger type, or a table does not pass its look on: next to one, a new paragraph is formatted like the body text on its other side, or as normal text. With "heading" it gets that heading style. Give one entry per paragraph; a line break inside "text" stays inside that paragraph.
 - deleteBlock {block}: remove a paragraph or a whole table, with everything in it.
-- setParagraphStyle {block, heading?, align?}: make a paragraph a heading (1 to 9) or body text (0), or change its alignment. Refused, with the reason, for a paragraph that holds a bookmark, a comment or a break that restyling would destroy.
+- setParagraphStyle {block, heading?, align?, layout?}: set heading (1 to 9, 0 for body), alignment, spacing, indents, list or pagination. lineSpacing is a multiple, firstLinePt is negative for a hanging indent, list level starts at 0.
+- formatText {block, find?, occurrence?, style}: format quoted text, or the whole paragraph if find is omitted. Supply only the properties to change. False clears a flag.
+- insertTable {before? | after?, rows}: insert a table of text cells. Every row must have the same number of columns.
+- editTable {block, action, index, values?}: use the table id and a one-based position. Insert before that position or append at count + 1. Supply one string per new cell or omit values. Requires an unmerged rectangular table.
+- splitParagraph {block, find, occurrence?}: split immediately before the quoted text, preserving the two parts.
+- joinParagraphs {block, next, text?}: join adjacent body paragraphs by id, keeping the first paragraph style. Use text for a separator if needed.
+- addComment {block, find?, occurrence?, text}: comment on quoted text or an entire unannotated body paragraph with simple text runs.
 
-A paragraph inside a table cell is edited by its own id, like any other paragraph, but paragraphs cannot be added, deleted or restyled inside a table. Edits to the text or style of a block tagged "locked:" are refused; deleteBlock still removes a locked block, along with what it holds. Not possible yet: bold, italic and other character formatting; adding or removing table rows, columns or cells; images; headers, footers, footnotes and comments.`;
+Use the paragraph id to edit text and formatting inside table cells. Leave locked content intact. Only body content is available.`;
 
 const INSTRUCTIONS = `You can read and edit the Word document the user has open, with the docx_read, docx_find and docx_edit tools.
 
@@ -215,7 +243,7 @@ const INSTRUCTIONS = `You can read and edit the Word document the user has open,
 - Send the edits you have ready in one docx_edit call. Each is applied or refused on its own, so read the result: it lists any that were refused, with the reason. Do not send again the ones that were applied.
 - Do not send text or style edits for a block tagged "locked:". Finish the rest, then tell the user which blocks you left unchanged and what is in the way (the tag says). They can deal with it in Word first (accept or reject a tracked change, for instance), or tell you they accept losing it. Only then may you delete the block and add it again with the new text: never do that unasked.
 - When an edit is refused because its quoted text was not found, the reason shows the block's current text. Quote from that and send that one edit again.
-- You see and change only the body of the document. If the user's request could also concern a header, footer, footnote or comment, say that you could not check those.
+- You see and change only the body of the document. You can add a comment when enabled. Headers, footers, notes and existing comment threads are outside the body.
 - Afterwards, say briefly what you changed. Never describe a change you did not make.`;
 
 const VIEW_INSTRUCTIONS = `
@@ -490,14 +518,32 @@ function editReport(
  * The edits in a `docx_edit` input, ready to apply, or the result that turns
  * the input away.
  */
-function editOps(input: unknown): unknown[] | AgentToolResult {
+function editOps(
+  input: unknown,
+  options: Pick<DocxToolsOptions, "operations" | "commentAuthor">,
+  page = false
+): unknown[] | AgentToolResult {
   if (!isRecord(input) || !Array.isArray(input.ops)) {
     return errorResult('The input must be an object with an "ops" list.');
   }
   if (input.ops.length === 0) {
     return errorResult('"ops" is empty, so there is nothing to change.');
   }
-  return input.ops.map(toOp);
+  const ops = input.ops.map(toOp);
+  for (const op of ops) {
+    if (!isRecord(op)) continue;
+    if (op.op === "insertAtOffset" && !page)
+      return errorResult("Use docx_insert_at_page for page insertion.");
+    if (
+      options.operations &&
+      !options.operations.includes((page ? "insertParagraphs" : op.op) as ToolOperation)
+    )
+      return errorResult(
+        "This operation is disabled. Choose an operation from the tool schema."
+      );
+    if (op.op === "addComment") op.author = options.commentAuthor ?? "Assistant";
+  }
+  return ops;
 }
 
 function lossPolicy(options: DocxLossPolicy): DocxApplyOpsOptions {
@@ -527,9 +573,9 @@ export interface DocxEditOutcome {
 export function runDocxEdit(
   model: DocModel,
   input: unknown,
-  options: DocxLossPolicy = {}
+  options: DocxLossPolicy & Pick<DocxToolsOptions,"operations"|"commentAuthor"> = {}
 ): DocxEditOutcome {
-  const ops = editOps(input);
+  const ops = editOps(input, options);
   if (!Array.isArray(ops)) {
     return { model, result: ops };
   }
@@ -560,7 +606,16 @@ export function createDocxTools(
   session: DocxAgentSession,
   options: DocxToolsOptions = {}
 ): DocxTools {
-  const mode = options.edits ?? "apply";
+  const operations = OP_NAMES.filter(
+    (name) => !options.operations || options.operations.includes(name)
+  );
+  const mode = !operations.length ? "off" : options.edits ?? "apply";
+  const canInsertAtPage = operations.includes("insertParagraphs");
+  const schema = structuredClone(EDIT_SCHEMA);
+  const fields = schema.properties!.ops!.items!.properties!;
+  fields.op!.enum = [...operations];
+  const enabled = new Set(["op", ...operations.flatMap((name) => operationFields[name])]);
+  for (const key of Object.keys(fields)) if (!enabled.has(key)) delete fields[key];
   // Reads mark a block locked under the same rules the session edits by.
   const policy = lossPolicy(session);
   let proposal: DocxProposal | undefined;
@@ -615,6 +670,7 @@ export function createDocxTools(
         result = readDocx(model, {
           ...policy,
           outline: args.outline === true,
+          formatting: args.formatting === true,
           ...(args.from === undefined ? {} : { from: args.from }),
           ...(options.readLimit === undefined
             ? {}
@@ -694,60 +750,71 @@ export function createDocxTools(
   const edit: AgentTool = {
     name: "docx_edit",
     title: mode === "propose" ? "Propose edits" : "Edit document",
-    description: EDIT_DESCRIPTION,
-    inputSchema: EDIT_SCHEMA,
+    description: EDIT_DESCRIPTION.split("\n")
+      .filter(
+        (line) =>
+          !line.startsWith("- ") ||
+          operations.some((name) => line.startsWith("- " + name + " "))
+      )
+      .join("\n"),
+    inputSchema: schema,
     annotations: { readOnlyHint: false, destructiveHint: true },
-    async execute(input, context) {
-      const ops = editOps(input);
-      if (!Array.isArray(ops)) {
-        return ops;
-      }
+    execute: (input, context) => executeEdits(input, context),
+  };
+  async function executeEdits(
+    input: unknown,
+    context?: Parameters<AgentTool["execute"]>[1],
+    page = false
+  ) {
+    const ops = editOps(input, options, page);
+    if (!Array.isArray(ops)) {
+      return ops;
+    }
 
-      if (mode === "propose") {
-        const open = openProposal() ?? createDocxProposal(session);
-        const before = open.preview;
-        const added = open.add(ops, { onRefusal: "skip" });
-        if (!added.ok) {
-          return errorResult(added.error.message, { refused: [added.error] });
-        }
-        if (added.results.length > 0) {
-          proposal = open;
-          options.onProposal?.(open);
-        }
-        return editReport(
-          PROPOSED,
-          ops.length,
-          before,
-          open.preview,
-          added.results,
-          added.refused,
-          policy,
-          { proposed: added.touched.length > 0 }
-        );
+    if (mode === "propose") {
+      const open = openProposal() ?? createDocxProposal(session);
+      const before = open.preview;
+      const added = open.add(ops, { onRefusal: "skip" });
+      if (!added.ok) {
+        return errorResult(added.error.message, { refused: [added.error] });
       }
-
-      const before = session.getModel();
-      const applied = session.apply(ops as never, {
-        origin: "agent",
-        onRefusal: "skip",
-        ...(context?.turnId === undefined ? {} : { group: context.turnId }),
-      });
-      if (!applied.ok) {
-        // Nothing in the batch was looked at: the document cannot be edited.
-        return errorResult(applied.error.message, { refused: [applied.error] });
+      if (added.results.length > 0) {
+        proposal = open;
+        options.onProposal?.(open);
       }
       return editReport(
-        APPLIED,
+        PROPOSED,
         ops.length,
         before,
-        session.getModel(),
-        applied.results,
-        applied.refused,
+        open.preview,
+        added.results,
+        added.refused,
         policy,
-        { applied: applied.touched.length > 0, revision: applied.revision }
+        { proposed: added.touched.length > 0 }
       );
-    },
-  };
+    }
+
+    const before = session.getModel();
+    const applied = session.apply(ops as never, {
+      origin: "agent",
+      onRefusal: "skip",
+      ...(context?.turnId === undefined ? {} : { group: context.turnId }),
+    });
+    if (!applied.ok) {
+      // Nothing in the batch was looked at: the document cannot be edited.
+      return errorResult(applied.error.message, { refused: [applied.error] });
+    }
+    return editReport(
+      APPLIED,
+      ops.length,
+      before,
+      session.getModel(),
+      applied.results,
+      applied.refused,
+      policy,
+      { applied: applied.touched.length > 0, revision: applied.revision }
+    );
+  }
 
   const insertAtPage: AgentTool = {
     name: "docx_insert_at_page",
@@ -793,7 +860,7 @@ export function createDocxTools(
         }
         const op = { op: "insertAtOffset", block: entry.id, offset, expectedText: paragraphText(entry.node),
           ...(args.paragraphs === undefined ? { text: args.text } : { paragraphs: args.paragraphs }) };
-        return edit.execute({ ops: [op] }, context);
+        return executeEdits({ ops: [op] }, context, true);
       } catch (error) {
         if (error instanceof RangeError) return errorResult(error.message);
         throw error;
@@ -844,17 +911,22 @@ export function createDocxTools(
     return lines.length > 0 ? lines.join("\n") : undefined;
   };
 
+  const guidance = operations.includes("replaceText")
+    ? INSTRUCTIONS
+    : INSTRUCTIONS.split("\n")
+        .filter((line) => !line.includes("replaceText"))
+        .join("\n");
   const base =
     mode === "off"
       ? READ_ONLY_INSTRUCTIONS
       : mode === "propose"
-        ? INSTRUCTIONS + PROPOSE_INSTRUCTIONS
-        : INSTRUCTIONS;
+      ? guidance + PROPOSE_INSTRUCTIONS
+      : guidance;
   return {
-    tools: mode === "off" ? [read, find] : resolvePage ? [read, find, edit, insertAtPage] : [read, find, edit],
+    tools: mode === "off" ? [read, find] : resolvePage && canInsertAtPage ? [read, find, edit, insertAtPage] : [read, find, edit],
     instructions: base + (session.view ? VIEW_INSTRUCTIONS : "") + (resolvePage
       ? "\nFor a page number, pass its one-based number as page to docx_read." +
-        (mode === "off" ? "" : " For insertion at a page boundary use docx_insert_at_page with that page and edge top or end.")
+        (mode === "off" || !canInsertAtPage ? "" : " For insertion at a page boundary use docx_insert_at_page with that page and edge top or end.")
       : "\nPhysical page boundaries are unavailable. Ask for quoted text or a heading when a request depends on a page number."),
     getProposal: openProposal,
     getContext,

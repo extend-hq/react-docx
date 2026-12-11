@@ -1,3 +1,4 @@
+import { formattingSummary, layoutSummary } from "./format";
 import type {
   DocModel,
   HeadingLevel,
@@ -8,6 +9,7 @@ import {
   indexDocxBlocks,
   isStaleDocxBlockId,
   shortDocxBlockId,
+  deletedTableCells,
   type DocxBlockEntry,
   type DocxBlockIndex,
 } from "./blocks";
@@ -28,6 +30,7 @@ export interface DocxBlockView {
   /** A paragraph's text, exactly as an edit has to quote it. */
   text?: string;
   heading?: HeadingLevel;
+  formatting?: string;
   /** For a list item: how deeply it is nested, from 1. */
   listLevel?: number;
   rows?: number;
@@ -46,6 +49,7 @@ export interface DocxReadOptions extends DocxLossPolicy {
   maxChars?: number;
   /** Return only the headings: a table of contents with ids. */
   outline?: boolean;
+  formatting?: boolean;
 }
 
 export interface DocxReadResult {
@@ -107,9 +111,10 @@ function describeBlock(
   }
   if (entry.node.type === "table") {
     view.rows = entry.node.rows.length;
+    const deleted=deletedTableCells(entry.node);
     view.columns = Math.max(
       0,
-      ...entry.node.rows.map((row) => row.cells.length)
+      ...entry.node.rows.map((row,i) => row.cells.length-(deleted?.[i]?.size ?? 0))
     );
     return view;
   }
@@ -119,7 +124,7 @@ function describeBlock(
   if (paragraph.style?.headingLevel) {
     view.heading = paragraph.style.headingLevel;
   }
-  if (paragraph.style?.numbering) {
+  if (paragraph.style?.numbering?.numId) {
     view.listLevel = paragraph.style.numbering.ilvl + 1;
   }
   const images = paragraph.children.filter(
@@ -156,6 +161,7 @@ function renderBlock(view: DocxBlockView, depth: number): string {
   if (view.listLevel) {
     tags.push(view.listLevel > 1 ? `list:${view.listLevel}` : "list");
   }
+  if (view.formatting) tags.push(view.formatting);
   if (view.images) {
     tags.push(view.images > 1 ? `${view.images} images` : "image");
   } else if (view.type === "paragraph" && !view.text) {
@@ -273,6 +279,21 @@ export function readDocx(
       throw new RangeError("The read cursor or layout is outside the page text.");
     }
     if (view.text !== undefined) view.text = view.text.slice(startOffset, range?.end);
+    if (options.formatting && entry.node.type === "paragraph") {
+      const p = entry.node;
+      const styles = {
+        align: p.style?.align,
+        ...layoutSummary(model, p),
+        ...formattingSummary(p, startOffset, range?.end),
+      };
+      const label = Object.entries(styles)
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => k + "=" + String(v).replace(/[\[\]\n\r]/g, " "))
+        .join(" ");
+      const limit = Math.min(500, Math.floor(budget / 2));
+      if (label && limit > 8)
+        view.formatting = label.length > limit ? label.slice(0, limit - 1) + "…" : label;
+    }
     let line = renderBlock(view, depth);
     if (blocks.length > 0 && used + line.length > budget) {
       next = view.id;

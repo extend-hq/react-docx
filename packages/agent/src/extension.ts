@@ -31,15 +31,16 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
   const turnId = options.turnId ?? globalThis.crypto?.randomUUID?.() ?? `turn-${Date.now()}-${++nextTurn}`;
   const session = createDocxSession(store, options.edits === "propose" ? { ...options, trackChanges: false } : options);
   const edits = options.readOnly ? "off" : options.edits ?? "apply";
+  const commentAuthor = options.commentAuthor ?? (typeof options.trackChanges === "object" ? options.trackChanges.author : undefined);
   const kit = createDocxTools(session, {
-    ...options, edits,
+    ...options, edits, commentAuthor,
     onProposal(proposal) {
       store.agentRevisions?.stage(proposal, typeof options.trackChanges === "object" ? options.trackChanges : undefined, { allowLoss: options.allowLoss });
       options.onProposal?.(proposal);
     },
   });
   const live = options.streaming && edits === "apply" && !options.trackChanges
-    ? createLiveEdits({ store, session, tools: kit.tools, onText: options.onStreamText })
+    ? createLiveEdits({ store, session, operations: options.operations, commentAuthor, tools: kit.tools, onText: options.onStreamText })
     : undefined;
   const calls = new Map<string, Promise<AgentToolResult>>();
   let settled = false;

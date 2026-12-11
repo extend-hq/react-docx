@@ -1,5 +1,6 @@
+import { formattingSummary, layoutSummary } from "./format";
 import { findDocxBlock, indexDocxBlocks } from "./blocks";
-import { paragraphText } from "./text";
+import { locateQuote, paragraphText } from "./text";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import {
   applyDocxOpsWithSteps,
@@ -38,6 +39,8 @@ export interface DocxProposalAcceptOptions extends DocxApplyOptions {
 export interface DocxProposalEdit {
   operation: DocxOp;
   label: string;
+  /** Text or location the edit applies to, shown without deletion styling. */
+  context?: string;
   before?: string;
   after?: string;
 }
@@ -49,10 +52,19 @@ export interface DocxProposalSnapshot {
   acceptedIndices: readonly number[];
 }
 
+export function matchesReview(edit: DocxProposalEdit, reviewed: DocxProposalEdit) {
+  return edit.before === reviewed.before && edit.context === reviewed.context;
+}
+
 export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
   if (op.op === "insertAtOffset") {
-    return { operation: op, label: op.paragraphs ? "Insert paragraphs at page boundary" : "Insert text at page boundary",
-      after: op.text ?? op.paragraphs?.map(p => p.text).join("\n\n") };
+    return {
+      operation: op,
+      label: op.paragraphs
+        ? "Insert paragraphs at page boundary"
+        : "Insert text at page boundary",
+      after: op.text ?? op.paragraphs?.map((p) => p.text).join("\n\n"),
+    };
   }
   if (op.op === "replaceText") {
     return {
@@ -65,15 +77,98 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
   if (op.op === "insertParagraphs") {
     return {
       operation: op,
-      label:
-        op.paragraphs.length === 1 ? "Insert paragraph" : "Insert paragraphs",
+      label: op.paragraphs.length === 1 ? "Insert paragraph" : "Insert paragraphs",
       after: op.paragraphs.map((p) => p.text).join("\n\n"),
+    };
+  }
+  if (op.op === "insertTable") {
+    return {
+      operation: op,
+      label: "Insert table",
+      after: op.rows.map((row) => row.join(" | ")).join("\n"),
     };
   }
   const index = indexDocxBlocks(model);
   const target = findDocxBlock(index, op.block);
   const node = target?.node;
   const text = node?.type === "paragraph" ? paragraphText(node) : undefined;
+  if (op.op === "splitParagraph") {
+    const at = locateQuote(text ?? "", op.find, op.occurrence);
+    return {
+      operation: op,
+      label: "Split paragraph",
+      before: text,
+      after: at.ok ? text?.slice(0, at.start) + "\n\n" + text?.slice(at.start) : undefined,
+    };
+  }
+  if (op.op === "joinParagraphs") {
+    const next = findDocxBlock(index, op.next)?.node;
+    const second = next?.type === "paragraph" ? paragraphText(next) : "";
+    return {
+      operation: op,
+      label: "Join paragraphs",
+      before: [text, second].join("\n\n"),
+      after: [text, second].join(op.text ?? ""),
+    };
+  }
+  const properties = (values: object) =>
+    Object.entries(values)
+      .filter(([, v]) => v !== undefined)
+      .map(
+        ([name, value]) =>
+          name.replace(/[A-Z]/g, (c) => " " + c.toLowerCase()) +
+          " " +
+          (typeof value === "boolean" ? (value ? "on" : "off") : value)
+      )
+      .join(" · ");
+  if (op.op === "addComment")
+    return { operation: op, label: "Add comment", context: op.find ?? text, after: op.text };
+  if (op.op === "formatText") {
+    const range = op.find ? locateQuote(text ?? "", op.find, op.occurrence) : undefined;
+    const styles =
+      node?.type === "paragraph"
+        ? formattingSummary(
+            node,
+            range?.ok ? range.start : 0,
+            range?.ok ? range.end : Infinity,
+            Object.keys(op.style)
+          )
+        : {};
+    return {
+      operation: op,
+      label: "Format text",
+      context: op.find ?? text,
+      before: properties(styles) || undefined,
+      after: properties(op.style),
+    };
+  }
+  if (op.op === "editTable") {
+    const label = {
+      insertRow: "Insert row",
+      deleteRow: "Delete row",
+      insertColumn: "Insert column",
+      deleteColumn: "Delete column",
+    }[op.action];
+    const rows = node?.type === "table" ? node.rows : [];
+    const row = op.action.endsWith("Row");
+    const cells = row
+      ? rows[op.index - 1]?.cells
+      : rows.flatMap((r) => r.cells.slice(op.index - 1, op.index));
+    const targetText = cells
+      ?.map((cell) =>
+        cell.nodes.map((p) => (p.type === "paragraph" ? paragraphText(p) : "")).join("\n")
+      )
+      .join(" | ");
+    const context = rows.length + " × " + rows[0]?.cells.length + " table";
+    return {
+      operation: op,
+      label: label + " " + op.index,
+      context,
+      ...(op.action.startsWith("delete")
+        ? { before: targetText }
+        : { after: op.values?.join(" | ") || "Empty cells" }),
+    };
+  }
   if (op.op === "deleteBlock") {
     if (node?.type === "table") {
       const contents = index.entries.flatMap((entry) =>
@@ -99,8 +194,7 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
   }
   const format = (heading?: number | null, align?: string | null) =>
     [
-      op.heading !== undefined &&
-        (heading ? `Heading ${heading}` : "Body text"),
+      op.heading !== undefined && (heading ? `Heading ${heading}` : "Body text"),
       op.align !== undefined && (align ?? "Default alignment"),
     ]
       .filter(Boolean)
@@ -109,8 +203,16 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
   return {
     operation: op,
     label: "Change paragraph style",
-    before: format(style?.headingLevel, style?.align),
-    after: format(op.heading, op.align),
+    ...(op.layout ? { context: text } : {}),
+    before: [
+      format(style?.headingLevel, style?.align),
+      op.layout && node?.type === "paragraph" && properties(layoutSummary(model, node)),
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    after: [format(op.heading, op.align), op.layout && properties(op.layout)]
+      .filter(Boolean)
+      .join(" · "),
   };
 }
 
@@ -339,7 +441,7 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
         const revision = session.getRevision();
         if (!checked.ok) return { ok: false, revision, error: checked.error };
         const mismatch = actual.findIndex(
-          (item, i) => item.before !== snapshot.edits[selected[i]!]!.before
+          (item, i) => !matchesReview(item, snapshot.edits[selected[i]!]!)
         );
         if (mismatch >= 0) {
           const rebased = baseRevision !== revision && rebase().ok;

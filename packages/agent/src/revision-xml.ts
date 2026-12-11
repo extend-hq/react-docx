@@ -1,3 +1,4 @@
+import type { TableNode } from "@extend-ai/react-docx-doc-model";
 import { diffArrays } from "diff";
 import {
   scanBalancedXml,
@@ -190,6 +191,62 @@ function paragraphProperties(tree: Tree) {
   return el ? tree.raw(el) : "";
 }
 
+function trackFormatting(from: Piece[], to: Piece[], writer: Writer): string | undefined {
+  if (
+    from.some((p) => !p.text) ||
+    to.some((p) => !p.text) ||
+    from.map((p) => p.text).join("") !== to.map((p) => p.text).join("")
+  )
+    return;
+  let xml = "",
+    i = 0,
+    j = 0,
+    left = 0,
+    right = 0;
+  while (i < from.length && j < to.length) {
+    const a = from[i]!,
+      b = to[j]!;
+    if (a.wrapper?.openTag !== b.wrapper?.openTag) return;
+    let body = "";
+    do {
+      const original = from[i]!.text!,
+        current = to[j]!.text!;
+      const count = Math.min(original.length - left, current.length - right);
+      body += current.slice(right, right + count);
+      left += count;
+      right += count;
+      if (left === original.length) {
+        i++;
+        left = 0;
+      }
+      if (right === current.length) {
+        j++;
+        right = 0;
+      }
+    } while (
+      i < from.length &&
+      j < to.length &&
+      from[i]!.run === a.run &&
+      to[j]!.run === b.run
+    );
+    let props = b.props;
+    if (a.props !== b.props) {
+      if (a.props.includes("<w:rPrChange") || b.props.includes("<w:rPrChange")) return;
+      const current = xmlTree(b.props || "<w:rPr/>");
+      props = inside(
+        current.root,
+        current.inner(current.root) + writer("rPrChange", a.props || "<w:rPr/>")
+      );
+    }
+    const run = inside(
+      b.run!,
+      props + '<w:t xml:space="preserve">' + escapeXmlText(body) + "</w:t>"
+    );
+    xml += b.wrapper ? inside(b.wrapper, run) : run;
+  }
+  return xml;
+}
+
 export function revisedParagraph(
   before: string,
   after: string,
@@ -223,6 +280,14 @@ export function revisedParagraph(
   }
   const oldPieces = pieces(from);
   const newPieces = pieces(to);
+  if (
+    after.includes("<w:commentRangeStart") &&
+    !before.includes("<w:commentRangeStart") &&
+    oldPieces.map((p) => p.text).join("") === newPieces.map((p) => p.text).join("")
+  )
+    return after;
+  const formatting = trackFormatting(oldPieces, newPieces, writer);
+  if (formatting !== undefined) return inside(to.root, props + formatting);
   const parts = diffArrays(oldPieces, newPieces, {
     comparator: (a, b) => a.key === b.key,
   });
@@ -303,29 +368,149 @@ export function markBlock(xml: string, mark: Mark, writer: Writer): string {
     .children(tree.root)
     .filter((el) => el.tagName === "w:tr")
     .reverse()) {
-    const props = tree.children(row).find((el) => el.tagName === "w:trPr");
-    const change = writer(mark);
-    if (props)
-      result =
-        result.slice(0, props.start) +
-        inside(props, tree.inner(props) + change) +
-        result.slice(props.end);
-    else {
-      const at =
-        tree.children(row).find((el) => el.tagName === "w:tc")?.start ??
-        row.openEnd;
-      result =
-        result.slice(0, at) +
-        "<w:trPr>" +
-        change +
-        "</w:trPr>" +
-        result.slice(at);
-    }
+    result =
+      result.slice(0, row.start) +
+      markMember(tree.raw(row), "tr", mark, writer) +
+      result.slice(row.end);
   }
   return result;
 }
 
+function markMember(xml: string, tag: "tr" | "tc", mark: Mark, writer: Writer) {
+  const original = xmlTree(xml);
+  for (const p of original.elements.filter((el) => el.tagName === "w:p").reverse()) {
+    const source = original.raw(p);
+    if (
+      /<w:(?:ins|del|fldChar|sdt|drawing|pict|object|commentReference|instrText)\b/.test(
+        source
+      )
+    )
+      continue;
+    const para = xmlTree(source);
+    if (
+      para
+        .children(para.root)
+        .some((c) => !["w:pPr", "w:r", "w:hyperlink"].includes(c.tagName))
+    )
+      continue;
+    xml = xml.slice(0, p.start) + markBlock(source, mark, writer) + xml.slice(p.end);
+  }
+  const tree = xmlTree(xml);
+  const name = "w:" + tag + "Pr";
+  const props = tree.children(tree.root).find((el) => el.tagName === name);
+  const change = writer(tag === "tr" ? mark : mark === "ins" ? "cellIns" : "cellDel");
+  if (props)
+    return (
+      xml.slice(0, props.start) +
+      inside(props, tree.inner(props) + change) +
+      xml.slice(props.end)
+    );
+  const at =
+    tag === "tr"
+      ? tree.children(tree.root).find((el) => el.tagName === "w:tc")?.start ??
+        tree.root.openEnd
+      : tree.root.openEnd;
+  return xml.slice(0, at) + "<" + name + ">" + change + "</" + name + ">" + xml.slice(at);
+}
+
+function trackMembers(
+  old: Tree,
+  next: Tree,
+  tag: "tr" | "tc",
+  oldKeys: string[],
+  newKeys: string[],
+  writer: Writer,
+  kept: (before: string, after: string, i: number, j: number) => string
+) {
+  const children = (tree: Tree) =>
+    tree.children(tree.root).filter((el) => el.tagName === "w:" + tag);
+  const a = children(old),
+    b = children(next);
+  if (a.length !== oldKeys.length || b.length !== newKeys.length || !a.length || !b.length)
+    throw new Error("Cannot safely map tracked table changes to source rows.");
+  let i = 0,
+    j = 0,
+    content = "";
+  for (const part of diffArrays(oldKeys, newKeys)) {
+    for (let n = 0; n < part.value.length; n++) {
+      if (part.added) content += markMember(next.raw(b[j++]!), tag, "ins", writer);
+      else if (part.removed) content += markMember(old.raw(a[i++]!), tag, "del", writer);
+      else {
+        content += kept(old.raw(a[i]!), next.raw(b[j]!), i, j);
+        i++;
+        j++;
+      }
+    }
+  }
+  const xml = next.raw(next.root);
+  return xml.slice(0, b[0]!.start) + content + xml.slice(b[b.length - 1]!.end);
+}
+
 export function reviseTable(
+  before: string,
+  after: string,
+  writer: Writer,
+  original: TableNode,
+  current: TableNode
+): string {
+  const keys = (table: TableNode) =>
+    table.rows.map((row) => row.cells.map((c) => c.nodes[0]?.blockId ?? ""));
+  const a = keys(original),
+    b = keys(current);
+  if (JSON.stringify(a) === JSON.stringify(b)) return reviseParagraphs(before, after, writer);
+  const existing = new Set(a.flat()),
+    remaining = new Set(b.flat());
+  const rowKeys = (rows: string[][], other: Set<string>) =>
+    rows.map((row) => row.find((id) => other.has(id)) ?? row[0]!);
+  const old = xmlTree(before),
+    next = xmlTree(after);
+  let result = trackMembers(
+    old,
+    next,
+    "tr",
+    rowKeys(a, remaining),
+    rowKeys(b, existing),
+    writer,
+    (left, right, i, j) =>
+      trackMembers(xmlTree(left), xmlTree(right), "tc", a[i]!, b[j]!, writer, (l, r) =>
+        reviseParagraphs(l, r, writer)
+      )
+  );
+  const grid = (tree: Tree) =>
+    tree.children(tree.root).find((el) => el.tagName === "w:tblGrid");
+  const previous = grid(old),
+    currentGrid = grid(next);
+  if (previous && currentGrid) {
+    const oldCols = old.children(previous).filter((c) => c.tagName === "w:gridCol");
+    const newCols = next.children(currentGrid).filter((c) => c.tagName === "w:gridCol");
+    const priorRow = a.find((row) => row.some((id) => remaining.has(id)));
+    const nextRow = b.find((row) => row.some((id) => existing.has(id)));
+    let columns = next.inner(currentGrid);
+    if (
+      priorRow &&
+      nextRow &&
+      oldCols.length === priorRow.length &&
+      newCols.length === nextRow.length
+    ) {
+      let i = 0,
+        j = 0;
+      columns = "";
+      for (const part of diffArrays(priorRow, nextRow)) {
+        for (let n = 0; n < part.value.length; n++) {
+          columns += part.removed ? old.raw(oldCols[i]!) : next.raw(newCols[j++]!);
+          if (!part.added) i++;
+        }
+      }
+    }
+    const prior = "<w:tblGrid>" + old.inner(previous) + "</w:tblGrid>";
+    const change = columns === old.inner(previous) ? "" : writer("tblGridChange", prior);
+    const updated = inside(currentGrid, columns + change);
+    result = result.slice(0, currentGrid.start) + updated + result.slice(currentGrid.end);
+  }
+  return result;
+}
+
+function reviseParagraphs(
   before: string,
   after: string,
   writer: Writer

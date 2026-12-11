@@ -440,7 +440,7 @@ describe("applyDocxOps", () => {
     expect(success(applyDocxOps(model, [ops[0]])).refused).toEqual([]);
   });
 
-  it("does not yet restructure tables, and says so", async () => {
+  it("refuses body operations on individual cell paragraphs", async () => {
     const { model } = await loadDocx(TABLE + p("After"));
     const table = model.nodes[0]!;
     if (table.type !== "table") throw new Error("expected a table");
@@ -449,7 +449,6 @@ describe("applyDocxOps", () => {
     for (const op of [
       { op: "insertParagraphs", after: cell, paragraphs: [{ text: "x" }] },
       { op: "deleteBlock", block: cell },
-      { op: "setParagraphStyle", block: cell, align: "center" },
     ]) {
       const error = failure(applyDocxOps(model, [op]));
       expect(error.code).toBe("unsupported_target");

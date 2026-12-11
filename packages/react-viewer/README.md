@@ -123,6 +123,44 @@ const editedBytes = await document.getDocxBytes();
 
 `runTurn` represents your harness. Pass its original tool-call ID through every callback and await execution of the complete parsed arguments. The tool list uses JSON Schema. Each result has text `content`, optional `structuredContent`, and an `isError` flag for failures. Harnesses that accept executable tools can take `agent.tools` directly.
 
+### Editing operations
+
+The same `docx_edit({ ops })` call runs all eleven operations. Use block IDs from `docx_read` or `docx_find`. To inspect styling, pass `formatting: true` to `docx_read`. The additional tags count toward the read limit. A property marked `mixed` varies within the paragraph.
+
+| Operation | What it changes |
+| --- | --- |
+| `replaceText`, `setText` | Replace a quote or rewrite an entire paragraph, including text in table cells. |
+| `insertParagraphs`, `deleteBlock` | Insert paragraphs before or after a body block, or remove a paragraph or table. |
+| `splitParagraph`, `joinParagraphs` | Split before a quote, or join adjacent body paragraphs by `block` and `next`. Optional `text` separates the joined runs. The first paragraph supplies the paragraph style. |
+| `formatText` | Apply a partial `style` to a quote or whole paragraph. Supports fonts, size, emphasis, caps, character spacing, color, highlight, superscript, subscript and hyperlinks. |
+| `setParagraphStyle` | Set `heading`, `align` or `layout`. Layout covers spacing, indents, background, lists, page breaks before a paragraph, and keeping lines or paragraphs together. |
+| `insertTable` | Insert rectangular `rows` of text cells before or after a body block. Omit both anchors to append. |
+| `editTable` | Use the table ID with `insertRow`, `deleteRow`, `insertColumn` or `deleteColumn`. The one-based `index` selects the position. Insert at count plus one to append. Optional `values` supplies one string per new cell. |
+| `addComment` | Anchor a Word comment to a quote or an entire simple body paragraph. The host controls the author through `commentAuthor`, which defaults to `trackChanges.author` or `Assistant`. |
+
+```ts
+const agent = createDocxAgent(store, {
+  edits: "propose",
+  trackChanges: { author: "Editorial assistant" },
+  operations: ["formatText", "setParagraphStyle"],
+});
+
+await agent.callTool("docx_edit", {
+  ops: [
+    { op: "formatText", block, find: phrase, style: { bold: true, color: "#004488" } },
+    { op: "setParagraphStyle", block, layout: { afterPt: 6, lineSpacing: 1.5, keepNext: true } },
+  ],
+});
+```
+
+Omit `operations` to expose every operation. An empty array disables writing. Restricted calls are checked before execution, including streaming previews. Page insertion requires `insertParagraphs`. A batch containing a disabled operation is refused as a whole. Within an allowed batch, check `structuredContent.refused` for individual errors.
+
+Use `occurrence` to disambiguate repeated quotes. Style keys you omit keep their current values. Clear emphasis with `false`, a highlight with `"none"`, a raised or lowered baseline with `"baseline"`, and a link with `""`. Use `layout.list` with `"bullet"`, `"decimal"` or `"none"`. List levels start at zero. A negative `firstLinePt` creates a hanging indent.
+
+The operations target the document body. Resizing requires a rectangular table without merged cells, nested tables or pending structural revisions. Comment creation requires an unannotated source paragraph with simple runs. The tools refuse edits that would discard protected markup under the default loss policy. New structural or formatting edits appear when the tool call completes.
+
+### Reading and streaming
+
 For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block id with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` to continue from the same character boundary. Your harness controls how much conversation history to retain across calls.
 
 With a mounted editor, `docx_read({ page: 2 })` reads body text on the second physical page in the current layout. Each returned paragraph includes its `start` and `end` UTF-16 offsets. For a long page, send the same `page` number with the continuation cursor. The layout covers pages outside the viewport.
@@ -162,7 +200,7 @@ Use `renderReview` to provide your own design-system components. The callback re
 />
 ```
 
-Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can read `proposal.getSnapshot()`, subscribe to changes with `proposal.subscribe(listener)`, and use `proposal.accept({ only: indices, matchReview: true })` or `proposal.discard()`. The viewer shows open proposals as inline redlines. Downloading the document with a proposal open saves every pending edit as a native Word tracked change. The checkboxes control which edits **Accept selected** applies. Accepting finalizes the selected edits, and rejecting removes the proposal from the document and future downloads.
+Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can read `proposal.getSnapshot()`, subscribe to changes with `proposal.subscribe(listener)`, and use `proposal.accept({ only: indices, matchReview: true })` or `proposal.discard()`. The viewer shows open proposals as inline redlines. Downloading with a proposal open saves pending edits as native Word revisions. Comments are saved as Word comments and can be managed separately from tracked changes. The checkboxes control which edits **Accept selected** applies. Accepting finalizes the selected edits, and rejecting removes the proposal from the document and future downloads.
 
 Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
 

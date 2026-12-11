@@ -473,7 +473,7 @@ describe("docx_edit", () => {
       })
     ).toContain("cannot be added inside table cells yet");
     expect(await refusal({ op: "bold", block: `${tag}/1` })).toContain(
-      'Unknown op "bold". Use one of replaceText, setText, insertParagraphs, deleteBlock, setParagraphStyle.'
+      'Unknown op "bold". Use one of replaceText, setText, insertParagraphs, deleteBlock, setParagraphStyle, formatText, insertTable, editTable, addComment, splitParagraph, joinParagraphs.'
     );
     expect(await refusal({ op: "deleteBlock", block: `${tag}/42` })).toContain(
       "Ids come from the read and find tools"

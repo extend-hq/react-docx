@@ -79,6 +79,7 @@ export function DocxProposalReview(
               />{" "}
               {edit.label}
             </label>
+            {edit.context && <div>{edit.context}</div>}
             {edit.before !== undefined && (
               <div>
                 <del>{edit.before}</del>

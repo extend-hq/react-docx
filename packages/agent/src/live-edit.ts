@@ -3,7 +3,7 @@ import { applyDocxOps } from "./apply";
 import { findDocxBlock, indexDocxBlocks } from "./blocks";
 import { locateQuote, paragraphText } from "./text";
 import { changedSpan, countWords, revealWords, streamingTextPrefix, type WordFrame } from "./stream-words";
-import { runDocxEdit } from "./tools";
+import { runDocxEdit, type DocxToolsOptions } from "./tools";
 import { errorResult, type AgentTool, type AgentToolCallContext, type AgentToolResult } from "./tool";
 import type { DocxDocumentStore } from "./store";
 import type { DocxAgentSession, DocxBlockId, DocxNewParagraph, DocxOp } from "./types";
@@ -31,7 +31,7 @@ export interface DocxStreamText {
   text: string;
 }
 
-export interface LiveEditsOptions {
+export interface LiveEditsOptions extends Pick<DocxToolsOptions,"operations"|"commentAuthor"> {
   store: DocxDocumentStore;
   session: DocxAgentSession;
   /** The tools `createDocxTools` made, with edits applied directly. */
@@ -488,6 +488,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     const frame: WordFrame = { words: immediate ? Infinity : call.wordsPerFrame, pending: false };
     for (const [index, op] of ops.items.entries()) {
       const kind = completeString(partialField(op, "op"));
+      if (options.operations && !options.operations.some(name => name === kind)) continue;
       if (kind === "insertParagraphs") {
         const paragraphs = partialField(op, "paragraphs");
         const anchor = anchorOf(op);
@@ -636,7 +637,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     const { model: made, result } = runDocxEdit(
       base,
       pinned(call, input),
-      session.allowLoss === undefined ? {} : { allowLoss: session.allowLoss }
+      {allowLoss: session.allowLoss, operations: options.operations, commentAuthor: options.commentAuthor}
     );
 
     // One step from what is showing to what the edit made.

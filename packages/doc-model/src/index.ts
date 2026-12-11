@@ -11,6 +11,7 @@ import { normalizeDocModel } from "./normalize";
 import type { DocModel } from "./types";
 
 export * from "./types";
+export { revisionLinks, withRevisionLinks } from "./relationships";
 export type { DocxParseOptions } from "@extend-ai/react-docx-wasm";
 export { resolveImagePaintBounds, type ImagePaintRect } from "./image-paint";
 export { retainSourceDrawingXml } from "./source-paint";

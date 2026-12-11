@@ -1,3 +1,6 @@
+import type { DocxParagraphLayout, DocxTextStyle } from "./format";
+export type { DocxParagraphLayout, DocxTextStyle } from "./format";
+
 import type {
   DocModel,
   HeadingLevel,
@@ -53,8 +56,34 @@ export interface DocxNewParagraph {
 }
 
 export type DocxOp =
-  | { op: "insertAtOffset"; block: DocxBlockId; offset: number; expectedText: string;
-      text?: string; paragraphs?: DocxNewParagraph[]; ids?: DocxBlockId[] }
+  | ({ op: "splitParagraph"; ids?: DocxBlockId[] } & DocxTextTarget)
+  | { op: "joinParagraphs"; block: DocxBlockId; next: DocxBlockId; text?: string }
+  | ({ op: "formatText"; style: DocxTextStyle } & DocxBlockTarget)
+  | ({ op: "addComment"; text: string; author?: string } & DocxBlockTarget)
+  | {
+      op: "insertTable";
+      before?: DocxBlockId;
+      after?: DocxBlockId;
+      rows: string[][];
+      ids?: DocxBlockId[];
+    }
+  | {
+      op: "editTable";
+      block: DocxBlockId;
+      action: "insertRow" | "deleteRow" | "insertColumn" | "deleteColumn";
+      index: number;
+      values?: string[];
+      ids?: DocxBlockId[];
+    }
+  | {
+      op: "insertAtOffset";
+      block: DocxBlockId;
+      offset: number;
+      expectedText: string;
+      text?: string;
+      paragraphs?: DocxNewParagraph[];
+      ids?: DocxBlockId[];
+    }
   | ({ op: "replaceText"; replace: string } & DocxTextTarget)
   | { op: "setText"; block: DocxBlockId; text: string }
   | {
@@ -77,6 +106,7 @@ export type DocxOp =
       /** `null` turns a heading back into body text. */
       heading?: HeadingLevel | null;
       align?: ParagraphAlignment | null;
+      layout?: DocxParagraphLayout;
     };
 
 export type DocxOpName = DocxOp["op"];
@@ -251,11 +281,7 @@ export interface DocxAgentSession {
    * is how one edit out of several is discarded, also after later edits.
    * Returns whether anything changed.
    */
-  revert(
-    base: DocModel,
-    blocks: DocxBlockId[],
-    options?: DocxApplyOptions
-  ): boolean;
+  revert(base: DocModel, blocks: DocxBlockId[], options?: DocxApplyOptions): boolean;
   undo(): boolean;
   redo(): boolean;
   subscribe(listener: (event: DocxChangeEvent) => void): () => void;

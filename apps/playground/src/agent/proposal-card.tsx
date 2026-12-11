@@ -34,6 +34,9 @@ function renderReview(review: DocxProposalReviewRenderProps) {
               <div className="text-xs font-medium text-muted-foreground">
                 {edit.label}
               </div>
+              {edit.context && (
+                <div className="mt-1 whitespace-pre-wrap wrap-anywhere text-muted-foreground">{edit.context}</div>
+              )}
               {edit.before !== undefined && edit.before !== "" && (
                 <del className="mt-1 block whitespace-pre-wrap wrap-anywhere border-s-2 border-destructive/40 ps-2 text-muted-foreground decoration-destructive/60">
                   {edit.before}

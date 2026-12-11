@@ -433,6 +433,19 @@ const ALL_TARGETS = [
 ];
 
 describe.each(ALL_TARGETS)("agent harness: $name", (target) => {
+  it("passes rich formatting and table edits through the shared schema", async () => {
+    const bench = await openBench(target);
+    const turn = await bench.send('bold "one" and table after "Charlie"');
+    expectDone(turn);
+    const nodes = bench.store.getModel().nodes;
+    const paragraph = nodes[0]!;
+    expect(paragraph.type === "paragraph" && paragraph.children.some(run =>
+      run.type === "text" && run.text === "one" && run.style?.bold)).toBe(true);
+    expect(nodes[3]).toMatchObject({ type: "table", rows: [{ cells: [{}, {}] }, { cells: [{}, {}] }] });
+    expect(bench.store.undo()).toBe(true);
+    expect(bench.texts()).toEqual(ORIGINAL);
+  });
+
   it("streams the reply and executes tools with the model's call IDs and the user's context", async () => {
     const bench = await openBench(target);
     const prompt = 'replace "two" with "2"';

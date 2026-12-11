@@ -1,8 +1,11 @@
 import {
   normalizeDocModel,
+  revisionLinks,
+  withRevisionLinks,
   retainSourceDrawingXml,
   type DocModel,
   type DocNode,
+  type TableNode,
 } from "@extend-ai/react-docx-doc-model";
 import {
   createMinimalDocxPackage,
@@ -13,6 +16,7 @@ import {
   wasmBuildDocModelFromPackageSync,
   wasmModelToDocumentXmlSync,
 } from "@extend-ai/react-docx-wasm";
+import { deletedTableCells } from "./blocks";
 import { applyDocxOpsWithSteps } from "./apply";
 import {
   xmlTree,
@@ -23,7 +27,7 @@ import {
   revisionWriter,
   type RevisionAuthor,
 } from "./revision-xml";
-import { describeEdit, type DocxProposal } from "./proposal";
+import { describeEdit, matchesReview, type DocxProposal } from "./proposal";
 import type { DocxLossPolicy } from "./types";
 
 export type { RevisionAuthor as DocxRevisionAuthor };
@@ -58,14 +62,22 @@ function bodyOf(xml: string, model: DocModel) {
 function restoreIds(parsed: DocNode, source: DocNode): DocNode {
   parsed.blockId = source.blockId;
   if (parsed.type === "table" && source.type === "table") {
-    parsed.rows.forEach((row, r) =>
+    const deleted = deletedTableCells(parsed);
+    parsed.rows.forEach((row, r) => {
+      let column = 0;
       row.cells.forEach((cell, c) => {
-        const nodes = source.rows[r]?.cells[c]?.nodes;
+        if (deleted?.[r]?.has(c)) {
+          cell.nodes.forEach((node, i) => {
+            node.blockId = parsed.blockId + "/deleted/" + r + "/" + c + "/" + i;
+          });
+          return;
+        }
+        const nodes = source.rows[r]?.cells[column++]?.nodes;
         cell.nodes.forEach((child, i) => {
           if (nodes?.[i]) restoreIds(child, nodes[i]!);
         });
-      })
-    );
+      });
+    });
   }
   return parsed;
 }
@@ -78,6 +90,8 @@ function recordDocxRevisions(
   base?: OoxmlPackage
 ): DocModel {
   if (before === after) return before;
+  const links = [...new Set([...revisionLinks(before), ...revisionLinks(after)])];
+  base = withRevisionLinks(base, after.metadata.sourcePartNames?.document, links);
   const pkg = mapsToWasmPackage(base ?? createMinimalDocxPackage());
   const oldXml = wasmModelToDocumentXmlSync(retainSourceDrawingXml(before, base), pkg);
   const newXml = wasmModelToDocumentXmlSync(retainSourceDrawingXml(after, base), pkg);
@@ -142,7 +156,7 @@ function recordDocxRevisions(
       ? current
       : node.type === "paragraph"
       ? revisedParagraph(previous, current, writer)
-      : reviseTable(previous, current, writer);
+      : reviseTable(previous, current, writer, before.nodes[at] as TableNode, node);
     order.push({ node, xml, changed, leading });
   }
   for (; lastOld < before.nodes.length; lastOld++)
@@ -196,6 +210,7 @@ function recordDocxRevisions(
   );
   const metadata = {
     ...after.metadata,
+    ...(links.length ? {revisionLinks:links} : {}),
     sections: after.metadata.sections?.map((section) => ({
       ...section,
       startNodeIndex:
@@ -327,7 +342,7 @@ export function createDocxAgentRevisions(
           proposal.ops,
           entry.policy,
           (op, before) => {
-            if (describeEdit(op, before).before !== reviewed[index++]?.before)
+            if (!matchesReview(describeEdit(op, before), reviewed[index++]!))
               conflict = true;
           }
         );

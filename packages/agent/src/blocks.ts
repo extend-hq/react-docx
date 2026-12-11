@@ -4,6 +4,7 @@ import type {
   TableCellContentNode,
   TableNode,
 } from "@extend-ai/react-docx-doc-model";
+import { xmlTree } from "./revision-xml";
 import type { DocxBlockId } from "./types";
 
 export interface DocxBlockEntry {
@@ -45,6 +46,42 @@ const BODY = "body/";
 const HASH_START = /^docx:([0-9a-f]{3})/;
 const TAGGED = /^[0-9a-f]{3}\//;
 
+export function deletedTableCells(table: TableNode) {
+  if (!table.sourceXml?.includes("<w:cellDel")) return;
+  const tree = xmlTree(table.sourceXml);
+  const rows = tree
+    .children(tree.root)
+    .filter(
+      (r) =>
+        r.tagName === "w:tr" &&
+        !tree
+          .children(r)
+          .some(
+            (p) =>
+              p.tagName === "w:trPr" &&
+              tree.children(p).some((change) => change.tagName === "w:del")
+          )
+    );
+  if (rows.length !== table.rows.length) return;
+  return rows.map((r, i) => {
+    const cells = tree.children(r).filter((c) => c.tagName === "w:tc");
+    if (cells.length !== table.rows[i]!.cells.length) return new Set<number>();
+    return new Set(
+      cells.flatMap((c, j) =>
+        tree
+          .children(c)
+          .some(
+            (p) =>
+              p.tagName === "w:tcPr" &&
+              tree.children(p).some((change) => change.tagName === "w:cellDel")
+          )
+          ? [j]
+          : []
+      )
+    );
+  });
+}
+
 export function indexDocxBlocks(model: DocModel): DocxBlockIndex {
   const entries: DocxBlockEntry[] = [];
   const byId = new Map<DocxBlockId, DocxBlockEntry>();
@@ -65,8 +102,11 @@ export function indexDocxBlocks(model: DocModel): DocxBlockIndex {
       return;
     }
 
+    const deleted=deletedTableCells(node);
     node.rows.forEach((row, rowIndex) => {
+      let column = 0;
       row.cells.forEach((cell, cellIndex) => {
+        if (deleted?.[rowIndex]?.has(cellIndex)) return;
         let paragraphIndex = 0;
         const visit = (
           nodes: TableCellContentNode[],
@@ -99,7 +139,7 @@ export function indexDocxBlocks(model: DocModel): DocxBlockIndex {
             });
           }
         };
-        visit(cell.nodes, 1, { table: id, rowIndex, cellIndex });
+        visit(cell.nodes, 1, { table: id, rowIndex, cellIndex: column++ });
       });
     });
   });
