@@ -66,6 +66,7 @@ import type {
 } from "./chat";
 import clippyImage from "./clippy.webp";
 import "./clippy-motion.css";
+import { ClippyToolIcon, type ClippyAnimation } from "./clippy-tool-icon";
 import { createEditFollower } from "./follow";
 import type { LiveEditWriting } from "@extend-ai/react-docx/agent";
 import { ProposalCard } from "./proposal-card";
@@ -150,22 +151,20 @@ const UserRow = React.memo(function UserRow({
   );
 });
 
-type ClippyActivity = "thinking" | "working" | "reading" | "searching" | "writing";
-
-const TOOL_ACTIVITY = new Map<string, ClippyActivity>([
-  ["docx_read", "reading"],
-  ["docx_find", "searching"],
-  ["docx_edit", "writing"],
-  ["docx_insert_at_page", "writing"],
-]);
-
-function ClippyActivityIcon({ activity }: { activity: ClippyActivity }): React.ReactElement {
+function ClippyActivityIcon({ activity }: { activity: "thinking" | "working" }): React.ReactElement {
   return (
     <MarkerIcon className="flex h-5 w-7 justify-center">
       <img alt="" className="size-5 object-contain" data-clippy-activity={activity} src={clippyImage} />
     </MarkerIcon>
   );
 }
+
+const TOOL_ANIMATIONS = new Map<string, ClippyAnimation>([
+  ["docx_read", "CheckingSomething"],
+  ["docx_find", "Searching"],
+  ["docx_edit", "Writing"],
+  ["docx_insert_at_page", "Writing"],
+]);
 
 function ReasoningRow({
   part,
@@ -330,13 +329,16 @@ function prettyJson(value: unknown): string {
 function ToolRow({
   part,
   writing,
+  latest,
   onReveal,
 }: {
   part: ChatToolPart;
   writing: LiveEditWriting | undefined;
+  latest: boolean;
   onReveal(block: DocxBlockId): void;
 }): React.ReactElement {
   const summary = summarizeTool(part, writing !== undefined);
+  const animation = TOOL_ANIMATIONS.get(part.name);
   const writingBlock = writing?.blocks[writing.blocks.length - 1];
   const inputText =
     part.input !== undefined ? prettyJson(part.input) : part.inputText;
@@ -351,8 +353,15 @@ function ToolRow({
         )}
       >
         <CollapsibleTrigger className="group/row flex min-w-0 items-center gap-2 rounded-sm text-left outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-          {summary.active ? (
-            <ClippyActivityIcon activity={TOOL_ACTIVITY.get(part.name) ?? "working"} />
+          {animation ? (
+            <ClippyToolIcon
+              animation={animation}
+              active={summary.active}
+              justFinished={latest && part.state === "done"}
+              icon={summary.icon}
+            />
+          ) : summary.active ? (
+            <ClippyActivityIcon activity="working" />
           ) : (
             <MarkerIcon className="flex h-5 w-7 items-center justify-center">{summary.icon}</MarkerIcon>
           )}
@@ -581,6 +590,7 @@ const AssistantRow = React.memo(function AssistantRow({
           ) : (
             <ToolRow
               key={part.id}
+              latest={working && part === last}
               onReveal={onReveal}
               part={part}
               writing={writing.find((entry) => entry.toolCallId === part.id)}

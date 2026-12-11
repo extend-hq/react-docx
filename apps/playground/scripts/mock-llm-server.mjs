@@ -976,6 +976,12 @@ function decide(conversation) {
   const since = conversation.slice(lastUser + 1);
   const results = since.filter((message) => message.role === "tool");
 
+  const find = /^find "([^"]+)"$/i.exec(instruction);
+  if (find) {
+    if (!results.length) return { text: "", calls: [{ name: "docx_find", input: { query: find[1] } }] };
+    return { text: results.at(-1).text, calls: [] };
+  }
+
   const pageEdit = /^insert (text|paragraph) "([^"]+)" at (top|end) of page (\d+)$/i.exec(instruction);
   if (pageEdit) {
     const [, kind, text, edge, number] = pageEdit;

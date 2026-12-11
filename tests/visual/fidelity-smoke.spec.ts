@@ -144,6 +144,57 @@ test("reveals a buffered paragraph on the page with a fading foreground", async 
   }
 });
 
+test("plays Clippy sprite frames for reading, searching, and writing", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+      new MutationObserver(() => {
+        for (const sprite of document.querySelectorAll<HTMLElement>("[data-clippy-sprite] > div")) {
+          const animation = sprite.parentElement!.dataset.clippySprite!;
+          if (!sessionStorage.getItem(animation) && sprite.style.backgroundImage.startsWith('url("data:image/png')
+            && sprite.style.backgroundPosition && sprite.style.backgroundPosition !== "0px 0px") {
+            sessionStorage.setItem(animation, sprite.style.backgroundPosition);
+          }
+        }
+      }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["style"] });
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "activity.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    await page.getByRole("button", { name: "Open agent" }).click();
+    const composer = page.getByRole("textbox", { name: "Message the assistant" });
+    const send = async (prompt: string) => {
+      await composer.fill(prompt);
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+    };
+    await send('replace "page one" with "first page"');
+    await expect.poll(() => page.evaluate(() => [
+      sessionStorage.getItem("CheckingSomething"), sessionStorage.getItem("Writing"),
+    ])).toEqual([expect.stringMatching(/^-\d+px -1488px$/), expect.stringMatching(/^-\d+px -1860px$/)]);
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+    await send('find "first page"');
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem("Searching")))
+      .toMatch(/^-\d+px -2511px$/);
+    await expect(page.locator("[data-clippy-sprite] > div")).toHaveCount(0);
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.evaluate(() => sessionStorage.removeItem("Searching"));
+    await send('find "first page"');
+    await expect(page.locator('[data-clippy-sprite="Searching"] + img')).toBeVisible();
+    await expect(page.locator("[data-clippy-sprite] > div")).toHaveCount(0);
+    await expect(page.locator("[data-clippy-sprite]")).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem("Searching"))).toBeNull();
+  } finally {
+    await server.close();
+  }
+});
+
 for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
   test(`inserts at both edges of a split page with ${harness}`, async ({ page }) => {
     const server = await startMockLlmServer({ chunkDelayMs: 0 });

@@ -30,6 +30,7 @@
     "@vercel/analytics": "^1.5.0",
     "ai": "^7.1.4",
     "class-variance-authority": "^0.7.1",
+    "clippyjs": "0.1.0",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "date-fns": "^4.1.0",
