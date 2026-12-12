@@ -16,11 +16,11 @@ import { FrameworkTurn, frameworkConversation } from "./framework-turn";
 import {
   apiKeyOf,
   baseURLOf,
+  googleThinkingConfig,
   harnessError,
   incompleteReplyError,
   kindForStatus,
   maxStepsOf,
-  showsThoughts,
   throwIfAborted,
   toolResultText,
   userText,
@@ -150,13 +150,13 @@ export function createConversation(): AgentConversation {
       const session = await sessions.createSession(identity);
       for (const event of history) await sessions.appendEvent({ session, event });
       const model = new PlaygroundGemini(turn);
+      const thinkingConfig = googleThinkingConfig(request.config.model, "LOW") as
+        NonNullable<LlmRequest["config"]>["thinkingConfig"];
       const agent = new LlmAgent({
         name: "document_assistant",
         instruction: async () => request.system,
         model,
-        generateContentConfig: showsThoughts(request.config.model)
-          ? { thinkingConfig: { includeThoughts: true } }
-          : undefined,
+        generateContentConfig: thinkingConfig ? { thinkingConfig } : undefined,
         tools: request.tools.map((def) => new DocumentTool(def, turn)),
       });
       const runner = new Runner({ appName: identity.appName, agent, sessionService: sessions });

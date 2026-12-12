@@ -3,14 +3,7 @@
  * model call at a time, over either of OpenAI's two APIs. `openaiApiOf` in
  * ./shared says which.
  *
- * The Responses API is the one OpenAI's own current models need. From GPT-5.4
- * on they take function tools over Chat Completions only with
- * `reasoning_effort` set to "none", which this harness does not send, and the
- * ones that cannot switch their reasoning off (GPT-6.2 Astra and Sol, GPT-6
- * Astra, GPT-6.1 Sol) take none there at all: OpenAI answers such a request
- * with an error. See https://developers.openai.com/api/docs/guides/reasoning
- * and https://developers.openai.com/api/docs/guides/migrate-to-responses.
- * It is also the one that shows a model's reasoning, as summaries, where the
+ * Responses supports tools alongside reasoning and shows summaries where the
  * model writes them and the organization is allowed them.
  *
  * Chat Completions is the one that OpenAI-compatible servers and gateways
@@ -69,6 +62,7 @@ import {
   maxStepsOf,
   notRunResult,
   openaiApiOf,
+  openaiReasoningEffort,
   readStream,
   refusesReasoningSummary,
   runToolCall,
@@ -536,7 +530,8 @@ function responseParams(
   history: readonly ResponseItem[],
   refused: RefusedExtras
 ): OpenAI.Responses.ResponseCreateParamsStreaming {
-  const reasons = isOpenAIReasoningModel(request.config.model);
+  const reasons = isOpenAIReasoningModel(request.config.model) && !refused.encryptedContent;
+  const effort = openaiReasoningEffort(request);
   return {
     model: request.config.model,
     ...(request.system ? { instructions: request.system } : {}),
@@ -557,12 +552,13 @@ function responseParams(
       : {}),
     // Nothing is kept on OpenAI's servers: the conversation is in `input`.
     store: false,
-    ...(reasons && !refused.encryptedContent
-      ? { include: ["reasoning.encrypted_content" as const] }
-      : {}),
-    ...(reasons && !refused.summary
-      ? { reasoning: { summary: "auto" as const } }
-      : {}),
+    ...(reasons && { include: ["reasoning.encrypted_content" as const] }),
+    ...(reasons && (effort || !refused.summary) && {
+      reasoning: {
+        ...(effort && { effort }),
+        ...(!refused.summary && { summary: "auto" as const }),
+      },
+    }),
     stream: true,
   };
 }
@@ -743,6 +739,7 @@ async function streamCompletion(
   const stream = await client.chat.completions.create(
     {
       model: request.config.model,
+      reasoning_effort: openaiReasoningEffort(request),
       messages,
       ...(request.tools.length > 0
         ? {

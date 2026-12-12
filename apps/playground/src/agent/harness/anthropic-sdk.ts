@@ -229,6 +229,7 @@ async function streamReply(
   }
   if (takesAdaptiveThinking(config.model)) {
     params.thinking = { type: "adaptive", display: "summarized" };
+    params.output_config = { effort: "low" };
   }
   // Only Anthropic's own API is known to take this. A proxy or gateway at a
   // custom address may reject it, and a turn can do without.

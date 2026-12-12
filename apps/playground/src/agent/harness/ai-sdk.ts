@@ -51,7 +51,6 @@ import {
   CUT_OFF,
   ReasoningEvents,
   STOPPED_FIRST,
-  showsThoughts,
   ToolCallEvents,
   TurnUsage,
   abortError,
@@ -61,6 +60,7 @@ import {
   busyError,
   causeText,
   errorText,
+  googleThinkingConfig,
   harnessError,
   hasServerFallback,
   incompleteReplyError,
@@ -69,6 +69,7 @@ import {
   maxStepsOf,
   notRunResult,
   openaiApiOf,
+  openaiReasoningEffort,
   readStream,
   refusesReasoningSummary,
   runParsedToolCall,
@@ -169,10 +170,7 @@ class AiSdkConversation implements AgentConversation {
         ...(request.config.provider === "anthropic"
           ? { maxOutputTokens: ANTHROPIC_MAX_OUTPUT_TOKENS }
           : {}),
-        providerOptions: providerOptionsFor(
-          request.config,
-          this.skipReasoningSummary
-        ),
+        providerOptions: providerOptionsFor(request, this.skipReasoningSummary),
         onStepEnd: (step) => {
           // A step that broke off has no place in the history.
           if (step.finishReason !== "error" && step.finishReason !== "interrupted") {
@@ -357,9 +355,10 @@ async function languageModel(config: AgentModelConfig): Promise<LanguageModel> {
 }
 
 function providerOptionsFor(
-  config: AgentModelConfig,
+  request: AgentTurnRequest,
   skipReasoningSummary: boolean
 ): ProviderOptions {
+  const { config } = request;
   const direct = baseURLOf(config) === undefined;
   switch (config.provider) {
     case "anthropic":
@@ -368,7 +367,7 @@ function providerOptionsFor(
           // Has the API send a tool input as the model writes it.
           toolStreaming: true,
           ...(takesAdaptiveThinking(config.model)
-            ? { thinking: { type: "adaptive", display: "summarized" } }
+            ? { thinking: { type: "adaptive", display: "summarized" }, effort: "low" }
             : {}),
           // Only Anthropic's own API is known to take this.
           ...(direct && hasServerFallback(config.model)
@@ -376,23 +375,23 @@ function providerOptionsFor(
             : {}),
         },
       };
-    case "openai":
-      // Both settings belong to the Responses API. The provider package
-      // would not send them over Chat Completions, only warn about them.
-      return openaiApiOf(config) === "responses"
-        ? {
-            openai: {
-              // Nothing is kept on OpenAI's servers: the history is sent
-              // whole with every call.
-              store: false,
-              ...(skipReasoningSummary ? {} : { reasoningSummary: "auto" }),
-            },
-          }
-        : {};
-    case "google":
-      return showsThoughts(config.model)
-        ? { google: { thinkingConfig: { includeThoughts: true } } }
-        : {};
+    case "openai": {
+      const reasoningEffort = openaiReasoningEffort(request);
+      return {
+        openai: {
+          ...(reasoningEffort && { reasoningEffort }),
+          ...(openaiApiOf(config) === "responses" && {
+            store: false,
+            // Omitting the setting with effort enabled requests detailed summaries.
+            reasoningSummary: skipReasoningSummary ? null : "auto",
+          }),
+        },
+      };
+    }
+    case "google": {
+      const thinkingConfig = googleThinkingConfig(config.model, "low");
+      return thinkingConfig ? { google: { thinkingConfig } } : {};
+    }
     default:
       return {};
   }

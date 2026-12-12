@@ -20,6 +20,7 @@ import {
   isRecord,
   maxStepsOf,
   openaiApiOf,
+  openaiReasoningEffort,
   parseToolInput,
   throwIfAborted,
   toolResultText,
@@ -77,6 +78,7 @@ export function createConversation(): AgentConversation {
     async (turn) => {
       const { request, events } = turn;
       const responses = openaiApiOf(request.config) === "responses";
+      const effort = openaiReasoningEffort(request);
       const slots = new Map<string, string>();
       const previous = history;
       let stopped: "refused" | "length" | undefined;
@@ -89,6 +91,7 @@ export function createConversation(): AgentConversation {
         configuration: { baseURL: baseURLOf(request.config), dangerouslyAllowBrowser: true },
         streaming: true,
         maxRetries: 0,
+        ...(effort && { reasoning: { effort } }),
         ...(responses
           ? {
               zdrEnabled: true,

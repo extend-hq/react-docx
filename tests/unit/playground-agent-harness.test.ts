@@ -10,6 +10,7 @@ import {
 } from "@extend-ai/react-docx-agent";
 import { loadHarness } from "../../apps/playground/src/agent/harness/index";
 import { openaiApiOf } from "../../apps/playground/src/agent/harness/shared";
+import { PROVIDERS } from "../../apps/playground/src/agent/settings";
 import {
   AgentHarnessError,
   type AgentConversation,
@@ -432,7 +433,47 @@ const ALL_TARGETS = [
   target("google-adk", "google"),
 ];
 
+it.each(ALL_TARGETS.filter(({ provider }) => provider === "google"))(
+  "$name uses a token budget on older Gemini models",
+  async target => {
+    const bench = await openBench({ ...target, model: "gemini-2.5-pro" });
+    const turn = await bench.send('replace "two" with "2"');
+    expectDone(turn);
+    for (const { body } of turn.requests) {
+      expect(body).toMatchObject({
+        generationConfig: { thinkingConfig: { thinkingBudget: 512, includeThoughts: true } },
+      });
+      expect(body).not.toHaveProperty("generationConfig.thinkingConfig.thinkingLevel");
+    }
+  }
+);
+
 describe.each(ALL_TARGETS)("agent harness: $name", (target) => {
+  if (target.provider !== "openai" || target.openaiApi === "responses") {
+    it.each(PROVIDERS[target.provider].models)("uses low effort across tool steps with $id", async ({ id }) => {
+      const bench = await openBench({ ...target, model: id });
+      const turn = await bench.send('replace "two" with "2"');
+      expectDone(turn);
+      expect(turn.requests).toHaveLength(3);
+      for (const { body } of turn.requests) {
+        if (target.provider === "openai") {
+          expect(body).toMatchObject({ reasoning: { effort: "low" } });
+        } else if (target.provider === "anthropic") {
+          expect(body).toMatchObject({ output_config: { effort: "low" }, thinking: { type: "adaptive" } });
+        } else {
+          expect(body).toMatchObject({
+            generationConfig: {
+              thinkingConfig: {
+                includeThoughts: true,
+                thinkingLevel: target.harness === "google-adk" ? "LOW" : "low",
+              },
+            },
+          });
+        }
+      }
+    });
+  }
+
   it("passes rich formatting and table edits through the shared schema", async () => {
     const bench = await openBench(target);
     const turn = await bench.send('bold "one" and table after "Charlie"');
@@ -468,6 +509,13 @@ describe.each(ALL_TARGETS)("agent harness: $name", (target) => {
     expect(turn.requests).toHaveLength(3);
     for (const request of turn.requests) {
       expect(request).toMatchObject({ path: endpointOf(target), model: target.model });
+      if (target.provider === "openai") {
+        expect(request.body).not.toHaveProperty("reasoning.effort");
+        expect(request.body).not.toHaveProperty("reasoning_effort");
+      }
+      if (target.provider === "google") {
+        expect(request.body).not.toHaveProperty("generationConfig.thinkingConfig.thinkingLevel");
+      }
       if (target.harness === "google-adk") expect(request.system).toContain(SYSTEM);
       else expect(request.system).toBe(SYSTEM);
       expect(request.conversation[0]).toEqual({ role: "user", text: `${context}\n\n${prompt}` });
@@ -1091,7 +1139,7 @@ describe("agent harness: a reasoning model over Responses", () => {
         expect(body.previous_response_id).toBeUndefined();
         expect(body.input.some((item) => item.type === "item_reference")).toBe(false);
         expect(body.include).toEqual(["reasoning.encrypted_content"]);
-        expect(body.reasoning).toEqual({ summary: "auto" });
+        expect(body.reasoning).toEqual({ summary: "auto", effort: "low" });
       }
       // Each reply's reasoning goes back in front of the call it led to. The
       // mock rejects a call without it, and reasoning that is not whole.
@@ -1132,7 +1180,7 @@ describe("agent harness: a reasoning model over Responses", () => {
       const bodies = turn.requests.map((request) => request.body as ResponsesBody);
       expect(bodies).toHaveLength(3);
       for (const body of bodies) {
-        expect(body.reasoning?.summary).toBeUndefined();
+        expect(body.reasoning).toEqual({ effort: "low" });
         // The reasoning itself still goes back and forth.
         expect(body.include).toEqual(["reasoning.encrypted_content"]);
       }
@@ -1326,23 +1374,19 @@ describe("agent harness: an OpenAI model that takes no tools over Chat Completio
     expect(bench.texts()).toEqual(["Alpha one", "Bravo 2", "Charlie three"]);
   });
 
-  it("where switching the reasoning off is enough, ai-sdk does so and openai-sdk gets the server's answer", async () => {
-    // GPT-6 Luna takes tools over Chat Completions with `reasoning_effort`
-    // "none". The provider package sends that by itself. The OpenAI SDK
-    // harness leaves a model's settings alone.
-    const viaAiSdk = await openBench({ ...TARGETS[3]!, model: "gpt-6-luna" });
-    const done = await viaAiSdk.send('replace "two" with "2"');
-    expectDone(done);
-    expect((done.requests[0]!.body as { reasoning_effort?: string }).reasoning_effort).toBe(
-      "none"
-    );
-
-    const viaOpenAiSdk = await openBench({ ...TARGETS[1]!, model: "gpt-6-luna" });
-    const refused = await viaOpenAiSdk.send('replace "two" with "2"');
-    const error = expectHarnessError(refused.error, "bad-request");
-    expect(error.message).toContain("reasoning_effort");
-    expect(refused.events).toEqual([]);
-  });
+  it.each([...OPENAI_TARGETS, target("langchain", "openai")])(
+    "$name uses the lowest compatible tool setting over Chat Completions",
+    async (target) => {
+      for (const [model, effort] of [["gpt-6-luna", "none"], ["gpt-6.1-terra", "none"], ["gpt-5-mini", "low"]] as const) {
+        const bench = await openBench({ ...target, model });
+        const turn = await bench.send('replace "two" with "2"');
+        expectDone(turn);
+        for (const { body } of turn.requests) {
+          expect(body).toMatchObject({ reasoning_effort: effort });
+        }
+      }
+    }
+  );
 });
 
 describe("loadHarness", () => {

@@ -112,8 +112,8 @@ export function anthropicBaseURLOf(
 /**
  * Which of OpenAI's two APIs a conversation speaks: the one the settings
  * name, and where they name none, the one the address calls for. OpenAI's own
- * address gets the Responses API, the only one over which its current models
- * take tool calls. A custom address gets Chat Completions, which is what
+ * address gets the Responses API, which supports tools alongside reasoning.
+ * A custom address gets Chat Completions, which is what
  * compatible servers and gateways implement.
  */
 export function openaiApiOf(config: AgentModelConfig): AgentOpenAIApi {
@@ -123,9 +123,15 @@ export function openaiApiOf(config: AgentModelConfig): AgentOpenAIApi {
   return baseURLOf(config) === undefined ? "responses" : "chat";
 }
 
-/** Gemini models with support for thought summaries. */
-export function showsThoughts(model: string): boolean {
-  return /^gemini-/.test(model) && !/^gemini-(?:1\.|2\.0)/.test(model);
+export function googleThinkingConfig(model: string, low: "low" | "LOW") {
+  if (!/^gemini-/.test(model) || /^gemini-(?:1\.|2\.0)/.test(model)) return;
+  if (/^gemini-[34][.-]/.test(model) && !model.includes("image")) {
+    return { includeThoughts: true, thinkingLevel: low };
+  }
+  if (/^gemini-2\.5-(?:pro|flash|flash-lite)$/.test(model)) {
+    return { includeThoughts: true, thinkingBudget: 512 };
+  }
+  return { includeThoughts: true };
 }
 
 /** One conversation answers one message at a time. */
@@ -726,6 +732,19 @@ export function isOpenAIReasoningModel(model: string): boolean {
     Number(gpt[1]) >= 5 &&
     !(gpt[2] === undefined && (gpt[3]?.startsWith("chat") ?? false))
   );
+}
+
+/** Keep tool calls available on models that require reasoning off over Chat Completions. */
+export function openaiReasoningEffort({ config, tools }: AgentTurnRequest): "low" | "none" | undefined {
+  const model = config.model.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  if (!isOpenAIReasoningModel(model) || /-(?:chat|pro)(?:-|$)|^o1-(?:mini|preview)$/.test(model)) {
+    return;
+  }
+  if (tools.length && openaiApiOf(config) === "chat") {
+    if (/^gpt-(?:5\.[456]|6-(?:luna|sol)|6\.1-terra)(?:-|$)/.test(model)) return "none";
+    if (/^gpt-(?:[6-9]|\d{2,})/.test(model)) return;
+  }
+  return "low";
 }
 
 /**
