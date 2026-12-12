@@ -3,8 +3,8 @@ import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type Li
 import type { DocxProposal } from "./proposal";
 import { createDocxSession, type DocxSessionOptions } from "./session";
 import type { DocxDocumentStore } from "./store";
-import { bindAgentTools, type AgentToolSet } from "@extend-ai/agent-core";
-import { errorResult, type AgentToolResult } from "./tool";
+import { createToolTurn, type AgentToolSet } from "@extend-ai/agent-core";
+import { errorResult } from "./tool";
 import { createTurnTools, type DocxTools, type DocxToolsOptions } from "./tools";
 
 export interface DocxAgentOptions extends DocxSessionOptions, DocxToolsOptions {
@@ -81,39 +81,29 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
   const live = options.streaming && edits === "apply" && !options.trackChanges
     ? createLiveEdits({ store, session, operations: options.operations, commentAuthor, tools: kit.tools, onText: options.onStreamText })
     : undefined;
-  const calls = new Map<string, Promise<AgentToolResult>>();
-  let settled = false;
+  const turn = createToolTurn();
   const settle = () => {
-    settled = true;
+    turn.settle();
     options.signal?.removeEventListener("abort", settle);
     live?.settle();
-    calls.clear();
   };
   if (live && !options.signal?.aborted) {
     options.signal?.addEventListener("abort", settle, { once: true });
   }
-  const bound = bindAgentTools(live?.tools ?? kit.tools, async (tool, input, context) => {
-    if ((tool.name === "docx_edit" || tool.name === "docx_insert_at_page") && (options.trackChanges || edits === "propose")) await initWasm();
-    return settled || options.signal?.aborted
-      ? errorResult("The turn was stopped.")
-      : tool.execute(input, { ...context, turnId });
-  }, calls);
+  const bound = turn.bind(live?.tools ?? kit.tools, async (tool, input, context) => {
+    if ((tool.name === "docx_edit" || tool.name === "docx_insert_at_page") && (options.trackChanges || edits === "propose")) {
+      await initWasm();
+    }
+    if (options.signal?.aborted) return errorResult("The turn was stopped.");
+    return turn.cancellation(context.toolCallId) ?? tool.execute(input, { ...context, turnId });
+  });
   return {
     ...kit,
     ...bound,
     ...(live ? {
       stream: {
         handle(event: DocxToolStreamEvent) {
-          if (settled || options.signal?.aborted) return;
-          if (calls.has(event.id)) {
-            if (event.type === "tool-abandoned") live.handle(event, turnId);
-            return;
-          }
-          live.handle(event, turnId);
-          if (event.type === "tool-abandoned" || event.type === "tool-result") {
-            const result = event.type === "tool-result" ? event.result : errorResult("The tool call was abandoned.");
-            calls.set(event.id, Promise.resolve(result));
-          }
+          if (!options.signal?.aborted && turn.observe(event)) live.handle(event, turnId);
         },
         flush: live.flush,
         settle,

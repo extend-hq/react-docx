@@ -26,7 +26,7 @@
     "diff": "8.0.3"
   },
   "devDependencies": {
-    "@extend-ai/agent-core": "github:extend-hq/duke-office#136b5e58ea139d842efb928eb38b6703b05c81f9&path:packages/agent-core"
+    "@extend-ai/agent-core": "github:extend-hq/duke-office#5610f25c516b814c0ae9fdb0e6208cf2a620af93&path:packages/agent-core"
   },
   "scripts": {
     "build": "tsup src/index.ts --format esm,cjs --dts --sourcemap --clean",

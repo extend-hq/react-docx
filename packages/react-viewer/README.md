@@ -170,6 +170,8 @@ For direct edits with tracking off, `streaming: true` writes new paragraphs, quo
 
 To stream a turn, forward the same tool-call ID through each callback and settle the stream on exit.
 
+Use a fresh ID for each new call. Retrying a completed ID returns the cached result. After `tool-abandoned`, the same ID cannot start an edit. Calling `settle()` closes the turn to further calls.
+
 ```ts
 const agent = createDocxAgent(store, { streaming: true, signal });
 
