@@ -1,3 +1,4 @@
+import { wasmReviewReady } from "@extend-ai/react-docx-wasm";
 import type {
   DocModel,
   DocNode,
@@ -83,6 +84,8 @@ function normalizeTableCellContent(node: TableCellContentNode, context: Normaliz
 function normalizeTrackedHighlights(paragraph: ParagraphNode): void {
   const xml = paragraph.sourceXml;
   if (!xml?.includes("<w:rPrChange") || !xml.includes("<w:highlight")) return;
+  // Prebuilt models can be normalized before the host configures or loads WASM.
+  if (!wasmReviewReady()) return;
 
   // A nested prior color can be picked up as the current color when the new run has none.
   // Use revision ranges so adjacent runs and the original review markup stay intact.
