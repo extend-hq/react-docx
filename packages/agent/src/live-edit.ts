@@ -1,3 +1,4 @@
+import type { AgentToolStreamEvent } from "@extend-ai/agent-core";
 import { diffDocxBlocks, revertDocxBlocks } from "./diff";
 import { applyDocxOps } from "./apply";
 import { findDocxBlock, indexDocxBlocks } from "./blocks";
@@ -17,12 +18,7 @@ import {
 } from "./partial-json";
 export { streamingTextPrefix } from "./stream-words";
 
-export type DocxToolStreamEvent =
-  | { type: "tool-start"; id: string; name: string }
-  | { type: "tool-input-delta"; id: string; delta: string }
-  | { type: "tool-input"; id: string; input: unknown }
-  | { type: "tool-result"; id: string; result: AgentToolResult }
-  | { type: "tool-abandoned"; id: string };
+export type DocxToolStreamEvent = AgentToolStreamEvent;
 
 export interface DocxStreamText {
   block: DocxBlockId;

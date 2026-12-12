@@ -213,6 +213,47 @@ describe("backend agent extension", () => {
     expect(bodyTexts(document.getModel())).toEqual(["Suggested"]);
   });
 
+  it("accepts only checked edits by default and leaves an invalid selection open", async () => {
+    const { pkg } = await loadDocx(p("First") + p("Second"));
+    const document = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+    const agent = createDocxAgent(document, { edits: "propose" });
+    await agent.callTool("docx_edit", {
+      ops: [
+        { op: "setText", block: "body/0", text: "One" },
+        { op: "setText", block: "body/1", text: "Two" },
+      ],
+    });
+    const proposal = agent.getProposal()!;
+    proposal.setSelected(0, false);
+    proposal.setSelected(1, false);
+    expect(proposal.accept().ok).toBe(false);
+    proposal.setSelected(1, true);
+    for (const only of [[], [-1], [1, 2], [0.5]]) {
+      expect(proposal.accept({ only }).ok).toBe(false);
+    }
+    expect(proposal.status).toBe("open");
+    expect(document.canUndo()).toBe(false);
+    expect(bodyTexts(document.getModel())).toEqual(["First", "Second"]);
+    expect(proposal.accept().ok).toBe(true);
+    expect(proposal.getSnapshot().acceptedIndices).toEqual([1]);
+    expect(bodyTexts(document.getModel())).toEqual(["First", "Two"]);
+    expect(document.undo()).toBe(true);
+    expect(bodyTexts(document.getModel())).toEqual(["First", "Second"]);
+  });
+
+  it("allows an explicit selection to override the checkboxes once", async () => {
+    const document = await open();
+    const agent = createDocxAgent(document, { edits: "propose" });
+    await agent.callTool("docx_edit", {
+      ops: [{ op: "insertParagraphs", paragraphs: [{ text: "Extra" }] }],
+    });
+    const proposal = agent.getProposal()!;
+    proposal.setSelected(0, false);
+    expect(proposal.accept({ only: [0, 0] }).ok).toBe(true);
+    expect(proposal.getSnapshot().acceptedIndices).toEqual([0]);
+    expect(bodyTexts(document.getModel())).toEqual(["Original", "Extra"]);
+  });
+
   it("keeps dependent edits pending when their prerequisite is unchecked", async () => {
     const document = await open();
     const agent = createDocxAgent(document, { edits: "propose" });
@@ -224,10 +265,10 @@ describe("backend agent extension", () => {
     const proposal = agent.getProposal()!;
     proposal.setSelected(0, false);
     expect(proposal.getSnapshot().edits.map(item => item.before)).toEqual(["Original", "Intermediate"]);
-    expect(proposal.accept({ only: proposal.getSnapshot().selected }).ok).toBe(false);
+    expect(proposal.accept().ok).toBe(false);
     expect(document.canUndo()).toBe(false);
     proposal.setSelected(0, true);
-    expect(proposal.accept({ only: proposal.getSnapshot().selected, matchReview: true }).ok).toBe(true);
+    expect(proposal.accept().ok).toBe(true);
     expect(proposal.getSnapshot().acceptedIndices).toEqual([0, 1]);
     expect(bodyTexts(document.getModel())).toEqual(["Final"]);
   });

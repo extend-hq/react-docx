@@ -1,3 +1,4 @@
+import { proposalSelection, type ProposalAcceptOptions, type ProposalSnapshot } from "@extend-ai/agent-core";
 import { formattingSummary, layoutSummary } from "./format";
 import { findDocxBlock, indexDocxBlocks } from "./blocks";
 import { locateQuote, paragraphText } from "./text";
@@ -30,8 +31,7 @@ export type DocxProposalResult =
     }
   | { ok: false; error: DocxOpError };
 
-export interface DocxProposalAcceptOptions extends DocxApplyOptions {
-  only?: readonly number[];
+export interface DocxProposalAcceptOptions extends DocxApplyOptions, ProposalAcceptOptions {
   /** Defaults to true. Set false only to replay edits without checking the reviewed content. */
   matchReview?: boolean;
 }
@@ -45,12 +45,7 @@ export interface DocxProposalEdit {
   after?: string;
 }
 
-export interface DocxProposalSnapshot {
-  status: DocxProposal["status"];
-  edits: readonly DocxProposalEdit[];
-  selected: readonly number[];
-  acceptedIndices: readonly number[];
-}
+export interface DocxProposalSnapshot extends ProposalSnapshot<DocxProposalEdit> {}
 
 export function matchesReview(edit: DocxProposalEdit, reviewed: DocxProposalEdit) {
   return edit.before === reviewed.before && edit.context === reviewed.context;
@@ -249,10 +244,9 @@ export interface DocxProposal {
   /** Brings the preview up to date after the document changed underneath. */
   refresh(): DocxProposalResult;
   /**
-   * Applies the proposed edits as one undo step and closes the proposal. With
-   * `only`, just the edits at those positions in `ops` are applied and the
-   * rest are dropped; that fails, applying nothing, if a kept edit depends on
-   * a dropped one, such as an edit to a block a dropped edit would have added.
+   * Applies the checked edits in one undo step, discarding unchecked edits.
+   * An explicit selection overrides the checkboxes. A failed selection keeps
+   * the proposal open without changing the document.
    */
   accept(options?: DocxProposalAcceptOptions): DocxApplyResult;
   discard(): void;
@@ -436,10 +430,15 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
         return { ok: false, revision: session.getRevision(), error: closed() };
       }
       const { only, matchReview = true, ...rest } = applyOptions;
-      const included = only && new Set(only);
-      const selected = ops
-        .map((_, i) => i)
-        .filter((i) => !included || included.has(i));
+      const selection = proposalSelection(snapshot, only);
+      if (!selection.ok) {
+        return {
+          ok: false,
+          revision: session.getRevision(),
+          error: { ...selection.error, code: "invalid_op" },
+        };
+      }
+      const selected = selection.indices;
       const kept = selected.map((i) => ops[i]!);
       if (
         matchReview &&

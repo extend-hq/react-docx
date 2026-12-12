@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 
 const bundledWorkspacePackages = [
   "@extend-ai/office-fonts",
+  "@extend-ai/agent-core",
   "@extend-ai/react-docx-agent",
   "diff",
   "@extend-ai/react-docx-doc-model",

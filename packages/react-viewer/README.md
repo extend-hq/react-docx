@@ -196,7 +196,9 @@ With a live editor, `agent.getContext()` provides the current selection and visi
 
 Each proposal turn reads and edits the pending wording. `agent.getProposal()` returns the same open review while the store, author metadata, comment author, allowed operations and loss policy match. A follow-up can revise an earlier suggestion. Word receives the changes from the original to the final wording. Accepting the review takes one undo step. Accepting or discarding closes it.
 
-Use `proposal.accept()` to apply all edits, `proposal.accept({ only: indices })` to apply a selection and discard the rest, or `proposal.discard()` to reject everything. Check the return value of `accept()`. If reviewed content changed or a selection depends on an omitted edit, it returns `ok: false` and leaves the review open. Show the error and current `proposal.getSnapshot()` for another decision. Only set `matchReview: false` if you intend to replay edits without that check.
+All edits start selected. Use `proposal.setSelected(index, false)` to uncheck an edit. Call `proposal.accept()` to apply the checked edits and discard the rest, or `proposal.discard()` to reject everything. An explicit `proposal.accept({ only: indices })` overrides the checkboxes. Indices are zero-based and each edit runs once in its original order.
+
+Check the return value of `accept()`. An empty or invalid selection returns `ok: false` without applying anything. If reviewed content changed or a selection depends on an omitted edit, it returns `ok: false` and leaves the review open. Show the error and current `proposal.getSnapshot()` for another decision. Only set `matchReview: false` if you intend to replay edits without that check.
 
 In React, pass a state setter to `onProposal` and render `DocxProposalReview` from `@extend-ai/react-docx` once the turn finishes. Its default controls let the user accept all, accept a selection, or reject all.
 

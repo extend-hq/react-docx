@@ -3,7 +3,8 @@ import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type Li
 import type { DocxProposal } from "./proposal";
 import { createDocxSession, type DocxSessionOptions } from "./session";
 import type { DocxDocumentStore } from "./store";
-import { callAgentTool, errorResult, listAgentTools, type AgentToolCallContext, type AgentToolResult } from "./tool";
+import { bindAgentTools, type AgentToolSet } from "@extend-ai/agent-core";
+import { errorResult, type AgentToolResult } from "./tool";
 import { createTurnTools, type DocxTools, type DocxToolsOptions } from "./tools";
 
 export interface DocxAgentOptions extends DocxSessionOptions, DocxToolsOptions {
@@ -19,9 +20,7 @@ export interface DocxAgentStream extends Pick<LiveEdits, "flush" | "settle" | "g
   handle(event: DocxToolStreamEvent): void;
 }
 
-export interface DocxAgent extends DocxTools {
-  listTools(): ReturnType<typeof listAgentTools>;
-  callTool(name: string, input: unknown, toolCallId?: string): Promise<AgentToolResult>;
+export interface DocxAgent extends DocxTools, AgentToolSet {
   stream?: DocxAgentStream;
 }
 
@@ -93,27 +92,15 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
   if (live && !options.signal?.aborted) {
     options.signal?.addEventListener("abort", settle, { once: true });
   }
-  const tools = (live?.tools ?? kit.tools).map(tool => ({
-    ...tool,
-    execute(input: unknown, context?: AgentToolCallContext) {
-      const id = context?.toolCallId;
-      const previous = id === undefined ? undefined : calls.get(id);
-      if (previous) return previous;
-      const result = Promise.resolve().then(async () => {
-        if ((tool.name === "docx_edit" || tool.name === "docx_insert_at_page") && (options.trackChanges || edits === "propose")) await initWasm();
-        return settled || options.signal?.aborted
-          ? errorResult("The turn was stopped.")
-          : tool.execute(input, { ...context, turnId });
-      });
-      if (id !== undefined) calls.set(id, result);
-      return result;
-    },
-  }));
+  const bound = bindAgentTools(live?.tools ?? kit.tools, async (tool, input, context) => {
+    if ((tool.name === "docx_edit" || tool.name === "docx_insert_at_page") && (options.trackChanges || edits === "propose")) await initWasm();
+    return settled || options.signal?.aborted
+      ? errorResult("The turn was stopped.")
+      : tool.execute(input, { ...context, turnId });
+  }, calls);
   return {
     ...kit,
-    tools,
-    listTools: () => listAgentTools(tools),
-    callTool: (name, input, toolCallId) => callAgentTool(tools, name, input, { toolCallId }),
+    ...bound,
     ...(live ? {
       stream: {
         handle(event: DocxToolStreamEvent) {
