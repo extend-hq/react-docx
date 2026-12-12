@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { cva, type VariantProps } from "class-variance-authority";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
@@ -29,6 +30,7 @@ const inputGroupAddonVariants = cva(
 
 export function InputGroup({
   className,
+  children,
   ...props
 }: React.ComponentProps<"div">): React.ReactElement {
   return (
@@ -40,7 +42,10 @@ export function InputGroup({
       data-slot="input-group"
       role="group"
       {...props}
-    />
+    >
+      <Glass kind="composer" />
+      {children}
+    </div>
   );
 }
 

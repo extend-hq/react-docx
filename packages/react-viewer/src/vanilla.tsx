@@ -61,6 +61,7 @@ export interface DocxVanillaViewerOptions extends UseDocxEditorOptions {
   headingStyles?: DocxHeadingStyleMap;
   mode?: DocxEditorViewerMode;
   showTrackedChanges?: boolean;
+  showInsertionBalloons?: boolean;
   showComments?: boolean;
   onFormFieldDoubleClick?: (location: DocxFormFieldLocation) => void;
   emptyState?: DocxVanillaContent;

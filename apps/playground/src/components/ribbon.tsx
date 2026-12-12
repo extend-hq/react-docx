@@ -1,5 +1,7 @@
+import { Glass } from "@/skins/glass";
 import * as React from "react";
-import { ChevronDown } from "lucide-react";
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/ui/popover";
@@ -91,7 +93,7 @@ export function RibbonMenuButton({
       {icon}
       {showLabel ? <span className="truncate">{label}</span> : null}
       {children}
-      <ChevronDown className="size-3! opacity-60" />
+      <HugeiconsIcon icon={ArrowDown01Icon} aria-hidden="true" className="size-3! opacity-60" />
     </Button>
   );
 }
@@ -195,7 +197,7 @@ export function RibbonColorButton({
             />
           }
         >
-          <ChevronDown className="size-3! opacity-60" />
+          <HugeiconsIcon icon={ArrowDown01Icon} aria-hidden="true" className="size-3! opacity-60" />
         </PopoverTrigger>
         <PopoverPopup align="start" className="w-auto [&>div]:p-2.5" initialFocus={false}>
           <div className="flex flex-col gap-2" {...keepSelection}>
@@ -209,6 +211,7 @@ export function RibbonColorButton({
             >
               <span className="size-4 rounded-[2px] border border-foreground/20 bg-[linear-gradient(135deg,transparent_45%,var(--color-red-500)_45%,var(--color-red-500)_55%,transparent_55%)]" />
               {clearLabel}
+              <Glass kind="button" />
             </button>
             {palette === "highlight" ? (
               <div className="grid grid-cols-5 gap-1">
@@ -230,7 +233,8 @@ export function RibbonColorButton({
                     <Swatch color={swatch} key={swatch} onPick={pick} selected={swatch === selected} />
                   ))}
                 </div>
-                <label className="mt-1 flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-xs hover:bg-accent">
+                <label className="relative mt-1 flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-xs hover:bg-accent">
+                  <Glass kind="button" />
                   <input
                     className="size-5 cursor-pointer rounded border-0 bg-transparent p-0"
                     onChange={(event) => pick(event.target.value.toUpperCase())}
@@ -262,6 +266,7 @@ function Swatch({
   return (
     <button
       aria-label={color}
+      data-glass-pick=""
       className={cn(
         "rounded-[2px] border border-black/10 outline-none transition-transform hover:scale-125 hover:ring-1 hover:ring-foreground/40 focus-visible:ring-2 focus-visible:ring-ring",
         size === "lg" ? "size-6" : "size-4",

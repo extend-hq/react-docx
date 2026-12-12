@@ -27,6 +27,7 @@ import { tableRowHasWholeMergeGeometry } from "./table-row-measurement";
 import { TableRowHandles } from "./table-row-handles";
 import { bodyAutomaticParagraphSpacingPx } from "./paragraph-auto-spacing";
 import * as React from "react";
+import { MoveIcon } from "@hugeicons/core-free-icons";
 import type { Properties as CssProperties } from "csstype";
 import { flushSync } from "react-dom";
 import {
@@ -45,6 +46,20 @@ import {
   useViewerZoom,
 } from "./viewer-zoom";
 import { copyModelForParagraphEdits, imageDropPositionAtTextOffset, insertImageAtDropPosition } from "./image-drop";
+import { revealDocxSource } from "./block-geometry";
+import {
+  createDocxStoreChangeHub,
+  docxBlockAtLocation,
+  indexDocxCursorTargets,
+  remapDocxCursor,
+  shiftOffsetThroughTextChange,
+  type DocxCursor,
+  type DocxDocumentStore,
+  type DocxStoreChangeOrigin,
+  type DocxStoreCommitOptions,
+  type DocxStoreRange,
+  type DocxStoreViewContext,
+} from "./editor-store";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useVirtualizer, useWindowVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -124,6 +139,7 @@ import {
   resolveFixedTableGridWidths,
   resolveTableRowHeight,
 } from "@extend-ai/react-docx-layout-engine";
+import { createDocxAgentRevisions } from "@extend-ai/react-docx-agent";
 import { serializeDocx } from "@extend-ai/react-docx-serializer";
 import {
   createSectionPageNumberTracker,
@@ -154,7 +170,6 @@ import type { ParsedDocxDocument } from "./parsed-docx";
 import {
   applyTextEditingIntent,
   editingIntentCoalesceClass,
-  mergeCellParagraphTexts,
   resolveEditingIntent,
   shouldCoalesceTextCommit,
   type TextCommitBurst,
@@ -1114,6 +1129,15 @@ const TABLE_RESIZE_HANDLE_STYLE: React.CSSProperties = {
   boxShadow: "0 1px 2px rgba(0, 0, 0, 0.14)",
   pointerEvents: "none",
 };
+
+function MoveHandleIcon(): React.JSX.Element {
+  return (
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      {MoveIcon.map(([tag, attributes]) => React.createElement(tag, { ...attributes, strokeWidth: 2 }))}
+    </svg>
+  );
+}
+
 const TABLE_MOVE_HANDLE_STYLE: React.CSSProperties = {
   width: TABLE_MOVE_HANDLE_SIZE,
   height: TABLE_MOVE_HANDLE_SIZE,
@@ -1511,7 +1535,7 @@ function placeCaretInsideElementDom(element: HTMLElement): void {
   selection.addRange(range);
 }
 
-function selectionOffsetsWithinElementDom(
+function selectionOffsetsWithinElement(
   element: HTMLElement
 ): { start: number; end: number } | undefined {
   const selection = window.getSelection();
@@ -1519,43 +1543,7 @@ function selectionOffsetsWithinElementDom(
     return undefined;
   }
 
-  const selectedRange = selection.getRangeAt(0);
-  if (
-    !element.contains(selectedRange.startContainer) ||
-    !element.contains(selectedRange.endContainer)
-  ) {
-    return undefined;
-  }
-
-  try {
-    const textLengthWithoutNumberingLabels = (range: Range): number => {
-      const fragment = range.cloneContents();
-      fragment
-        .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
-        .forEach((label) => {
-          label.remove();
-        });
-      return fragment.textContent?.length ?? 0;
-    };
-
-    const startRange = document.createRange();
-    startRange.setStart(element, 0);
-    startRange.setEnd(selectedRange.startContainer, selectedRange.startOffset);
-
-    const endRange = document.createRange();
-    endRange.setStart(element, 0);
-    endRange.setEnd(selectedRange.endContainer, selectedRange.endOffset);
-
-    const startOffset = textLengthWithoutNumberingLabels(startRange);
-    const endOffset = textLengthWithoutNumberingLabels(endRange);
-
-    return {
-      start: Math.min(startOffset, endOffset),
-      end: Math.max(startOffset, endOffset),
-    };
-  } catch {
-    return undefined;
-  }
+  return staticRangeOffsetsWithinElementDom(element, selection.getRangeAt(0));
 }
 
 function staticRangeOffsetsWithinElementDom(
@@ -1575,16 +1563,6 @@ function staticRangeOffsetsWithinElementDom(
   }
 
   try {
-    const textLengthWithoutNumberingLabels = (range: Range): number => {
-      const fragment = range.cloneContents();
-      fragment
-        .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
-        .forEach((label) => {
-          label.remove();
-        });
-      return fragment.textContent?.length ?? 0;
-    };
-
     const startRange = document.createRange();
     startRange.setStart(element, 0);
     startRange.setEnd(staticRange.startContainer, staticRange.startOffset);
@@ -1593,8 +1571,8 @@ function staticRangeOffsetsWithinElementDom(
     endRange.setStart(element, 0);
     endRange.setEnd(staticRange.endContainer, staticRange.endOffset);
 
-    const startOffset = textLengthWithoutNumberingLabels(startRange);
-    const endOffset = textLengthWithoutNumberingLabels(endRange);
+    const startOffset = textLengthFromRange(startRange);
+    const endOffset = textLengthFromRange(endRange);
 
     return {
       start: Math.min(startOffset, endOffset),
@@ -1605,7 +1583,32 @@ function staticRangeOffsetsWithinElementDom(
   }
 }
 
-function setSelectionWithinElementByTextOffsetsDom(
+function resolveDomPositionFromTextOffset(element: HTMLElement, offset: number): { node: Node; offset: number } {
+  let remaining = Math.max(0, Math.round(offset));
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    acceptNode(node) {
+      if (node instanceof Element) {
+        if (node.matches("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")) return NodeFilter.FILTER_REJECT;
+        return node.tagName === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node instanceof Text) {
+      if (remaining <= node.length) return { node, offset: remaining };
+      remaining -= node.length;
+    } else {
+      if (remaining <= 1 && node.parentNode) {
+        return { node: node.parentNode, offset: Array.prototype.indexOf.call(node.parentNode.childNodes, node) + remaining };
+      }
+      remaining -= 1;
+    }
+  }
+  return { node: element, offset: element.childNodes.length };
+}
+
+function setSelectionWithinElementByTextOffsets(
   element: HTMLElement,
   startOffset: number,
   endOffset: number
@@ -1615,47 +1618,6 @@ function setSelectionWithinElementByTextOffsetsDom(
     return;
   }
 
-  const resolveDomPosition = (
-    container: HTMLElement,
-    targetOffset: number
-  ): {
-    node: Node;
-    offset: number;
-  } => {
-    const safeOffset = Math.max(0, Math.round(targetOffset));
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    let traversed = 0;
-    let currentTextNode: Node | null = walker.nextNode();
-
-    while (currentTextNode) {
-      if (
-        currentTextNode instanceof Text &&
-        currentTextNode.parentElement?.closest(
-          "[data-docx-numbering-label='true'],[data-docx-image-location]"
-        )
-      ) {
-        currentTextNode = walker.nextNode();
-        continue;
-      }
-
-      const textLength = currentTextNode.textContent?.length ?? 0;
-      if (traversed + textLength >= safeOffset) {
-        return {
-          node: currentTextNode,
-          offset: Math.max(0, safeOffset - traversed),
-        };
-      }
-
-      traversed += textLength;
-      currentTextNode = walker.nextNode();
-    }
-
-    return {
-      node: container,
-      offset: container.childNodes.length,
-    };
-  };
-
   try {
     const range = document.createRange();
     const normalizedStart = Math.max(0, Math.min(startOffset, endOffset));
@@ -1663,8 +1625,8 @@ function setSelectionWithinElementByTextOffsetsDom(
       normalizedStart,
       Math.max(startOffset, endOffset)
     );
-    const start = resolveDomPosition(element, normalizedStart);
-    const end = resolveDomPosition(element, normalizedEnd);
+    const start = resolveDomPositionFromTextOffset(element, normalizedStart);
+    const end = resolveDomPositionFromTextOffset(element, normalizedEnd);
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
     selection.removeAllRanges();
@@ -4081,11 +4043,11 @@ function tableSelectionCoversWholeTable(
 function textLengthFromRange(range: Range): number {
   const fragment = range.cloneContents();
   fragment
-    .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
+    .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")
     .forEach((label) => {
       label.remove();
     });
-  return fragment.textContent?.length ?? 0;
+  return (fragment.textContent?.length ?? 0) + fragment.querySelectorAll("br").length;
 }
 
 function compareParagraphLocations(
@@ -4142,6 +4104,8 @@ function compareTextRangeBoundaries(
 
   return Math.sign(a.offset - b.offset);
 }
+
+const PARAGRAPH_BREAK = ["", ""] as const;
 
 function normalizeTextRange(range: DocxTextRange): DocxTextRange {
   if (compareTextRangeBoundaries(range.start, range.end) <= 0) {
@@ -4203,6 +4167,13 @@ interface DocxEditorTransactionPatch
   status?: string;
   clearSelectedFormField?: boolean;
   pushHistory?: boolean;
+  /** Commits that share a key collapse into one undo step. */
+  historyGroup?: string;
+  /**
+   * Set false to leave the browser's selection and focus alone even though the
+   * model's cursor moved: for changes the person at the keyboard did not make.
+   */
+  restoreDomSelection?: boolean;
   textInput?: boolean;
 }
 
@@ -4568,7 +4539,9 @@ export interface DocxEditorController {
     draftText: string,
     startOffset: number,
     endOffset?: number,
-    targetLocation?: ParagraphLocation
+    targetLocation?: ParagraphLocation,
+    endLocation?: ParagraphLocation,
+    insertedLines?: readonly string[]
   ) =>
     | {
         paragraphIndex: number;
@@ -4699,6 +4672,551 @@ function viewerZoomControllerKey(
   editor: Pick<DocxEditorController, "syncPaginationInfo">
 ): object {
   return editor.syncPaginationInfo as object;
+}
+
+/**
+ * What the document store needs from a mounted viewer. The hook that owns the
+ * store has no DOM; the viewer registers this while it is mounted.
+ */
+interface ViewerStoreBridge {
+  getPage: import("@extend-ai/react-docx-agent").DocxPageResolver;
+  root(): HTMLElement | null;
+  /** Whether the caret is in the document, as opposed to elsewhere on the page. */
+  hasFocus(): boolean;
+  /**
+   * The selection as the page has it at this moment, where the page can be
+   * ahead of the model. Only reads: asking where the caret is never moves it.
+   */
+  liveRange(): DocxTextRange | undefined;
+  /**
+   * Commits text the user has typed that the model does not hold yet and
+   * brings the model's caret up to date with the page, then drops every
+   * in-DOM draft, so a change from outside starts from what the user sees and
+   * is not overwritten by a stale draft afterwards.
+   */
+  settlePendingInput(): void;
+  /**
+   * Carries the caret across a change from outside, while that change is
+   * being committed. `keepsCaret` says the viewer has moved its own typing
+   * state along with it, so the page's caret must not be restored from the
+   * model afterwards.
+   */
+  carryCursor(
+    previous: DocModel,
+    next: DocModel,
+    cursor: DocxCursor
+  ): { cursor: DocxCursor; keepsCaret: boolean };
+  /**
+   * After a change the viewer carried the caret across has rendered: makes
+   * sure the keyboard is still attached to where the caret is drawn. `range`
+   * is the model's caret, for when the paragraph being typed in is gone.
+   */
+  settleCaret(range: DocxTextRange | undefined): void;
+  /**
+   * Called before a change from outside: keeps what is on screen where it is
+   * while the change settles into the layout.
+   */
+  holdViewport(): void;
+}
+
+/**
+ * The typing session of the layout-drawn paragraphs, carried across a change
+ * to the document that the person typing did not make. The session names its
+ * paragraph by position and holds a copy of its text, and both can be out of
+ * date after such a change: it follows its paragraph by id, takes the new
+ * text, and keeps the caret on the characters it was on.
+ *
+ * Returns the session it was given when nothing about it has to change, and
+ * nothing when its paragraph is gone.
+ */
+function carryWrappedParagraphSession(
+  session: WrappedParagraphEditingSession | undefined,
+  previous: DocModel,
+  next: DocModel,
+  textOf: (paragraph: ParagraphNode) => string
+): WrappedParagraphEditingSession | undefined {
+  if (!session) {
+    return undefined;
+  }
+  const source = docxBlockAtLocation(previous, session.location);
+  if (!source) {
+    // A paragraph without an id cannot be followed: leave the session as it is.
+    return getParagraphAtLocation(previous, session.location).paragraph
+      ? session
+      : undefined;
+  }
+  const moved = remapDocxCursor(
+    previous,
+    next,
+    {
+      selection: selectionFromTextRangeLocation(session.location),
+      activeTextRange: {
+        start: { location: session.location, offset: session.selectionStart },
+        end: { location: session.location, offset: session.selectionEnd },
+      },
+    },
+    textOf
+  ).activeTextRange;
+  const target = moved
+    ? docxBlockAtLocation(next, moved.start.location)
+    : undefined;
+  if (!moved || !target || target.block !== source.block) {
+    return undefined;
+  }
+
+  const location = cloneTextRangeLocation(moved.start.location);
+  const locationKey = paragraphLocationKey(location);
+  const text = textOf(target.paragraph);
+  const selectionStart = clampNumber(moved.start.offset, 0, text.length);
+  const selectionEnd = clampNumber(
+    moved.end.offset,
+    selectionStart,
+    text.length
+  );
+  if (
+    locationKey === session.locationKey &&
+    text === session.text &&
+    selectionStart === session.selectionStart &&
+    selectionEnd === session.selectionEnd
+  ) {
+    return session;
+  }
+  const anchorAtEnd =
+    session.anchorOffset === session.selectionEnd &&
+    session.selectionStart !== session.selectionEnd;
+  return {
+    location,
+    locationKey,
+    text,
+    selectionStart,
+    selectionEnd,
+    anchorOffset: anchorAtEnd ? selectionEnd : selectionStart,
+    // Text that was still being composed went into the model before the
+    // change, so what is here now is ordinary text.
+    isComposing: false,
+    caretAffinity: session.caretAffinity,
+    // The remembered column belongs to the lines as they were.
+    preferredCaretX:
+      text === session.text ? session.preferredCaretX : undefined,
+  };
+}
+
+// One editor can be shown by several viewers at once: the page thumbnails,
+// for one, are drawn by a second viewer on the same controller. Each full view
+// registers here; the store talks to one of them.
+const viewerStoreBridgesByController = new WeakMap<object, ViewerStoreBridge[]>();
+const documentStoreByController = new WeakMap<object, DocxDocumentStore>();
+
+function registerViewerStoreBridge(
+  key: object,
+  bridge: ViewerStoreBridge
+): () => void {
+  const bridges = viewerStoreBridgesByController.get(key) ?? [];
+  bridges.push(bridge);
+  viewerStoreBridgesByController.set(key, bridges);
+  return () => {
+    const index = bridges.indexOf(bridge);
+    if (index >= 0) {
+      bridges.splice(index, 1);
+    }
+  };
+}
+
+/** The view the user is working in, or failing that the one mounted first. */
+function currentViewerStoreBridge(key: object): ViewerStoreBridge | undefined {
+  const bridges = viewerStoreBridgesByController.get(key);
+  if (!bridges || bridges.length === 0) {
+    return undefined;
+  }
+  return (
+    bridges.find((bridge) => bridge.hasFocus()) ??
+    bridges.find((bridge) => bridge.root()?.isConnected) ??
+    bridges[0]
+  );
+}
+
+/** Ids of every paragraph and table in the body, nested tables included. */
+function collectBodyBlockIds(model: DocModel): Set<string> {
+  const ids = new Set<string>();
+  const visit = (nodes: ReadonlyArray<DocNode | TableCellContentNode>): void => {
+    for (const node of nodes) {
+      if (node.blockId) {
+        ids.add(node.blockId);
+      }
+      if (node.type === "table") {
+        for (const row of node.rows) {
+          for (const cell of row.cells) {
+            visit(cell.nodes);
+          }
+        }
+      }
+    }
+  };
+  visit(model.nodes);
+  return ids;
+}
+
+/**
+ * Whether a block can be seen where the page stands now, from top to bottom.
+ * A block too tall for the screen counts when any of it shows, since moving
+ * the page could not show all of it, unless `whole` asks for all the same.
+ */
+function isDocxSourceOnScreen(
+  pieces: ArrayLike<HTMLElement>,
+  whole: boolean
+): boolean {
+  if (pieces.length === 0) {
+    return false;
+  }
+  let top = Number.POSITIVE_INFINITY;
+  let bottom = Number.NEGATIVE_INFINITY;
+  for (const piece of Array.from(pieces)) {
+    const box = piece.getBoundingClientRect();
+    top = Math.min(top, box.top);
+    bottom = Math.max(bottom, box.bottom);
+  }
+  // What can be seen is what every box that clips the block leaves of the
+  // window.
+  let viewTop = 0;
+  let viewBottom = window.innerHeight;
+  for (
+    let parent = pieces[0]!.parentElement;
+    parent;
+    parent = parent.parentElement
+  ) {
+    if (getComputedStyle(parent).overflowY !== "visible") {
+      const box = parent.getBoundingClientRect();
+      viewTop = Math.max(viewTop, box.top);
+      viewBottom = Math.min(viewBottom, box.bottom);
+    }
+  }
+  if (viewBottom <= viewTop) {
+    return false;
+  }
+  // Half a pixel of give, for positions that are not whole pixels.
+  if (top >= viewTop - 0.5 && bottom <= viewBottom + 0.5) {
+    return true;
+  }
+  const tooTall = bottom - top > viewBottom - viewTop;
+  return !whole && tooTall && bottom > viewTop && top < viewBottom;
+}
+
+/** Where every box around an element is scrolled sideways, to put back later. */
+function sidewaysScrollAround(start: Element): Array<[Element, number]> {
+  const held: Array<[Element, number]> = [];
+  for (
+    let element: Element | null = start;
+    element;
+    element = element.parentElement
+  ) {
+    if (element.scrollWidth > element.clientWidth) {
+      held.push([element, element.scrollLeft]);
+    }
+  }
+  return held;
+}
+
+/** A paragraph's text in the offsets the editor's selection uses. */
+function editableParagraphText(paragraph: ParagraphNode): string {
+  let text = "";
+  for (const child of paragraph.children) {
+    if (child.type === "text") {
+      text += child.text;
+    } else if (child.type === "form-field") {
+      text += formFieldDisplayValue(child);
+    }
+  }
+  return text;
+}
+
+/** Blocks at least partly inside the visible part of the viewer, top to bottom. */
+function visibleBlockIdsInViewer(root: HTMLElement, model: DocModel): string[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  const blockIds = collectBodyBlockIds(model);
+  let top = 0;
+  let bottom = window.innerHeight;
+  const clip = (element: HTMLElement | null): void => {
+    if (!element || element === document.documentElement || element === document.body) {
+      return;
+    }
+    const rect = element.getBoundingClientRect();
+    top = Math.max(top, rect.top);
+    bottom = Math.min(bottom, rect.bottom);
+  };
+  clip(root);
+  clip(nearestScrollableAncestor(root));
+
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  for (const element of root.querySelectorAll<HTMLElement>("[data-docx-source-id]")) {
+    const id = element.dataset.docxSourceId;
+    if (!id || seen.has(id) || !blockIds.has(id)) {
+      continue;
+    }
+    const rect = element.getBoundingClientRect();
+    if (rect.height === 0 && rect.width === 0) {
+      continue;
+    }
+    if (rect.bottom > top && rect.top < bottom) {
+      seen.add(id);
+      visible.push(id);
+    }
+  }
+  return visible;
+}
+
+const DOCX_VIEWPORT_HOLD_QUIET_MS = 250;
+const DOCX_VIEWPORT_HOLD_MAX_MS = 2500;
+const docxViewportHolds = new WeakMap<
+  HTMLElement,
+  { finish(): void; extend(): boolean }
+>();
+
+/**
+ * Keeps what the user is looking at where it is while a change they did not
+ * make settles into the layout.
+ *
+ * When blocks are added or removed above the visible part of the document,
+ * everything below moves. The browser's own scroll anchoring cannot make up
+ * for it: it follows elements, and the viewer's elements are reused by
+ * position, so after such a change the element it follows shows a different
+ * paragraph and it corrects the wrong way. This follows the paragraph instead,
+ * by id: it notes where the first blocks on screen are, and until the layout
+ * has gone quiet it scrolls by however far they have moved, before each paint.
+ *
+ * It lets go as soon as anything else scrolls: the user, or a call to reveal.
+ * Changes that follow one another closely, such as text arriving a few words
+ * at a time, share one hold, so the view stays where it was when they began.
+ */
+function holdDocxViewport(root: HTMLElement): void {
+  if (typeof window === "undefined" || typeof MutationObserver === "undefined") {
+    return;
+  }
+  if (docxViewportHolds.get(root)?.extend()) {
+    return;
+  }
+  const scroller = nearestScrollableAncestor(root);
+  if (!scroller || !root.isConnected) {
+    return;
+  }
+
+  let clipTop = 0;
+  let clipBottom = window.innerHeight;
+  for (const element of [root, scroller]) {
+    if (element === document.documentElement || element === document.body) {
+      continue;
+    }
+    const rect = element.getBoundingClientRect();
+    clipTop = Math.max(clipTop, rect.top);
+    clipBottom = Math.min(clipBottom, rect.bottom);
+  }
+
+  // The first few blocks that begin on screen, and failing that the block
+  // that fills it. Several, because the change may remove the first.
+  interface Anchor {
+    id: string;
+    startLine: string | undefined;
+    top: number;
+  }
+  const beginning: Anchor[] = [];
+  let covering: Anchor | undefined;
+  const pages = root.querySelectorAll<HTMLElement>("[data-docx-page-index]");
+  const regions: Iterable<HTMLElement> = pages.length > 0 ? pages : [root];
+  scan: for (const region of regions) {
+    if (pages.length > 0) {
+      const rect = region.getBoundingClientRect();
+      if (rect.bottom <= clipTop || rect.top >= clipBottom) {
+        continue;
+      }
+    }
+    for (const element of region.querySelectorAll<HTMLElement>(
+      "[data-docx-source-id]"
+    )) {
+      const id = element.dataset.docxSourceId;
+      const rect = element.getBoundingClientRect();
+      if (
+        !id ||
+        (rect.height === 0 && rect.width === 0) ||
+        rect.bottom <= clipTop ||
+        rect.top >= clipBottom
+      ) {
+        continue;
+      }
+      const anchor: Anchor = {
+        id,
+        startLine: element.dataset.docxParagraphStartLine,
+        top: rect.top,
+      };
+      if (rect.top >= clipTop - 1) {
+        beginning.push(anchor);
+        if (beginning.length >= 4) {
+          break scan;
+        }
+      } else {
+        covering ??= anchor;
+      }
+    }
+  }
+  const anchors = covering ? [...beginning, covering] : beginning;
+  if (anchors.length === 0) {
+    return;
+  }
+
+  /** How far the first anchor that is still there has moved down the screen. */
+  const drift = (): number | undefined => {
+    for (const anchor of anchors) {
+      let found: HTMLElement | undefined;
+      for (const candidate of root.querySelectorAll<HTMLElement>(
+        `[data-docx-source-id="${CSS.escape(anchor.id)}"]`
+      )) {
+        found ??= candidate;
+        if (candidate.dataset.docxParagraphStartLine === anchor.startLine) {
+          found = candidate;
+          break;
+        }
+      }
+      if (found) {
+        const rect = found.getBoundingClientRect();
+        if (rect.height !== 0 || rect.width !== 0) {
+          return rect.top - anchor.top;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  let held = true;
+  let expectedScrollTop = scroller.scrollTop;
+  let quietTimer: number | undefined;
+  let maxTimer: number | undefined;
+  /** Scrolls by however far the content has moved. False: nothing to follow. */
+  const correct = (): boolean => {
+    if (!held) {
+      return false;
+    }
+    if (Math.abs(scroller.scrollTop - expectedScrollTop) > 1) {
+      // Something else scrolled. The page is theirs now.
+      release(false);
+      return false;
+    }
+    let following = true;
+    // More than once: the scroll container can count in different pixels
+    // from the screen when it sits inside a zoomed element.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const moved = drift();
+      if (moved === undefined) {
+        following = false;
+        break;
+      }
+      if (Math.abs(moved) < 0.5) {
+        break;
+      }
+      const before = scroller.scrollTop;
+      scroller.scrollTop = before + moved;
+      if (scroller.scrollTop === before) {
+        break;
+      }
+    }
+    expectedScrollTop = scroller.scrollTop;
+    return following;
+  };
+  const restartTimers = (): void => {
+    window.clearTimeout(quietTimer);
+    window.clearTimeout(maxTimer);
+    quietTimer = window.setTimeout(finish, DOCX_VIEWPORT_HOLD_QUIET_MS);
+    maxTimer = window.setTimeout(finish, DOCX_VIEWPORT_HOLD_MAX_MS);
+  };
+  const previousOverflowAnchor = root.style.overflowAnchor;
+  const observer = new MutationObserver(() => {
+    correct();
+    if (!held) {
+      return;
+    }
+    window.clearTimeout(quietTimer);
+    quietTimer = window.setTimeout(finish, DOCX_VIEWPORT_HOLD_QUIET_MS);
+  });
+  const onUserScroll = (): void => release(false);
+  const onScroll = (): void => {
+    if (Math.abs(scroller.scrollTop - expectedScrollTop) > 1) {
+      release(false);
+    }
+  };
+  const scrollTarget: HTMLElement | Window =
+    scroller === document.documentElement || scroller === document.body
+      ? window
+      : scroller;
+  function release(finalCorrection: boolean): void {
+    if (!held) {
+      return;
+    }
+    if (finalCorrection) {
+      correct();
+    }
+    if (!held) {
+      return;
+    }
+    held = false;
+    observer.disconnect();
+    window.clearTimeout(quietTimer);
+    window.clearTimeout(maxTimer);
+    scrollTarget.removeEventListener("wheel", onUserScroll);
+    scrollTarget.removeEventListener("touchmove", onUserScroll);
+    scrollTarget.removeEventListener("scroll", onScroll);
+    root.style.overflowAnchor = previousOverflowAnchor;
+    if (docxViewportHolds.get(root) === handle) {
+      docxViewportHolds.delete(root);
+    }
+  }
+  function finish(): void {
+    release(true);
+  }
+  const handle = {
+    finish,
+    /** Another change is about to land: keeps holding the same content. */
+    extend(): boolean {
+      if (!held) {
+        return false;
+      }
+      if (!correct()) {
+        // Scrolled away from, or what was being followed is gone.
+        release(false);
+        return false;
+      }
+      restartTimers();
+      return true;
+    },
+  };
+
+  // The browser's anchoring stays out of it for as long as this holds.
+  root.style.overflowAnchor = "none";
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["style", "class"],
+  });
+  scrollTarget.addEventListener("wheel", onUserScroll, { passive: true });
+  scrollTarget.addEventListener("touchmove", onUserScroll, { passive: true });
+  scrollTarget.addEventListener("scroll", onScroll, { passive: true });
+  restartTimers();
+  docxViewportHolds.set(root, handle);
+}
+
+/**
+ * The editor's document store: a stable object for driving the document from
+ * code.
+ */
+export function getDocxEditorStore(
+  editor: Pick<DocxEditorController, "syncPaginationInfo">
+): DocxDocumentStore {
+  const store = documentStoreByController.get(viewerZoomControllerKey(editor));
+  if (!store) {
+    throw new Error("This controller did not come from useDocxEditor.");
+  }
+  return store;
 }
 
 function setViewerZoomBridge(
@@ -5032,6 +5550,8 @@ export interface DocxEditorViewerProps {
   showTrackedChanges?: boolean;
   /** Places removed content in margin balloons by default. */
   revisionDisplay?: "balloons" | "inline";
+  /** Includes text and block insertions in the margin when using balloons. */
+  showInsertionBalloons?: boolean;
   /**
    * Custom renderer for tracked-change cards in the page gutter.
    */
@@ -5737,7 +6257,7 @@ function editableTextFromElement(element: HTMLElement): string {
   const clone = element.cloneNode(true) as HTMLElement;
   replaceTabLayoutMarkersWithTabText(clone);
   clone
-    .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
+    .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")
     .forEach((label) => {
       label.remove();
     });
@@ -11630,6 +12150,21 @@ function resolveMeasureFontForFamily(
   return `${fontStyle} ${fontVariant} ${fontWeight} ${fontSizePx}px ${resolvedFontFamily}`;
 }
 
+function fragmentFontStyle(font: string | undefined, lineHeightPx: number): React.CSSProperties {
+  const lineHeight = `${lineHeightPx}px`;
+  if (!font) return { lineHeight };
+  const parts = /^(normal|italic) (normal|small-caps) (400|700) ([\d.]+px) (.+)$/.exec(font);
+  if (!parts) return { font: font.replace(/(\d+(?:\.\d+)?)px(?=\s)/, `$1px/${lineHeight}`) };
+  return {
+    fontStyle: parts[1],
+    fontVariantCaps: parts[2] === "small-caps" ? "small-caps" : "normal",
+    fontWeight: Number(parts[3]),
+    fontSize: parts[4],
+    fontFamily: parts[5],
+    lineHeight,
+  };
+}
+
 function resolveMeasureFont(
   style: TextRunNode["style"] | FormFieldRunNode["style"] | undefined,
   paragraphBaseFontPx: number,
@@ -15175,9 +15710,25 @@ interface DocumentPageNodeSegment {
   nodeIndex: number;
   tableRowRange?: TableRowRange;
   tableRowSlice?: TableRowSlice;
+  paragraphTextRange?: { start: number; end: number };
   paragraphLineRange?: ParagraphLineRange;
   paragraphBeforeSpacingPx?: number;
   paragraphHeaderFlowGapPx?: number;
+}
+
+function pageLineTextRange(
+  paragraph: ParagraphNode, source: ParagraphPretextLayoutSource, layout: PretextVariableWidthLayout,
+  startLine: number, endLine: number
+): { start: number; end: number } | undefined {
+  const boundary = (line: number) => {
+    if (line === 0) return 0;
+    if (line === layout.lineCount) return editableParagraphText(paragraph).length;
+    const offset = layout.lines[line]?.fragments[0]?.startOffset;
+    return offset === undefined ? undefined : pretextBlockTextOffset(source, offset);
+  };
+  const start = boundary(startLine);
+  const end = boundary(endLine);
+  return start === undefined || end === undefined ? undefined : { start, end };
 }
 
 interface TerminalPageBreakAnchor {
@@ -16410,6 +16961,12 @@ export function buildDocumentPageNodeSegments(
             : undefined;
         return paragraphPretextLayoutForSegmentRendering;
       };
+      const segmentTextRange = (startLine: number, endLine: number) => {
+        const layout = resolveParagraphPretextLayoutForSegmentRendering();
+        const source = paragraphPretextSourceForSegmentRendering;
+        if (!layout || !source || (startLine === 0 && endLine >= layout.lineCount)) return {};
+        return { paragraphTextRange: pageLineTextRange(node, source, layout, startLine, endLine) };
+      };
       const nodeNumberingLabel = paginationNumberingLabels.get(
         `p:${nodeIndex}`
       );
@@ -16716,6 +17273,7 @@ export function buildDocumentPageNodeSegments(
           currentPageSegments.push({
             nodeIndex,
             ...paragraphBeforeSpacingOverride(),
+            ...segmentTextRange(lineCursor, segmentEndLineIndex),
             paragraphLineRange: {
               startLineIndex: lineCursor,
               endLineIndex: segmentEndLineIndex,
@@ -16826,6 +17384,7 @@ export function buildDocumentPageNodeSegments(
             currentPageSegments.push({
               nodeIndex,
               ...paragraphBeforeSpacingOverride(),
+              ...segmentTextRange(lineCursor, resolvedParagraphLineCount),
               paragraphLineRange: {
                 startLineIndex: lineCursor,
                 endLineIndex: resolvedParagraphLineCount,
@@ -16936,6 +17495,7 @@ export function buildDocumentPageNodeSegments(
           currentPageSegments.push({
             nodeIndex,
             ...paragraphBeforeSpacingOverride(),
+            ...segmentTextRange(lineCursor, safeSegmentEndLineIndex),
             paragraphLineRange: {
               startLineIndex: lineCursor,
               endLineIndex: safeSegmentEndLineIndex,
@@ -21444,6 +22004,41 @@ function resolveParagraphTrackedMarkup(paragraph: ParagraphNode): ParagraphTrack
   return { inlineChangeByVisibleChildIndex, deletedSegmentsByVisibleChildIndex, changes };
 }
 
+function proposalCaretOffset(
+  preview: ParagraphNode,
+  live: ParagraphNode,
+  offset: number,
+  display: "inline" | "balloons"
+): number {
+  const markup = resolveParagraphTrackedMarkup(preview);
+  const text = editableParagraphText(live);
+  if (!markup) return clampNumber(offset, 0, text.length);
+
+  // Map each change separately so unchanged text between edits keeps its caret.
+  let shown = "";
+  let original = "";
+  let mapped = offset;
+  for (let i = 0; i <= preview.children.length; i++) {
+    for (const segment of markup.deletedSegmentsByVisibleChildIndex.get(i) ?? []) {
+      if (display === "inline") shown += segment.text;
+      else if (offset > shown.length) mapped += segment.text.length;
+      if (segment.change.revision?.scope === "text") original += segment.text;
+    }
+    const child = preview.children[i];
+    if (!child || child.type === "image") continue;
+    const value = child.type === "text" ? child.text : formFieldDisplayValue(child);
+    if (markup.inlineChangeByVisibleChildIndex[i]?.kind === "insertion") {
+      mapped -= clampNumber(offset - shown.length, 0, value.length);
+    } else {
+      original += value;
+    }
+    shown += value;
+  }
+  return original === text
+    ? clampNumber(mapped, 0, text.length)
+    : shiftOffsetThroughTextChange(shown, text, offset);
+}
+
 function paragraphHasTrackedInlineMarkup(paragraph: ParagraphNode): boolean {
   const markup = resolveParagraphTrackedMarkup(paragraph);
   return Boolean(
@@ -23150,6 +23745,8 @@ function renderParagraphRuns(
         <span
           key={key}
           {...annotationAttributes}
+          data-docx-note-reference="true"
+          contentEditable={false}
           style={{
             ...textStyle,
             verticalAlign: "super",
@@ -24718,6 +25315,30 @@ function reResolveEmptyParagraphMarkAfterStyleChange(
   paragraph.paragraphMarkStyle = next;
 }
 
+function applyFollowingParagraphStyle(
+  paragraph: ParagraphNode,
+  metadata: DocModel["metadata"]
+): void {
+  const style = paragraph.style;
+  const styles = metadata.paragraphStyles;
+  const current = styles.find(item => item.id === style?.styleId);
+  const nextId = current?.nextStyleId;
+  if (nextId && nextId === style?.styleId) return;
+  const following = nextId ? styles.find(item => item.id === nextId) : undefined;
+  const heading = style?.headingLevel ?? current?.headingLevel ?? headingLevelFromStyleLabel(style?.styleId);
+  if (!following && !heading) return;
+  const next = following ?? styles.find(item => item.id === metadata.defaultParagraphStyleId)
+    ?? styles.find(item => item.isDefault);
+  paragraph.style = next ? {
+    styleId: next.id,
+    styleName: next.name,
+    headingLevel: next.headingLevel,
+    align: next.align,
+  } : undefined;
+  Object.assign(paragraph, paragraphMarkPropertiesFromTemplate());
+  paragraph.children = [{ type: "text", text: "", style: cloneTextStyle(next?.runStyle) }];
+}
+
 function splitParagraphStyleWithDefaultSpacing(
   style?: ParagraphNode["style"],
   sourceXml?: string
@@ -25985,6 +26606,14 @@ function rowGridSpanCount(
   }, tableRowSkippedGridCount(row, "before", table) + tableRowSkippedGridCount(row, "after", table));
 
   return Math.max(0, Math.min(maxColumnCount, span));
+}
+
+function fittedPageTableColumns(table: TableNode, geometry: ReturnType<typeof resolveTableWidthGeometryPx>) {
+  const { columnCount, rawColumnWidthsPx, resolvedTableWidthPx } = geometry;
+  const width = tableUsesSeparateBorderModel(table)
+    ? Math.max(1, resolvedTableWidthPx - resolveTableSeparateBorderSpacingPx(table) * Math.max(0, columnCount + 1))
+    : resolvedTableWidthPx;
+  return resolveFittedTableColumnWidths(table, rawColumnWidthsPx, width);
 }
 
 function resolveFittedTableColumnWidths(
@@ -29093,6 +29722,16 @@ function normalizeRangeBoundaryParagraphOffset(
   return Math.max(0, Math.min(Math.max(0, length), Math.round(offset)));
 }
 
+function documentRangeSlices(model: DocModel, range: DocxTextRange) {
+  return paragraphRangeForMutate(model, range.start.location, range.end.location)
+    .flatMap(({ location }) => {
+      const { paragraph } = getParagraphAtLocation(model, location);
+      if (!paragraph) return [];
+      const [start, end] = resolveRangeBoundaryOffsetsForParagraph(location, range.start, range.end, paragraph);
+      return [{ paragraph, start, end, text: paragraphText(paragraph).slice(start, end) }];
+    });
+}
+
 function rangeCoversEntireDocument(
   model: DocModel,
   range: DocxTextRange
@@ -29840,6 +30479,43 @@ function normalizeEditorCursorStateForModel(
   };
 }
 
+/**
+ * Whether two models hold the same document: the very same blocks in the same
+ * order, and everything else the same. It looks no deeper than that, so it is
+ * cheap and can miss two documents that are alike, but a yes is always right.
+ */
+function isSameDocxDocument(a: DocModel, b: DocModel): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a.nodes !== b.nodes &&
+    (a.nodes.length !== b.nodes.length ||
+      a.nodes.some((node, index) => node !== b.nodes[index]))
+  ) {
+    return false;
+  }
+  if (a.metadata === b.metadata) {
+    return true;
+  }
+  const left = a.metadata as Record<string, unknown>;
+  const right = b.metadata as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+    if (left[key] === right[key]) {
+      continue;
+    }
+    // Where each section begins is written afresh whenever blocks are added
+    // or removed above it, so these are compared by what they say.
+    if (
+      key !== "sections" ||
+      JSON.stringify(left[key]) !== JSON.stringify(right[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const reduceDocxEditorState = createTransactionalEditorStateReducer<
   DocModel,
   DocxEditorSelection,
@@ -29854,6 +30530,7 @@ const reduceDocxEditorState = createTransactionalEditorStateReducer<
   samePendingStyle: (a, b) =>
     JSON.stringify(a ?? null) === JSON.stringify(b ?? null),
   normalizeCursor: normalizeEditorCursorStateForModel,
+  sameDocument: isSameDocxDocument,
 });
 
 function updateParagraphTextAtLocation(
@@ -29863,7 +30540,7 @@ function updateParagraphTextAtLocation(
   options?: ParagraphTextUpdateOptions
 ): DocModel {
   if (location.kind === "paragraph") {
-    return updateParagraphText(model, location.nodeIndex, text, options);
+    return updateParagraphText(model, location.nodeIndex, text, { ...options, preserveTextRevisions: true });
   }
 
   return updateTableCellParagraphText(
@@ -29873,7 +30550,7 @@ function updateParagraphTextAtLocation(
     location.cellIndex,
     location.paragraphIndex,
     text,
-    options
+    { ...options, preserveTextRevisions: true }
   );
 }
 
@@ -30095,7 +30772,7 @@ function updateSectionParagraphTextAtLocation(
               scopedModel,
               normalizedLocation.nodeIndex,
               text,
-              options
+              { ...options, preserveTextRevisions: true }
             )
           : updateTableCellParagraphText(
               scopedModel,
@@ -30104,7 +30781,7 @@ function updateSectionParagraphTextAtLocation(
               normalizedLocation.cellIndex,
               normalizedLocation.paragraphIndex ?? 0,
               text,
-              options
+              { ...options, preserveTextRevisions: true }
             );
 
       section.nodes = updatedScopedModel.nodes;
@@ -30291,6 +30968,14 @@ export function useDocxEditor(
   const { model, selection, activeTextRange, pendingRunStyle, history } =
     editorState;
   const canonicalEditorStateRef = React.useRef<DocxEditorState>(editorState);
+  // Document-store bookkeeping: a revision that counts every model change,
+  // and the listeners that hear about each one.
+  const [storeChangeHub] = React.useState(createDocxStoreChangeHub);
+  const storeRevisionRef = React.useRef(0);
+  const storeChangeSourceRef = React.useRef<
+    { origin: DocxStoreChangeOrigin; label?: string } | undefined
+  >(undefined);
+  const storeChangeFlushScheduledRef = React.useRef(false);
   const applyCanonicalEditorStateAction = React.useCallback(
     (
       action: DocxEditorStateAction
@@ -30301,9 +30986,38 @@ export function useDocxEditor(
         canonicalEditorStateRef.current = next;
         dispatchCanonicalEditorState(action);
       }
+      if (next.model !== previous.model) {
+        storeRevisionRef.current += 1;
+        const source = storeChangeSourceRef.current;
+        storeChangeHub.push({
+          revision: storeRevisionRef.current,
+          origin:
+            source?.origin ??
+            (action.type === "undo"
+              ? "undo"
+              : action.type === "redo"
+              ? "redo"
+              : "user"),
+          ...(source?.label ? { label: source.label } : {}),
+          previous: previous.model,
+          model: next.model,
+        });
+        // Listeners run once the command that made the change has finished
+        // its own bookkeeping, never part-way through it.
+        if (
+          storeChangeHub.hasListeners() &&
+          !storeChangeFlushScheduledRef.current
+        ) {
+          storeChangeFlushScheduledRef.current = true;
+          queueMicrotask(() => {
+            storeChangeFlushScheduledRef.current = false;
+            storeChangeHub.flush();
+          });
+        }
+      }
       return { previous, next };
     },
-    []
+    [storeChangeHub]
   );
 
   const setModel = React.useCallback<
@@ -30313,11 +31027,18 @@ export function useDocxEditor(
       const currentModel = canonicalEditorStateRef.current.model;
       const nextModel =
         typeof value === "function" ? value(currentModel) : value;
-      applyCanonicalEditorStateAction({
-        type: "commit",
-        patch: { model: nextModel },
-        pushHistory: false,
-      });
+      // Only document loads replace the model this way.
+      const outerSource = storeChangeSourceRef.current;
+      storeChangeSourceRef.current = { origin: "load" };
+      try {
+        applyCanonicalEditorStateAction({
+          type: "commit",
+          patch: { model: nextModel },
+          pushHistory: false,
+        });
+      } finally {
+        storeChangeSourceRef.current = outerSource;
+      }
     },
     [applyCanonicalEditorStateAction]
   );
@@ -30383,13 +31104,17 @@ export function useDocxEditor(
   const [basePackage, setBasePackage] = React.useState<
     OoxmlPackage | undefined
   >(options.document?.package);
+  const revisionPackage = React.useRef(basePackage);
+  revisionPackage.current = basePackage;
+  const [agentRevisions] = React.useState(() => createDocxAgentRevisions(() => revisionPackage.current));
   const [documentLoadNonce, setDocumentLoadNonce] = React.useState<number>(0);
   const [historyRevision, setHistoryRevision] = React.useState(0);
   const documentLoadNonceRef = React.useRef(0);
   const advanceDocumentLoadNonce = React.useCallback((): void => {
+    agentRevisions.clear();
     documentLoadNonceRef.current += 1;
     setDocumentLoadNonce(documentLoadNonceRef.current);
-  }, []);
+  }, [agentRevisions]);
   const [fileName, setFileName] = React.useState<string>(
     options.initialFileName ?? options.document?.fileName ?? "(new document)"
   );
@@ -30443,6 +31168,12 @@ export function useDocxEditor(
     pendingRunStyle
   );
   const suppressNextDomSelectionRestoreRef = React.useRef(false);
+  // The model a change from outside the viewer produced, when the page's
+  // caret and focus are to be left exactly as they are for it. Named by the
+  // model itself, so it can only ever apply to that one change.
+  const keepDomSelectionForModelRef = React.useRef<DocModel | undefined>(
+    undefined
+  );
   const textCommitBurstRef = React.useRef<TextCommitBurst | undefined>(
     undefined
   );
@@ -30605,8 +31336,19 @@ export function useDocxEditor(
     const nextRange = normalizedCursorState.activeTextRange;
     const selectionChanged = !sameEditorSelection(selection, nextSelection);
     const rangeChanged = !sameTextRange(activeTextRange, nextRange);
+    // A change made from outside the viewer while the user's focus is
+    // elsewhere, or one whose caret the viewer has already carried over
+    // itself: putting the caret back would take focus from where they are.
+    const keepDomSelection = keepDomSelectionForModelRef.current === model;
+    if (keepDomSelection) {
+      keepDomSelectionForModelRef.current = undefined;
+      suppressNextDomSelectionRestoreRef.current = false;
+    }
 
     if (!selectionChanged && !rangeChanged) {
+      if (keepDomSelection) {
+        return;
+      }
       if (suppressNextDomSelectionRestoreRef.current) {
         suppressNextDomSelectionRestoreRef.current = false;
         return;
@@ -30644,6 +31386,9 @@ export function useDocxEditor(
     }
     if (rangeChanged) {
       setActiveTextRangeState(cloneTextRange(nextRange));
+    }
+    if (keepDomSelection) {
+      return;
     }
 
     const nextNonce = historyRestoreNonceRef.current + 1;
@@ -31079,6 +31824,7 @@ export function useDocxEditor(
         type: "commit",
         patch: canonicalPatch,
         pushHistory: patch.pushHistory,
+        historyGroup: patch.historyGroup,
       });
       const selectionChanged = !sameEditorSelection(
         previous.selection,
@@ -31116,7 +31862,11 @@ export function useDocxEditor(
         selectionSessionRef.current === "keyboard" ||
         selectionSessionRef.current === "composition";
       const shouldRequestDomSelectionRestore =
-        selectionChanged || rangeChanged
+        patch.restoreDomSelection === false
+          ? false
+          : patch.restoreDomSelection === true
+          ? true
+          : selectionChanged || rangeChanged
           ? !localSelectionSessionActive ||
             hasExplicitSelectionPatch ||
             hasExplicitRangePatch
@@ -31583,10 +32333,12 @@ export function useDocxEditor(
       throw new Error(OPEN_DOCUMENT_VIEW_ONLY_REASON);
     }
     let transformedModel: DocModel;
+    let projected: DocModel;
     try {
       transformedModel = pendingExportModelTransformerRef.current
         ? pendingExportModelTransformerRef.current(sourceModel, documentLoadNonceRef.current)
         : sourceModel;
+      projected = agentRevisions.project(transformedModel);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Could not apply pending changes for export.");
       throw error;
@@ -31595,16 +32347,22 @@ export function useDocxEditor(
       dispatchEditorTransaction(() => ({ model: transformedModel }));
     }
 
-    const exportModel = await prepareImagePaintBoundsForExport(transformedModel, basePackage);
+    const exportModel = await prepareImagePaintBoundsForExport(projected, basePackage);
     return serializeDocx(exportModel, basePackage);
-  }, [basePackage, dispatchEditorTransaction]);
+  }, [agentRevisions, basePackage, dispatchEditorTransaction]);
 
   const exportDocx = React.useCallback(async (): Promise<void> => {
     if (isOpenDocumentModel(canonicalEditorStateRef.current.model)) {
       setStatus(OPEN_DOCUMENT_VIEW_ONLY_REASON);
       return;
     }
-    const output = await getDocxBytes();
+    let output: ArrayBuffer;
+    try {
+      output = await getDocxBytes();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not export the document.");
+      return;
+    }
     const format = wordDownloadFormat(basePackage?.parts.get("[Content_Types].xml")?.content);
     const blob = new Blob([output], { type: format.mime });
 
@@ -31623,59 +32381,52 @@ export function useDocxEditor(
     setStatus(`Exported ${format.extension.toUpperCase()}`);
   }, [basePackage, fileName, getDocxBytes]);
 
-  const undo = React.useCallback((): void => {
-    textCommitBurstRef.current = undefined;
-    const { previous, next } = applyCanonicalEditorStateAction({
-      type: "undo",
-    });
-    if (next === previous) {
-      setStatus("Nothing to undo");
-      return;
-    }
+  const runHistoryStep = React.useCallback(
+    (
+      step: "undo" | "redo",
+      options?: { restoreDomSelection?: boolean }
+    ): boolean => {
+      textCommitBurstRef.current = undefined;
+      // A step can put back or take away blocks anywhere in the document,
+      // not only where the user is looking.
+      currentViewerStoreBridge(controllerKeyRef.current)?.holdViewport();
+      const { previous, next } = applyCanonicalEditorStateAction({
+        type: step,
+      });
+      if (next === previous) {
+        setStatus(step === "undo" ? "Nothing to undo" : "Nothing to redo");
+        return false;
+      }
 
-    setHistoryRevision((revision) => revision + 1);
-    suppressSelectionResetRef.current = true;
-    modelRef.current = next.model;
-    selectionRef.current = next.selection;
-    activeTextRangeRef.current = next.activeTextRange;
-    pendingRunStyleRef.current = next.pendingRunStyle;
-    setSelectedFormFieldLocation(undefined);
-    const nextNonce = historyRestoreNonceRef.current + 1;
-    historyRestoreNonceRef.current = nextNonce;
-    setHistoryRestoreRequest({
-      nonce: nextNonce,
-      selection: cloneEditorSelection(next.selection),
-      activeTextRange: cloneTextRange(next.activeTextRange),
-    });
-    setStatus("Undo");
-  }, [applyCanonicalEditorStateAction]);
+      setHistoryRevision((revision) => revision + 1);
+      suppressSelectionResetRef.current = true;
+      modelRef.current = next.model;
+      selectionRef.current = next.selection;
+      activeTextRangeRef.current = next.activeTextRange;
+      pendingRunStyleRef.current = next.pendingRunStyle;
+      setSelectedFormFieldLocation(undefined);
+      if (options?.restoreDomSelection !== false) {
+        const nextNonce = historyRestoreNonceRef.current + 1;
+        historyRestoreNonceRef.current = nextNonce;
+        setHistoryRestoreRequest({
+          nonce: nextNonce,
+          selection: cloneEditorSelection(next.selection),
+          activeTextRange: cloneTextRange(next.activeTextRange),
+        });
+      }
+      setStatus(step === "undo" ? "Undo" : "Redo");
+      return true;
+    },
+    [applyCanonicalEditorStateAction]
+  );
+
+  const undo = React.useCallback((): void => {
+    runHistoryStep("undo");
+  }, [runHistoryStep]);
 
   const redo = React.useCallback((): void => {
-    textCommitBurstRef.current = undefined;
-    const { previous, next } = applyCanonicalEditorStateAction({
-      type: "redo",
-    });
-    if (next === previous) {
-      setStatus("Nothing to redo");
-      return;
-    }
-
-    setHistoryRevision((revision) => revision + 1);
-    suppressSelectionResetRef.current = true;
-    modelRef.current = next.model;
-    selectionRef.current = next.selection;
-    activeTextRangeRef.current = next.activeTextRange;
-    pendingRunStyleRef.current = next.pendingRunStyle;
-    setSelectedFormFieldLocation(undefined);
-    const nextNonce = historyRestoreNonceRef.current + 1;
-    historyRestoreNonceRef.current = nextNonce;
-    setHistoryRestoreRequest({
-      nonce: nextNonce,
-      selection: cloneEditorSelection(next.selection),
-      activeTextRange: cloneTextRange(next.activeTextRange),
-    });
-    setStatus("Redo");
-  }, [applyCanonicalEditorStateAction]);
+    runHistoryStep("redo");
+  }, [runHistoryStep]);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -31783,9 +32534,7 @@ export function useDocxEditor(
         }
 
         activeTextRangeRef.current = undefined;
-        React.startTransition(() => {
-          setActiveTextRangeState(undefined);
-        });
+        setActiveTextRangeState(undefined);
         setPendingRunStyle(undefined);
         return;
       }
@@ -31816,9 +32565,7 @@ export function useDocxEditor(
       const nextRange = cloneTextRange(normalized);
       activeTextRangeRef.current = nextRange;
       lastInViewerActiveTextRangeRef.current = cloneTextRange(nextRange);
-      React.startTransition(() => {
-        setActiveTextRangeState(cloneTextRange(nextRange));
-      });
+      setActiveTextRangeState(nextRange);
       // Pending typing style should only survive while the caret stays in the
       // same spot immediately after a toolbar style toggle.
       setPendingRunStyle(undefined);
@@ -32340,7 +33087,9 @@ export function useDocxEditor(
 
       applyModelChange(
         (current) => {
-          let next = cloneDocModel(current);
+          let next = normalizedRange.start.location.kind === "paragraph" && normalizedRange.end.location.kind === "paragraph"
+            ? copyModelForParagraphEdits(current, [normalizedRange.start.location, normalizedRange.end.location])
+            : cloneDocModel(current);
           const clearNumberingIfParagraphEmpty = (
             location: ParagraphLocation
           ): void => {
@@ -33589,6 +34338,30 @@ export function useDocxEditor(
           ? "ordered"
           : undefined;
         const hasDocxNumbering = paragraphHasNumbering(paragraphNode);
+        const prefixLength = hasDocxNumbering ? 0 : listPrefixLength(normalizedDraftText);
+        if (safeStart === safeEnd && normalizedDraftText.length === prefixLength &&
+            paragraphNode.children.every(child => child.type === "text" && !child.noteReference)) {
+          const numbering = paragraphNode.style?.numbering;
+          if (hasDocxNumbering && numbering && numbering.ilvl > 0) {
+            paragraphNode.style = {
+              ...paragraphNode.style,
+              numbering: { ...numbering, ilvl: numbering.ilvl - 1 },
+              indent: shiftListIndent(paragraphNode.style?.indent, -1),
+            };
+          } else {
+            if (hasDocxNumbering && paragraphNode.style) {
+              const styleId = paragraphNode.style.styleId;
+              const inherited = current.metadata.paragraphStyles.find(style => style.id === styleId)?.numbering;
+              paragraphNode.style.numbering = inherited?.numId ? { numId: 0, ilvl: 0 } : undefined;
+            }
+            clearAutoPrefixListIndent(paragraphNode);
+            paragraphNode.children = [{ type: "text", text: "", style: insertRunStyle }];
+          }
+          paragraphNode.sourceXml = undefined;
+          paragraphNode.sourceTextPatch = undefined;
+          insertedParagraphResult = { paragraphIndex: targetLocation.nodeIndex, caretOffset: 0 };
+          return next;
+        }
         const textForInsertedParagraph =
           hasDocxNumbering || !paragraphListType
             ? afterText
@@ -33626,6 +34399,7 @@ export function useDocxEditor(
           targetLocation.nodeIndex,
           textForCurrentParagraph,
           {
+            preserveTextRevisions: true,
             insertedStyle: cloneTextStyle(pendingRunStyle),
           }
         );
@@ -33694,7 +34468,9 @@ export function useDocxEditor(
       draftText: string,
       startOffset: number,
       endOffset?: number,
-      targetLocationOverride?: ParagraphLocation
+      targetLocationOverride?: ParagraphLocation,
+      endLocationOverride?: ParagraphLocation,
+      insertedLines: readonly string[] = PARAGRAPH_BREAK
     ):
       | {
           paragraphIndex: number;
@@ -33704,17 +34480,25 @@ export function useDocxEditor(
       const targetLocation =
         targetLocationOverride ??
         resolveSelectedParagraphLocation(selection, activeTextRangeRef.current);
-
+      const endLocation = endLocationOverride ?? targetLocation;
+      if (insertedLines.length < 2) return undefined;
+      if (targetLocation.kind !== endLocation.kind ||
+        (targetLocation.kind === "table-cell" && endLocation.kind === "table-cell" &&
+          (targetLocation.tableIndex !== endLocation.tableIndex ||
+           targetLocation.rowIndex !== endLocation.rowIndex ||
+           targetLocation.cellIndex !== endLocation.cellIndex))) return undefined;
       const normalizedDraftText = draftText ?? "";
       const normalizedStartOffset = Math.max(0, Math.round(startOffset));
-      const normalizedEndOffset = Math.max(
-        normalizedStartOffset,
-        Math.round(endOffset ?? normalizedStartOffset)
-      );
       const targetParagraphIndex = targetLocation.kind === "paragraph"
         ? targetLocation.nodeIndex
         : targetLocation.paragraphIndex;
+      const endIndex = endLocation.kind === "paragraph" ? endLocation.nodeIndex : endLocation.paragraphIndex;
+      if (endIndex < targetParagraphIndex) return undefined;
+      const sameParagraph = endIndex === targetParagraphIndex;
       const insertionIndex = targetParagraphIndex + 1;
+      const caretParagraphIndex = targetParagraphIndex + insertedLines.length - 1;
+      const firstLine = insertedLines[0]!;
+      const lastLine = insertedLines.at(-1)!;
 
       let splitResult:
         | {
@@ -33724,7 +34508,7 @@ export function useDocxEditor(
         | undefined;
 
       applyModelChange((current) => {
-        const next = cloneDocModel(current);
+        const next = copyModelForParagraphEdits(current, [targetLocation, endLocation]);
         let containingNodes = next.nodes;
         let containingTable: TableNode | undefined;
         if (targetLocation.kind === "table-cell") {
@@ -33742,7 +34526,8 @@ export function useDocxEditor(
           containingTable = table;
         }
         const paragraphNode = containingNodes[targetParagraphIndex];
-        if (!paragraphNode || paragraphNode.type !== "paragraph") {
+        const endParagraph = containingNodes[endIndex];
+        if (paragraphNode?.type !== "paragraph" || endParagraph?.type !== "paragraph") {
           return current;
         }
 
@@ -33750,10 +34535,8 @@ export function useDocxEditor(
           0,
           Math.min(normalizedStartOffset, normalizedDraftText.length)
         );
-        const safeEnd = Math.max(
-          safeStart,
-          Math.min(normalizedEndOffset, normalizedDraftText.length)
-        );
+        const endText = sameParagraph ? normalizedDraftText : paragraphText(endParagraph);
+        const safeEnd = clampNumber(Math.round(endOffset ?? safeStart), sameParagraph ? safeStart : 0, endText.length);
         const splitParagraphStyle = targetLocation.kind === "table-cell"
           ? cloneParagraphStyle(paragraphNode.style)
           : splitParagraphStyleWithDefaultSpacing(
@@ -33768,52 +34551,93 @@ export function useDocxEditor(
         const inheritedRunStyle =
           cloneTextStyle(
             pendingRunStyle ??
-              firstTextStyleAtOffset(paragraphNode, safeEnd, false) ??
-              firstRunStyle(paragraphNode)
+              firstTextStyleAtOffset(endParagraph, safeEnd, false) ??
+              firstRunStyle(endParagraph)
           ) ?? {};
         const splitChildren = splitParagraphChildrenAtTextOffsets(
           paragraphNode,
           normalizedDraftText,
           safeStart,
-          safeEnd,
+          sameParagraph ? safeEnd : normalizedDraftText.length,
           {
             beforeInsertedStyle,
             afterInsertedStyle: inheritedRunStyle,
           }
         );
 
-        const originalEnding = paragraphMarkPropertiesFromTemplate(
-          paragraphNode,
-          true
-        );
+        const afterChildren = sameParagraph
+          ? splitChildren.afterChildren
+          : splitParagraphChildrenAtTextOffsets(endParagraph, endText, 0, safeEnd, {
+              afterInsertedStyle: inheritedRunStyle,
+            }).afterChildren;
+        const insertedRun = (text: string): TextRunNode => ({
+          type: "text", text, style: cloneTextStyle(beforeInsertedStyle),
+        });
+        const originalEnding = paragraphMarkPropertiesFromTemplate(endParagraph, true);
+        const keepDrawingParagraph = sameParagraph && !firstLine && safeStart === safeEnd &&
+          normalizedDraftText === "" && paragraphNode.children.length > 0 &&
+          paragraphNode.children.every(child => child.type === "image") &&
+          paragraphNode.sourceXml && !paragraphNode.sourceTextPatch && !paragraphNode.sourceXml.includes("<w:sectPr");
         Object.assign(
           paragraphNode,
           paragraphMarkPropertiesFromTemplate(paragraphNode)
         );
         paragraphNode.style = cloneParagraphStyle(splitParagraphStyle);
-        paragraphNode.children = splitChildren.beforeChildren;
-        paragraphNode.sourceXml = undefined;
+        if (!keepDrawingParagraph) {
+          paragraphNode.children = firstLine
+            ? [...splitChildren.beforeChildren, insertedRun(firstLine)]
+            : splitChildren.beforeChildren;
+          paragraphNode.sourceXml = undefined;
+        }
 
-        // The before-half keeps the paragraph's block id; the after-half is a
-        // new block and gets a fresh one.
-        containingNodes.splice(insertionIndex, 0, {
+        const middle = insertedLines.slice(1, -1).map((line): ParagraphNode => ({
           type: "paragraph",
           blockId: allocateBlockId(),
           style: cloneParagraphStyle(splitParagraphStyle),
+          children: [insertedRun(line)],
+        }));
+        const suffix: ParagraphNode = {
+          ...(sameParagraph ? {} : endParagraph),
+          type: "paragraph",
+          blockId: sameParagraph ? allocateBlockId() : endParagraph.blockId ?? allocateBlockId(),
+          style: cloneParagraphStyle(sameParagraph ? splitParagraphStyle : endParagraph.style),
           ...originalEnding,
-          children: splitChildren.afterChildren,
-        });
+          children: lastLine ? [insertedRun(lastLine), ...afterChildren] : afterChildren,
+          sourceXml: undefined,
+        };
+        if (insertedLines === PARAGRAPH_BREAK && sameParagraph &&
+            safeStart === endText.length &&
+            afterChildren.every(child => child.type === "text" && !child.text && !child.noteReference)) {
+          applyFollowingParagraphStyle(suffix, current.metadata);
+        }
+        if (middle.length) {
+          const tail = containingNodes.slice(endIndex + 1);
+          containingNodes.length = insertionIndex;
+          for (const paragraph of middle) containingNodes.push(paragraph);
+          containingNodes.push(suffix);
+          for (const node of tail) containingNodes.push(node);
+        } else {
+          containingNodes.splice(insertionIndex, endIndex - targetParagraphIndex, suffix);
+        }
         if (containingTable) {
           containingTable.sourceXml = undefined;
+        } else if (next.metadata.sections?.some(section => section.startNodeIndex > targetParagraphIndex)) {
+          const delta = caretParagraphIndex - endIndex;
+          const sections = next.metadata.sections
+            .filter(section => section.startNodeIndex <= targetParagraphIndex || section.startNodeIndex >= endIndex)
+            .map(section => section.startNodeIndex > targetParagraphIndex
+              ? { ...section, startNodeIndex: section.startNodeIndex + delta }
+              : section);
+          next.metadata = { ...next.metadata, sections };
         }
 
         splitResult = {
-          paragraphIndex: insertionIndex,
-          caretOffset: 0,
+          paragraphIndex: caretParagraphIndex,
+          caretOffset: lastLine.length,
         };
 
         return next;
-      }, "Split paragraph");
+      }, insertedLines === PARAGRAPH_BREAK ? "Split paragraph" : "Pasted paragraphs");
 
       if (!splitResult) {
         return undefined;
@@ -35291,6 +36115,7 @@ export function useDocxEditor(
             : undefined);
 
         return updateParagraphText(current, nodeIndex, text, {
+          preserveTextRevisions: true,
           insertedStyle,
         });
       });
@@ -35345,6 +36170,7 @@ export function useDocxEditor(
           cellIndex,
           text,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -35400,6 +36226,7 @@ export function useDocxEditor(
           paragraphIndex,
           text,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -35513,6 +36340,7 @@ export function useDocxEditor(
           cellIndex,
           text,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -35627,6 +36455,302 @@ export function useDocxEditor(
     [applyModelChange]
   );
   tableGridResizeCommitByController.set(syncPaginationInfo as object, commitTableGridGeometry);
+
+  // The document store. One object for the life of the editor: its methods
+  // read the canonical state when called, so holding on to it across renders
+  // is safe in a way that holding on to the controller is not.
+  const storeRuntimeRef = React.useRef({ getDocxBytes });
+  storeRuntimeRef.current = { getDocxBytes };
+  // Viewers register under the controller's key as it is now. The key is a
+  // callback that never changes in a running app, but a hot reload of the
+  // component that owns the editor makes a new one while this store lives on.
+  // Looked up under the key it began with, the store would then find no
+  // viewer and carry on as if none were mounted: nothing revealed, the page
+  // not held still, the caret not carried.
+  const controllerKeyRef = React.useRef<object>(syncPaginationInfo);
+  controllerKeyRef.current = syncPaginationInfo;
+  const [documentStore] = React.useState<DocxDocumentStore>(() => {
+    const viewerBridge = (): ViewerStoreBridge | undefined =>
+      currentViewerStoreBridge(controllerKeyRef.current);
+
+    // With a viewer mounted, render before returning: the viewer's event
+    // handlers address paragraphs by position, and must never run against a
+    // tree that is one change behind the model.
+    const runAndRender = (
+      viewer: ViewerStoreBridge | undefined,
+      run: () => void
+    ): void => {
+      if (viewer) {
+        flushSync(run);
+      } else {
+        run();
+      }
+    };
+
+    const commit = (
+      update: (model: DocModel) => DocModel | undefined,
+      options: DocxStoreCommitOptions = {}
+    ): boolean => {
+      const viewer = viewerBridge();
+      // Text the user has typed that the model does not hold yet goes in
+      // first, as their own undo step, so the change starts from what they see.
+      viewer?.settlePendingInput();
+      const editorHasFocus = viewer?.hasFocus() ?? false;
+      textCommitBurstRef.current = undefined;
+      viewer?.holdViewport();
+
+      let committed = false;
+      let viewerKeepsCaret = false;
+      const outerSource = storeChangeSourceRef.current;
+      storeChangeSourceRef.current = {
+        origin: options.origin ?? "user",
+        ...(options.label ? { label: options.label } : {}),
+      };
+      try {
+        runAndRender(viewer, () => {
+          committed = dispatchEditorTransaction((current) => {
+            if (isOpenDocumentModel(current.model)) {
+              return undefined;
+            }
+            const updated = update(current.model);
+            if (!updated || updated === current.model) {
+              return undefined;
+            }
+            const nextModel = ensureDocModelBlockIds(updated);
+            const held: DocxCursor = {
+              selection: current.selection,
+              activeTextRange: current.activeTextRange,
+            };
+            const carried = viewer?.carryCursor(current.model, nextModel, held);
+            const cursor =
+              carried?.cursor ??
+              remapDocxCursor(
+                current.model,
+                nextModel,
+                held,
+                editableParagraphText
+              );
+            viewerKeepsCaret = carried?.keepsCaret ?? false;
+            // Focus in a chat box, or anywhere else outside the document,
+            // stays where it is; and a caret the viewer has carried itself is
+            // already where it belongs.
+            const leaveDomSelection = !editorHasFocus || viewerKeepsCaret;
+            if (leaveDomSelection) {
+              keepDomSelectionForModelRef.current = nextModel;
+            }
+            const cursorMoved =
+              cursor.selection !== current.selection ||
+              cursor.activeTextRange !== current.activeTextRange;
+            // Toolbar commands fall back to the last range the user held in
+            // the document; it has to follow its text as well.
+            const lastRange = lastInViewerActiveTextRangeRef.current;
+            if (lastRange) {
+              lastInViewerActiveTextRangeRef.current = remapDocxCursor(
+                current.model,
+                nextModel,
+                {
+                  selection: selectionFromTextRangeLocation(
+                    lastRange.start.location
+                  ),
+                  activeTextRange: lastRange,
+                },
+                editableParagraphText
+              ).activeTextRange;
+            }
+            return {
+              model: nextModel,
+              ...(cursorMoved
+                ? {
+                    selection: cursor.selection,
+                    activeTextRange: cursor.activeTextRange,
+                  }
+                : {}),
+              historyGroup: options.group,
+              clearSelectedFormField: true,
+              ...(options.label ? { status: options.label } : {}),
+              ...(leaveDomSelection ? { restoreDomSelection: false } : {}),
+            };
+          });
+          if (committed) {
+            setHistoryRevision((revision) => revision + 1);
+          } else {
+            keepDomSelectionForModelRef.current = undefined;
+            viewerKeepsCaret = false;
+          }
+        });
+      } finally {
+        storeChangeSourceRef.current = outerSource;
+      }
+      if (viewerKeepsCaret) {
+        viewer?.settleCaret(canonicalEditorStateRef.current.activeTextRange);
+      }
+      storeChangeHub.flush();
+      return committed;
+    };
+
+    const stepHistory = (step: "undo" | "redo"): boolean => {
+      const viewer = viewerBridge();
+      viewer?.settlePendingInput();
+      const editorHasFocus = viewer?.hasFocus() ?? false;
+      let changed = false;
+      runAndRender(viewer, () => {
+        changed = runHistoryStep(step, {
+          restoreDomSelection: editorHasFocus,
+        });
+        if (changed && !editorHasFocus) {
+          // Undo from a button outside the document: the step is taken back
+          // and focus stays on the button.
+          keepDomSelectionForModelRef.current =
+            canonicalEditorStateRef.current.model;
+        }
+      });
+      storeChangeHub.flush();
+      return changed;
+    };
+
+    const rangeForTarget = (
+      target: DocxStoreRange
+    ): DocxTextRange | undefined => {
+      const model = canonicalEditorStateRef.current.model;
+      const location = indexDocxCursorTargets(model).paragraphs.get(
+        target.block
+      );
+      const paragraph = location
+        ? docxBlockAtLocation(model, location)?.paragraph
+        : undefined;
+      if (!location || !paragraph) {
+        return undefined;
+      }
+      const length = editableParagraphText(paragraph).length;
+      const start = clampNumber(Math.round(target.start ?? 0), 0, length);
+      const end = clampNumber(Math.round(target.end ?? length), start, length);
+      return {
+        start: { location: cloneTextRangeLocation(location), offset: start },
+        end: { location: cloneTextRangeLocation(location), offset: end },
+      };
+    };
+
+    const reveal = (target: DocxStoreRange): boolean => {
+      const root = viewerBridge()?.root();
+      const model = canonicalEditorStateRef.current.model;
+      if (!root || !collectBodyBlockIds(model).has(target.block)) {
+        return false;
+      }
+      const ranged =
+        target.start !== undefined &&
+        target.end !== undefined &&
+        target.end > target.start;
+      // What can be seen already stays where it is: only a block that is cut
+      // off or out of sight moves the page. For part of a paragraph, the
+      // whole paragraph has to be showing to be sure the part is.
+      const pieces = root.querySelectorAll<HTMLElement>(
+        `[data-docx-source-id="${CSS.escape(target.block)}"]`
+      );
+      if (isDocxSourceOnScreen(pieces, ranged)) {
+        return true;
+      }
+      // A block is as wide as its page. In a window narrower than the page,
+      // bringing it into view would also line its edge up with the window's
+      // and push the page's margin out of sight, so the page is put back
+      // where it stood from side to side. Part of a line may lie off to one
+      // side, and is followed there.
+      const sideways = ranged ? [] : sidewaysScrollAround(pieces[0] ?? root);
+      revealDocxSource(
+        root,
+        ranged
+          ? {
+              documentId: model.metadata.documentId ?? "",
+              nodeId: target.block,
+              partName: "word/document.xml",
+              story: "body",
+              start: target.start,
+              end: target.end,
+              offsetEncoding: "utf-16",
+            }
+          : target.block
+      );
+      for (const [element, left] of sideways) {
+        if (element.scrollLeft !== left) {
+          element.scrollLeft = left;
+        }
+      }
+      return true;
+    };
+
+    return {
+      agentRevisions,
+      getModel: () => canonicalEditorStateRef.current.model,
+      getRevision: () => storeRevisionRef.current,
+      getReadOnlyReason: () =>
+        isOpenDocumentModel(canonicalEditorStateRef.current.model)
+          ? OPEN_DOCUMENT_VIEW_ONLY_REASON
+          : undefined,
+      commit,
+      undo: () => stepHistory("undo"),
+      redo: () => stepHistory("redo"),
+      canUndo: () => canonicalEditorStateRef.current.history.past.length > 0,
+      canRedo: () => canonicalEditorStateRef.current.history.future.length > 0,
+      subscribe: (listener) => storeChangeHub.subscribe(listener),
+      getDocxBytes: () => storeRuntimeRef.current.getDocxBytes(),
+      view: {
+        getPage(page, model) {
+          const viewer = viewerBridge();
+          if (!viewer) throw new RangeError("Page layout requires a mounted document viewer.");
+          viewer.settlePendingInput();
+          return viewer.getPage(page, model);
+        },
+        reveal,
+        select(target) {
+          const viewer = viewerBridge();
+          const range = rangeForTarget(target);
+          if (!viewer?.root() || !range) {
+            return false;
+          }
+          viewer.settlePendingInput();
+          lastInViewerActiveTextRangeRef.current = cloneTextRange(range);
+          runAndRender(viewer, () => {
+            dispatchEditorTransaction(() => ({
+              selection: selectionFromTextRangeLocation(range.start.location),
+              activeTextRange: range,
+              restoreDomSelection: true,
+            }));
+          });
+          reveal(target);
+          return true;
+        },
+        getContext(): DocxStoreViewContext {
+          const viewer = viewerBridge();
+          const state = canonicalEditorStateRef.current;
+          // Where the page is ahead of the model, the page is right. Failing
+          // that, the model's caret; and with focus elsewhere, the last place
+          // the user held in the document.
+          const range =
+            viewer?.liveRange() ??
+            state.activeTextRange ??
+            lastInViewerActiveTextRangeRef.current;
+          const position = (
+            boundary: DocxTextRangeBoundary
+          ): { block: string; offset: number } | undefined => {
+            const found = docxBlockAtLocation(state.model, boundary.location);
+            return found
+              ? { block: found.block, offset: boundary.offset }
+              : undefined;
+          };
+          const normalized = range ? normalizeTextRange(range) : undefined;
+          const start = normalized ? position(normalized.start) : undefined;
+          const end = normalized ? position(normalized.end) : undefined;
+          const root = viewer?.root();
+          return {
+            ...(start && end ? { selection: { start, end } } : {}),
+            visibleBlocks: root
+              ? visibleBlockIdsInViewer(root, state.model)
+              : [],
+          };
+        },
+      },
+    };
+  });
+  documentStoreByController.set(syncPaginationInfo as object, documentStore);
 
   const controller: DocxEditorController = {
     model,
@@ -38268,7 +39392,7 @@ function renderHeaderNode(
                   (activeElement instanceof Element &&
                     element.contains(activeElement));
                 const selectionOffsets = shouldRestoreSelection
-                  ? selectionOffsetsWithinElementDom(element)
+                  ? selectionOffsetsWithinElement(element)
                   : undefined;
                 element.innerHTML = draftHtml;
                 if (shouldRestoreSelection) {
@@ -38282,7 +39406,7 @@ function renderHeaderNode(
                       safeStart,
                       Math.min(selectionOffsets.end, textLength)
                     );
-                    setSelectionWithinElementByTextOffsetsDom(
+                    setSelectionWithinElementByTextOffsets(
                       element,
                       safeStart,
                       safeEnd
@@ -38356,7 +39480,7 @@ function renderHeaderNode(
                 (activeElement instanceof Element &&
                   element.contains(activeElement));
               const selectionOffsets = shouldRestoreSelection
-                ? selectionOffsetsWithinElementDom(element)
+                ? selectionOffsetsWithinElement(element)
                 : undefined;
               element.innerHTML = draftHtml;
               if (shouldRestoreSelection) {
@@ -38370,7 +39494,7 @@ function renderHeaderNode(
                     safeStart,
                     Math.min(selectionOffsets.end, textLength)
                   );
-                  setSelectionWithinElementByTextOffsetsDom(
+                  setSelectionWithinElementByTextOffsets(
                     element,
                     safeStart,
                     safeEnd
@@ -38697,24 +39821,7 @@ function renderHeaderNode(
               ...nestedTableMoveHandleToneStyle,
             }}
           >
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 2v20" />
-              <path d="m7 7 5-5 5 5" />
-              <path d="m7 17 5 5 5-5" />
-              <path d="M2 12h20" />
-              <path d="m7 7-5 5 5 5" />
-              <path d="m17 7 5 5-5 5" />
-            </svg>
+            <MoveHandleIcon />
           </span>
         </span>
       ) : null}
@@ -39206,6 +40313,9 @@ function renderHeaderNode(
   );
 }
 
+const noReviewSubscription = () => () => {};
+const noReviewVersion = () => 0;
+
 export function DocxEditorViewer({
   editor,
   className,
@@ -39224,7 +40334,8 @@ export function DocxEditorViewer({
   onRequestPageReveal,
   headingStyles,
   showTrackedChanges,
-  revisionDisplay = "balloons",
+  revisionDisplay: requestedRevisionDisplay,
+  showInsertionBalloons = false,
   renderTrackedChangeCard,
   showComments,
   renderCommentCard,
@@ -39234,7 +40345,34 @@ export function DocxEditorViewer({
   mode = "edit",
 }: DocxEditorViewerProps): React.JSX.Element {
   const typography = editor.model.metadata?.compatibility;
-  const sourceEditor = editor;
+  const liveEditor = editor;
+  const revisions = documentStoreByController.get(viewerZoomControllerKey(liveEditor))?.agentRevisions;
+  const revisionVersion = React.useSyncExternalStore(
+    revisions?.subscribe ?? noReviewSubscription,
+    revisions?.version ?? noReviewVersion,
+    noReviewVersion
+  );
+  const [editingLiveDocument, setEditingLiveDocument] = React.useState(false);
+  const canEditDocument = mode !== "read-only" && !liveEditor.viewOnlyReason &&
+    !(showTrackedChanges ?? liveEditor.showTrackedChanges);
+  const hidePreview = editingLiveDocument && canEditDocument;
+  const preview = React.useMemo(() => {
+    if (hidePreview) return { model: liveEditor.model };
+    try {
+      return { model: revisions?.project(liveEditor.model) ?? liveEditor.model };
+    } catch (error) {
+      return { model: liveEditor.model, error: error instanceof Error ? error.message : String(error) };
+    }
+  }, [revisions, revisionVersion, liveEditor.model, hidePreview]);
+  const previewChanges = React.useMemo(() => preview.model === liveEditor.model
+    ? undefined
+    : collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce),
+    [preview.model, liveEditor.model, liveEditor.documentLoadNonce]);
+  const sourceEditor = React.useMemo(() => previewChanges
+    ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges }
+    : liveEditor, [previewChanges, preview.model, liveEditor]);
+  if (previewChanges) showTrackedChanges = true;
+  const revisionDisplay = requestedRevisionDisplay ?? (previewChanges ? "inline" : "balloons");
   const featureCanonicalTableIdsRef = React.useRef(new Set<string>());
   const featureResizeSnapshotsRef = React.useRef(new Map<string, { address: number | string; signature: string; blockId?: string }>());
   React.useEffect(() => {
@@ -39476,9 +40614,10 @@ export function DocxEditorViewer({
     start: number;
     end: number;
   } | null>(null);
-  const pendingRootCaretFocusRef = React.useRef<
-    DocxTextRangeBoundary | undefined
-  >(undefined);
+  const pendingCaretFocusRef = React.useRef<{
+    boundary: DocxTextRangeBoundary;
+    owner: Element | null;
+  } | undefined>(undefined);
   // Native selectionchange events are asynchronous. Keep the most recent
   // programmatic range in a synchronous guard long enough for React to commit
   // and for the replacement DOM to receive that range; otherwise a delayed
@@ -39694,6 +40833,7 @@ export function DocxEditorViewer({
     React.useState(0);
   const [activeEditableParagraphSegment, setActiveEditableParagraphSegment] =
     React.useState<ParagraphSegmentIdentity | undefined>(undefined);
+  const externalTextFocusRef = React.useRef(false);
   const wrappedParagraphTextareaRef = React.useRef<HTMLTextAreaElement | null>(
     null
   );
@@ -39811,6 +40951,7 @@ export function DocxEditorViewer({
     sectionParagraphDraftsRef.current.clear();
     pendingParagraphSegmentFocusRef.current = undefined;
     pendingTableCellFocusRef.current = undefined;
+    pendingCaretFocusRef.current = undefined;
     pendingSectionParagraphFocusRef.current = undefined;
     setActiveEditableParagraphSegment(undefined);
     setPostImportPaginationUnlocked(false);
@@ -39950,8 +41091,7 @@ export function DocxEditorViewer({
     (value: number) => value + 1,
     0
   );
-  const [paragraphStructureEpoch, bumpParagraphStructureEpoch] =
-    React.useReducer((value: number) => value + 1, 0);
+  const bodyNodeCount = editor.model.nodes.length;
   const [paginationMeasurementEpoch, bumpPaginationMeasurementEpoch] =
     React.useReducer((value: number) => value + 1, 0);
   // Rendered wrap bands (page-body-local, zoom-normalized) captured after each
@@ -40203,7 +41343,6 @@ export function DocxEditorViewer({
       tableCellDraftsRef.current.clear();
       tableCellParagraphDraftsRef.current.clear();
       pendingTableCellFocusRef.current = undefined;
-      bumpParagraphStructureEpoch();
     }
 
     tableCellDraftsRef.current.forEach((_, draftKey) => {
@@ -42979,7 +44118,7 @@ export function DocxEditorViewer({
 
     if (trackedChangesEnabled && revisionDisplay === "balloons") {
       editor.trackedChanges.forEach((change) => {
-        if (!trackedChangeUsesGutterBalloon(change)) {
+        if (!showInsertionBalloons && !trackedChangeUsesGutterBalloon(change)) {
           return;
         }
 
@@ -43020,6 +44159,7 @@ export function DocxEditorViewer({
     editor.comments,
     editor.trackedChanges,
     pageNodeSegmentsByPage,
+    showInsertionBalloons,
     trackedChangesEnabled,
     revisionDisplay,
   ]);
@@ -45153,7 +46293,7 @@ export function DocxEditorViewer({
         while (node) {
           if (
             node instanceof Text &&
-            node.parentElement?.closest("[data-docx-numbering-label='true'],[data-docx-image-location]")
+            node.parentElement?.closest("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")
           ) {
             node = walker.nextNode();
             continue;
@@ -45338,77 +46478,6 @@ export function DocxEditorViewer({
     });
   }, [activeHeaderFooterEdit, placeCaretInsideElement]);
 
-  const setSelectionWithinElementByTextOffsets = React.useCallback(
-    (element: HTMLElement, startOffset: number, endOffset: number): void => {
-      const selection = window.getSelection();
-      if (!selection) {
-        return;
-      }
-
-      const resolveDomPosition = (
-        container: HTMLElement,
-        targetOffset: number
-      ): {
-        node: Node;
-        offset: number;
-      } => {
-        const safeOffset = Math.max(0, Math.round(targetOffset));
-        const walker = document.createTreeWalker(
-          container,
-          NodeFilter.SHOW_TEXT
-        );
-        let traversed = 0;
-        let currentTextNode: Node | null = walker.nextNode();
-
-        while (currentTextNode) {
-          if (
-            currentTextNode instanceof Text &&
-            currentTextNode.parentElement?.closest(
-              "[data-docx-numbering-label='true'],[data-docx-image-location]"
-            )
-          ) {
-            currentTextNode = walker.nextNode();
-            continue;
-          }
-
-          const textLength = currentTextNode.textContent?.length ?? 0;
-          if (traversed + textLength >= safeOffset) {
-            return {
-              node: currentTextNode,
-              offset: Math.max(0, safeOffset - traversed),
-            };
-          }
-
-          traversed += textLength;
-          currentTextNode = walker.nextNode();
-        }
-
-        return {
-          node: container,
-          offset: container.childNodes.length,
-        };
-      };
-
-      try {
-        const range = document.createRange();
-        const normalizedStart = Math.max(0, Math.min(startOffset, endOffset));
-        const normalizedEnd = Math.max(
-          normalizedStart,
-          Math.max(startOffset, endOffset)
-        );
-        const start = resolveDomPosition(element, normalizedStart);
-        const end = resolveDomPosition(element, normalizedEnd);
-        range.setStart(start.node, start.offset);
-        range.setEnd(end.node, end.offset);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      } catch {
-        placeCaretInsideElement(element);
-      }
-    },
-    [placeCaretInsideElement]
-  );
-
   const paragraphTextLengthFromElement = React.useCallback(
     (element: HTMLElement): number => {
       const range = document.createRange();
@@ -45503,46 +46572,6 @@ export function DocxEditorViewer({
     [paragraphElementsRef]
   );
 
-  const resolveDomPositionFromTextOffset = React.useCallback(
-    (
-      element: HTMLElement,
-      targetOffset: number
-    ): { node: Node; offset: number } => {
-      const safeOffset = Math.max(0, Math.round(targetOffset));
-      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      let traversed = 0;
-      let currentTextNode: Node | null = walker.nextNode();
-
-      while (currentTextNode) {
-        if (
-          currentTextNode instanceof Text &&
-          currentTextNode.parentElement?.closest(
-            "[data-docx-numbering-label='true'],[data-docx-image-location]"
-          )
-        ) {
-          currentTextNode = walker.nextNode();
-          continue;
-        }
-
-        const textLength = currentTextNode.textContent?.length ?? 0;
-        if (traversed + textLength >= safeOffset) {
-          return {
-            node: currentTextNode,
-            offset: Math.max(0, safeOffset - traversed),
-          };
-        }
-        traversed += textLength;
-        currentTextNode = walker.nextNode();
-      }
-
-      return {
-        node: element,
-        offset: element.childNodes.length,
-      };
-    },
-    []
-  );
-
   const resolveParagraphHostElementForOffset = React.useCallback(
     (paragraphIndex: number, offset: number): HTMLElement | undefined => {
       const rootElement = viewerRootRef.current;
@@ -45620,6 +46649,7 @@ export function DocxEditorViewer({
     ]
   );
 
+  const rootSelectionIsBackwardRef = React.useRef(false);
   const setSelectionFromDocxBoundaries = React.useCallback(
     (
       rawStartBoundary: DocxTextRangeBoundary,
@@ -45706,6 +46736,9 @@ export function DocxEditorViewer({
           }
         }
 
+        if (document.activeElement === viewerRootRef.current) {
+          rootSelectionIsBackwardRef.current = !isForwardSelection;
+        }
         editor.setActiveTextRange(normalizedRange);
       } catch {
         const fallbackElement = resolveParagraphHostElement(
@@ -45771,10 +46804,13 @@ export function DocxEditorViewer({
           normalizedRange.end
         ) === 0;
 
-      pendingRootCaretFocusRef.current =
-        isCollapsed && document.activeElement === viewerRootRef.current
-          ? normalizedRange.start
-          : undefined;
+      const owner = document.activeElement;
+      const editorOwnsFocus = owner === viewerRootRef.current ||
+        (owner instanceof HTMLElement && viewerRootRef.current?.contains(owner) &&
+          (owner.isContentEditable || owner === wrappedParagraphTextareaRef.current));
+      pendingCaretFocusRef.current = isCollapsed && editorOwnsFocus
+        ? { boundary: normalizedRange.start, owner }
+        : undefined;
 
       // Keep the synchronous selection invariant aligned with command-driven
       // changes. A selectionchange event for the collapse is delivered only
@@ -45906,45 +46942,50 @@ export function DocxEditorViewer({
     [resolveViewerMeasurementZoomScale]
   );
 
-  const selectAllDocumentText = React.useCallback((): void => {
-    const rootElement = viewerRootRef.current;
-    if (!rootElement) {
-      return;
-    }
+  const selectRangeOnViewer = React.useCallback(
+    (anchor: DocxTextRangeBoundary, focus: DocxTextRangeBoundary): void => {
+      const hasWrappedInput = Boolean(
+        activeWrappedParagraphSessionRef.current ||
+        wrappedParagraphPendingSelectionRef.current
+      );
+      wrappedParagraphPendingSelectionRef.current = undefined;
+      if (hasWrappedInput) {
+        flushSync(() => setActiveWrappedParagraphSession(undefined));
+      }
+      viewerRootRef.current?.focus({ preventScroll: true });
+      setSelectionFromDocxBoundaries(anchor, focus);
+    },
+    [setSelectionFromDocxBoundaries]
+  );
 
-    clearTableCellSelection();
-
-    const paragraphHosts = Array.from(
-      rootElement.querySelectorAll<HTMLElement>(
-        "[data-docx-paragraph-host='true'],[data-docx-wrapped-paragraph-root='true'][data-docx-wrapped-paragraph-location-key]"
-      )
+  const selectAllDocumentText = React.useCallback((): boolean => {
+    const paragraphHosts = viewerRootRef.current?.querySelectorAll<HTMLElement>(
+      "[data-docx-paragraph-host='true'][data-docx-paragraph-kind]"
     );
-    if (paragraphHosts.length === 0) {
-      return;
+    if (!paragraphHosts?.length) {
+      return false;
     }
 
     const firstHost = paragraphHosts[0];
     const lastHost = paragraphHosts[paragraphHosts.length - 1];
-    const firstLocation = parseParagraphLocationFromElement(firstHost);
-    const lastLocation = parseParagraphLocationFromElement(lastHost);
-    if (!firstLocation || !lastLocation) {
-      return;
+    const first = parseParagraphLocationFromElement(firstHost);
+    const last = parseParagraphLocationFromElement(lastHost);
+    if (!first || !last) {
+      return false;
     }
 
-    const startBoundary: DocxTextRangeBoundary = {
-      location: firstLocation,
-      offset: 0,
-    };
-    const endBoundary: DocxTextRangeBoundary = {
-      location: lastLocation,
-      offset: paragraphTextLengthFromElement(lastHost),
-    };
-
-    setSelectionFromDocxBoundaries(startBoundary, endBoundary);
+    cancelPendingSelectionIntent();
+    clearTableCellSelection();
+    selectRangeOnViewer(
+      { location: first, offset: 0 },
+      { location: last, offset: paragraphTextLengthFromElement(lastHost) }
+    );
+    return true;
   }, [
+    cancelPendingSelectionIntent,
     clearTableCellSelection,
     paragraphTextLengthFromElement,
-    setSelectionFromDocxBoundaries,
+    selectRangeOnViewer,
   ]);
 
   const resolveParagraphBoundaryFromSelectionPoint = React.useCallback(
@@ -46373,7 +47414,7 @@ export function DocxEditorViewer({
     const activeElement = document.activeElement;
     const editorHasFocus = Boolean(
       activeElement instanceof HTMLElement &&
-        activeElement.isContentEditable &&
+        (activeElement.isContentEditable || activeElement === rootElement) &&
         rootElement &&
         rootElement.contains(activeElement)
     );
@@ -46440,7 +47481,7 @@ export function DocxEditorViewer({
     if (!range) {
       // Don't wipe the model selection during transient churn while the editor
       // still holds focus; only clear once focus has actually left the editor.
-      if (editorHasFocus && editor.activeTextRange) {
+      if (editorHasFocus) {
         return;
       }
       editor.setActiveTextRange(undefined);
@@ -46513,6 +47554,15 @@ export function DocxEditorViewer({
       return;
     }
     const activeElement = document.activeElement;
+    if (activeElement === rootElement) {
+      const range = editor.activeTextRange;
+      if (range && !sameParagraphLocation(range.start.location, range.end.location) &&
+          window.getSelection()?.isCollapsed) {
+        const backward = rootSelectionIsBackwardRef.current;
+        setSelectionFromDocxBoundaries(backward ? range.end : range.start, backward ? range.start : range.end);
+      }
+      return;
+    }
     if (
       !(activeElement instanceof HTMLElement) ||
       !activeElement.isContentEditable ||
@@ -46953,9 +48003,10 @@ export function DocxEditorViewer({
   );
 
   const focusWrappedParagraphTextarea = React.useCallback((): void => {
-    scheduleDomWrite(() => {
+    // Let refs attach during the commit and restore focus before another input event.
+    queueMicrotask(() => {
       const textarea = wrappedParagraphTextareaRef.current;
-      if (!textarea || !textarea.isConnected) {
+      if (!textarea?.isConnected || externalTextFocusRef.current) {
         return;
       }
       const pendingSelection = wrappedParagraphPendingSelectionRef.current;
@@ -47081,31 +48132,42 @@ export function DocxEditorViewer({
   );
 
   React.useLayoutEffect(() => {
-    const boundary = pendingRootCaretFocusRef.current;
-    pendingRootCaretFocusRef.current = undefined;
-    if (
-      !boundary ||
-      isReadOnly ||
-      document.activeElement !== viewerRootRef.current
-    ) {
+    const pending = pendingCaretFocusRef.current;
+    if (!pending) return;
+    const focused = document.activeElement;
+    const viewer = viewerRootRef.current;
+    if (isReadOnly || (focused !== pending.owner && focused !== document.body &&
+        !(focused instanceof HTMLElement && viewer?.contains(focused) &&
+          (focused.isContentEditable || focused === wrappedParagraphTextareaRef.current)))) {
+      pendingCaretFocusRef.current = undefined;
       return;
     }
 
-    // Restore input focus after the model commits, before the next keystroke.
-    beginSelectionIntent();
-    if (
-      focusWrappedParagraphRange(
-        paragraphLocationFromTextRangeLocation(boundary.location),
-        boundary.offset
-      )
-    ) {
+    // Pagination can replace an input more than once during a structural edit.
+    // Keep the destination until the next input or pointer gesture.
+    const { boundary } = pending;
+    const location = paragraphLocationFromTextRangeLocation(boundary.location);
+    const locationKey = paragraphLocationKey(location);
+    const surface = wrappedParagraphSurfaceRegistryRef.current.get(locationKey);
+    if (surface?.element.isConnected) {
+      if (activeWrappedParagraphSession?.locationKey === locationKey) {
+        if (!(focused instanceof HTMLTextAreaElement && surface.element.contains(focused))) {
+          focusWrappedParagraphTextarea();
+        }
+        return;
+      }
+      beginSelectionIntent();
+      focusWrappedParagraphRange(location, boundary.offset);
       return;
     }
-    const host = resolveParagraphHostElement(boundary.location);
-    host
-      ?.closest<HTMLElement>("[contenteditable='true']")
-      ?.focus({ preventScroll: true });
-    setSelectionFromDocxBoundaries(boundary, boundary);
+    const host = resolveParagraphHostElement(location);
+    const editable = host?.closest<HTMLElement>("[contenteditable='true']");
+    if (!host || !editable) return;
+    if (focused === editable && selectionOffsetsWithinElement(host)?.start === boundary.offset) return;
+    beginSelectionIntent();
+    if (activeWrappedParagraphSessionRef.current) setActiveWrappedParagraphSession(undefined);
+    editable.focus({ preventScroll: true });
+    setSelectionWithinElementByTextOffsets(host, boundary.offset, boundary.offset);
   });
 
   const focusDropCapWrappedParagraph = React.useCallback(
@@ -47295,7 +48357,7 @@ export function DocxEditorViewer({
       return tableCellEditorElementsRef.current.get(cellEditorKey);
     };
     const applyRestore = (attempt = 0): void => {
-      if (!isSelectionIntentCurrent(selectionIntentNonce)) {
+      if (externalTextFocusRef.current || !isSelectionIntentCurrent(selectionIntentNonce)) {
         return;
       }
 
@@ -47587,6 +48649,20 @@ export function DocxEditorViewer({
   }, [flushActiveRangeFromSelection, scheduleDeferredCollapsedSelectionSync]);
 
   React.useEffect(() => {
+    const onFocusIn = (event: FocusEvent): void => {
+      const target = event.target;
+      externalTextFocusRef.current = false;
+      if (!(target instanceof HTMLElement) || viewerRootRef.current?.contains(target)) return;
+      setEditingLiveDocument(false);
+      if (target.isContentEditable || target.matches("input, textarea, [role=textbox]")) {
+        // Focus can move after a restore has already queued a microtask.
+        externalTextFocusRef.current = true;
+        cancelPendingSelectionIntent();
+        pendingCaretFocusRef.current = undefined;
+        wrappedParagraphPendingSelectionRef.current = undefined;
+        setActiveWrappedParagraphSession(undefined);
+      }
+    };
     const onPointerDown = (event: PointerEvent): void => {
       commandSelectionGuardRef.current = undefined;
       const rootElement = viewerRootRef.current;
@@ -47596,6 +48672,7 @@ export function DocxEditorViewer({
         target instanceof Node &&
         !rootElement.contains(target)
       ) {
+        setEditingLiveDocument(false);
         const focusedElement = document.activeElement;
         const focusedWrappedRoot =
           focusedElement instanceof HTMLTextAreaElement
@@ -47646,10 +48723,12 @@ export function DocxEditorViewer({
     const onPointerUp = (): void => {
       pointerSelectionDragRef.current = { down: false, moved: false };
     };
+    window.addEventListener("focusin", onFocusIn, true);
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("pointermove", onPointerMove, true);
     window.addEventListener("pointerup", onPointerUp, true);
     return () => {
+      window.removeEventListener("focusin", onFocusIn, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("pointermove", onPointerMove, true);
       window.removeEventListener("pointerup", onPointerUp, true);
@@ -47939,6 +49018,7 @@ export function DocxEditorViewer({
 
   const onViewerPointerDown = React.useCallback(
     (event: React.PointerEvent<HTMLDivElement>): void => {
+      pendingCaretFocusRef.current = undefined;
       if (tableContextMenuState || contextMenuState) {
         const target = event.target;
         if (
@@ -47974,6 +49054,21 @@ export function DocxEditorViewer({
       }
 
       if (eventTargetIsInteractiveControl(target)) {
+        return;
+      }
+
+      externalTextFocusRef.current = false;
+      if (previewChanges && canEditDocument && target.closest("[data-docx-paragraph-host]")) {
+        const clicked = resolveBoundaryFromPoint({ x: event.clientX, y: event.clientY });
+        const shown = clicked && docxBlockAtLocation(editor.model, clicked.location);
+        const location = shown && indexDocxCursorTargets(liveEditor.model).paragraphs.get(shown.block);
+        if (!clicked || !shown || !location) return;
+        const live = docxBlockAtLocation(liveEditor.model, location);
+        if (!live) return;
+        const offset = proposalCaretOffset(shown.paragraph, live.paragraph, clicked.offset, revisionDisplay);
+        event.preventDefault();
+        pendingCaretFocusRef.current = { boundary: { location, offset }, owner: document.activeElement };
+        flushSync(() => setEditingLiveDocument(true));
         return;
       }
 
@@ -48087,6 +49182,10 @@ export function DocxEditorViewer({
       contextMenuState,
       editor,
       isReadOnly,
+      canEditDocument,
+      previewChanges,
+      liveEditor.model,
+      revisionDisplay,
       resolveActiveRangeFromDomSelection,
       resolveBoundaryFromPoint,
       resolveParagraphBoundaryFromSelectionPoint,
@@ -48490,52 +49589,40 @@ export function DocxEditorViewer({
     ]
   );
 
-  const replaceExpandedSelectionWithText = React.useCallback(
-    (rawText: string): boolean => {
-      if (isReadOnly) {
-        return false;
-      }
+  const currentViewerRange = React.useCallback(() => {
+    const domRange = resolveActiveRangeFromDomSelection();
+    if (document.activeElement === viewerRootRef.current &&
+        (!domRange || compareTextRangeBoundaries(domRange.start, domRange.end) === 0)) {
+      return editor.activeTextRange ?? domRange;
+    }
+    return domRange ?? editor.activeTextRange;
+  }, [editor.activeTextRange, resolveActiveRangeFromDomSelection]);
 
-      let activeRange = editor.activeTextRange;
-      if (!activeRange) {
-        const selection = window.getSelection();
-        if (selection && selection.rangeCount > 0) {
-          const domRange = selection.getRangeAt(0);
-          const startBoundary = resolveParagraphBoundaryFromSelectionPoint(
-            domRange.startContainer,
-            domRange.startOffset
-          );
-          const endBoundary = resolveParagraphBoundaryFromSelectionPoint(
-            domRange.endContainer,
-            domRange.endOffset
-          );
-          if (startBoundary && endBoundary) {
-            activeRange = normalizeTextRange({
-              start: startBoundary,
-              end: endBoundary,
-            });
-          }
-        }
-      }
-      if (!activeRange) {
-        return false;
-      }
+  const replaceViewerSelection = React.useCallback(
+    (replacement: string | readonly string[], acrossParagraphsOnly = false): boolean => {
+      if (isReadOnly) return false;
+      const range = currentViewerRange();
+      if (!range) return false;
+      const { start, end } = normalizeTextRange(range);
+      if ((typeof replacement === "string" && compareTextRangeBoundaries(start, end) >= 0) ||
+        (acrossParagraphsOnly && sameParagraphLocation(start.location, end.location))) return false;
 
-      const normalizedRange = normalizeTextRange(activeRange);
-      if (
-        compareTextRangeBoundaries(
-          normalizedRange.start,
-          normalizedRange.end
-        ) >= 0
-      ) {
-        return false;
+      let collapsedRange: DocxTextRange | undefined;
+      if (typeof replacement === "string") {
+        collapsedRange = editor.replaceExpandedSelection(replacement, { start, end });
+      } else {
+        const paragraph = getParagraphAtLocation(editor.model, start.location).paragraph;
+        if (!paragraph) return false;
+        const split = editor.splitParagraphAtSelection(
+          paragraphText(paragraph), start.offset, end.offset, start.location, end.location, replacement
+        );
+        if (!split) return false;
+        const location: ParagraphLocation = start.location.kind === "paragraph"
+          ? { ...start.location, nodeIndex: split.paragraphIndex }
+          : { ...start.location, paragraphIndex: split.paragraphIndex };
+        const caret = { location, offset: split.caretOffset };
+        collapsedRange = { start: caret, end: caret };
       }
-
-      const replacementText = rawText.replace(/\r\n?/g, "\n");
-      const collapsedRange = editor.replaceExpandedSelection(
-        replacementText,
-        normalizedRange
-      );
       if (!collapsedRange) {
         return false;
       }
@@ -48549,19 +49636,20 @@ export function DocxEditorViewer({
     [
       editor,
       isReadOnly,
-      resolveParagraphBoundaryFromSelectionPoint,
+      currentViewerRange,
       syncSelectionFromDocxRange,
     ]
   );
 
   const onViewerKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>): void => {
+      pendingCaretFocusRef.current = undefined;
       commandSelectionGuardRef.current = undefined;
       const replacementText =
         event.key.length === 1
           ? event.key
-          : event.key === "Enter" && event.shiftKey
-          ? "\n"
+          : event.key === "Enter"
+          ? event.shiftKey ? "\n" : PARAGRAPH_BREAK
           : undefined;
       if (
         !isReadOnly &&
@@ -48571,9 +49659,9 @@ export function DocxEditorViewer({
         !event.altKey &&
         !isCompositionKeyboardEvent(event) &&
         !compositionActiveRef.current &&
-        event.target === event.currentTarget &&
+        !eventTargetIsInteractiveControl(event.target) &&
         replacementText !== undefined &&
-        replaceExpandedSelectionWithText(replacementText)
+        replaceViewerSelection(replacementText, event.target !== event.currentTarget)
       ) {
         cancelPendingPointerSelectionReconcile();
         event.preventDefault();
@@ -48697,9 +49785,10 @@ export function DocxEditorViewer({
         return;
       }
 
-      event.preventDefault();
-      event.stopPropagation();
-      selectAllDocumentText();
+      if (selectAllDocumentText()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
     },
     [
       cancelPendingPointerSelectionReconcile,
@@ -48707,7 +49796,7 @@ export function DocxEditorViewer({
       extendSelectionVertically,
       handleDeleteAcrossTableCellSelection,
       isReadOnly,
-      replaceExpandedSelectionWithText,
+      replaceViewerSelection,
       resolveParagraphBoundaryFromSelectionPoint,
       selectAllDocumentText,
       syncSelectionFromDocxRange,
@@ -49087,24 +50176,7 @@ export function DocxEditorViewer({
           return "";
         }
 
-        const textSegments = paragraphRangeForMutate(
-          editor.model,
-          normalizedRange.start.location,
-          normalizedRange.end.location
-        ).map(({ location }) => {
-          const { paragraph } = getParagraphAtLocation(editor.model, location);
-          if (!paragraph) {
-            return "";
-          }
-          const [safeStart, safeEnd] = resolveRangeBoundaryOffsetsForParagraph(
-            location,
-            normalizedRange.start,
-            normalizedRange.end,
-            paragraph
-          );
-          return paragraphText(paragraph).slice(safeStart, safeEnd);
-        });
-        return textSegments.join("\n");
+        return documentRangeSlices(editor.model, normalizedRange).map(slice => slice.text).join("\n");
       };
 
       const deleteExpandedRange = (): boolean => {
@@ -49617,7 +50689,7 @@ export function DocxEditorViewer({
       focusWrappedParagraphRange,
       focusWrappedParagraphTextarea,
       isReadOnly,
-      replaceExpandedSelectionWithText,
+      replaceViewerSelection,
       resolveActiveRangeFromDomSelection,
       runTableContextMenuAction,
       setActiveRangeFromSelection,
@@ -49740,7 +50812,7 @@ export function DocxEditorViewer({
     }
   }, [editor.model, selectedImage]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     activeWrappedParagraphSessionRef.current = activeWrappedParagraphSession;
   }, [activeWrappedParagraphSession]);
 
@@ -49811,7 +50883,7 @@ export function DocxEditorViewer({
     }
   }, [activeWrappedParagraphSession, editor.model, typography?.enableOpenTypeFeatures, typography?.adjustLineHeightInTable]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!activeWrappedParagraphSession) {
       return;
     }
@@ -49987,7 +51059,7 @@ export function DocxEditorViewer({
 
   React.useLayoutEffect(() => {
     const session = activeWrappedParagraphSession;
-    if (!session || session.isComposing || compositionActiveRef.current) {
+    if (pendingCaretFocusRef.current || !session || session.isComposing || compositionActiveRef.current) {
       return;
     }
     const surface = wrappedParagraphSurfaceRegistryRef.current.get(session.locationKey);
@@ -50124,57 +51196,6 @@ export function DocxEditorViewer({
         selection.removeAllRanges();
         selection.addRange(range);
       });
-    },
-    []
-  );
-
-  const selectionOffsetsWithinElement = React.useCallback(
-    (element: HTMLElement): { start: number; end: number } | undefined => {
-      const selection = window.getSelection();
-      if (!selection || selection.rangeCount === 0) {
-        return undefined;
-      }
-
-      const selectedRange = selection.getRangeAt(0);
-      if (
-        !element.contains(selectedRange.startContainer) ||
-        !element.contains(selectedRange.endContainer)
-      ) {
-        return undefined;
-      }
-
-      try {
-        const textLengthWithoutNumberingLabels = (range: Range): number => {
-          const fragment = range.cloneContents();
-          fragment
-            .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location]")
-            .forEach((label) => {
-              label.remove();
-            });
-          return fragment.textContent?.length ?? 0;
-        };
-
-        const startRange = document.createRange();
-        startRange.setStart(element, 0);
-        startRange.setEnd(
-          selectedRange.startContainer,
-          selectedRange.startOffset
-        );
-
-        const endRange = document.createRange();
-        endRange.setStart(element, 0);
-        endRange.setEnd(selectedRange.endContainer, selectedRange.endOffset);
-
-        const startOffset = textLengthWithoutNumberingLabels(startRange);
-        const endOffset = textLengthWithoutNumberingLabels(endRange);
-
-        return {
-          start: Math.min(startOffset, endOffset),
-          end: Math.max(startOffset, endOffset),
-        };
-      } catch {
-        return undefined;
-      }
     },
     []
   );
@@ -50621,6 +51642,379 @@ export function DocxEditorViewer({
     [commitSectionParagraphDraft]
   );
 
+  // What the document store needs from this viewer. The closures are replaced
+  // on every render so they always see the current model and callbacks; the
+  // registered object delegates to them and stays the same.
+  const storeBridgeRef = React.useRef<ViewerStoreBridge | undefined>(undefined);
+  storeBridgeRef.current = {
+    getPage(page, requestedModel) {
+      const segments = pageNodeSegmentsByPage[page - 1];
+      if (!segments) throw new RangeError(`Page ${page} is outside the document's ${pageNodeSegmentsByPage.length} pages.`);
+      if (liveEditor.model !== getDocxEditorStore(liveEditor).getModel()) {
+        throw new RangeError("Pagination is updating. Read the page again.");
+      }
+      const ranges: import("@extend-ai/react-docx-agent").DocxPageLayout["ranges"] = [];
+      const add = (p: ParagraphNode, expected: ParagraphNode | undefined, range?: { start: number; end: number }) => {
+        if (!p.blockId || expected?.blockId !== p.blockId || (expected !== p && editableParagraphText(expected) !== editableParagraphText(p))) {
+          throw new RangeError("The page layout has changed. Read the page again.");
+        }
+        ranges.push({ block: p.blockId, start: range?.start ?? 0, end: range?.end ?? editableParagraphText(p).length });
+      };
+      for (const segment of segments) {
+        const node = editor.model.nodes[segment.nodeIndex];
+        const expected = requestedModel.nodes[segment.nodeIndex];
+        if (!node || node.blockId !== expected?.blockId) throw new RangeError("The page layout has changed. Read the page again.");
+        if (node.type === "paragraph") {
+          if (paragraphSegmentHasPartialLineRange(segment.paragraphLineRange) && !segment.paragraphTextRange) {
+            throw new RangeError("The layout has no exact text boundary for this page.");
+          }
+          add(node, expected?.type === "paragraph" ? expected : undefined, segment.paragraphTextRange);
+        } else if (expected?.type === "table") {
+          const slice = segment.tableRowSlice;
+          const pageLayout = pageSectionInfoByIndex[page - 1]?.layout ?? documentLayout;
+          const referenceWidth = pageLayout.pageWidthPx - pageLayout.marginsPx.left - pageLayout.marginsPx.right;
+          const stored = tableColumnWidths[segment.nodeIndex];
+          const hasStoredColumns = stored?.length === tableColumnCount(node);
+          const geometry = slice && resolveTableWidthGeometryPx(node, pageContentWidthPxByNodeIndex.get(segment.nodeIndex) ?? referenceWidth,
+            referenceWidth, hasStoredColumns ? stored : undefined, hasStoredColumns, typography);
+          const columns = geometry && fittedPageTableColumns(node, geometry).columnWidthsPx;
+          const from = segment.tableRowRange?.startRowIndex ?? 0;
+          const to = segment.tableRowRange?.endRowIndex ?? node.rows.length;
+          for (let row = from; row < to; row++) {
+            const sourceRow = node.rows[row]!;
+            let column = tableRowSkippedGridCount(sourceRow, "before", node);
+            sourceRow.cells.forEach((cell, c) => {
+              const span = cell.style?.gridSpan ?? 1;
+              const columnStart = column;
+              column += span;
+              if (!tableCellFragmentRowSpan(node, row, c, from, to)) return;
+              const originals = tableCellParagraphsRecursively(expected.rows[row]?.cells[c]?.nodes ?? []);
+              if (!slice || !geometry || !columns || slice.rowIndex !== row) {
+                tableCellParagraphsRecursively(cell.nodes).forEach((p, i) => add(p, originals[i]));
+                return;
+              }
+              const width = columns.slice(columnStart, column).reduce((sum, col) => sum + col, 0);
+              const cellWidth = node.style?.layout === "fixed" ? width : tableCellPreferredWidthPx(cell, geometry.resolvedTableWidthPx) ?? width;
+              const padding = resolveTableSpacingPaddingPx(mergeTableSpacing(node.style?.cellMarginTwips, cell.style?.marginTwips));
+              const pixel = rowUsesCompleteParagraphSlicePlans(sourceRow) ? (value: number) => value : Math.round;
+              const plans = resolveTableCellParagraphSlicePlans({
+                cell, rowHeightPx: Math.max(MIN_PARAGRAPH_LINE_HEIGHT_PX, slice.totalRowHeightPx),
+                sliceStartPx: Math.max(0, pixel(slice.startOffsetPx)),
+                sliceHeightPx: Math.max(MIN_PARAGRAPH_LINE_HEIGHT_PX, pixel(slice.sliceHeightPx)),
+                cellContentWidthPx: Math.max(1, cellWidth - padding.left - padding.right),
+                tableCellMarginTwips: node.style?.cellMarginTwips, applyWordTableDefaults: tableUsesWordLikeParagraphDefaults(node),
+                docGridLinePitchPx: docGridLinePitchPxByNodeIndex.get(segment.nodeIndex),
+              });
+              if (!plans) throw new RangeError("The layout has no exact text ranges for this split table cell.");
+              for (const plan of plans) {
+                const lines = plan.paragraphLineRange;
+                const { pretextSource, pretextLayout } = plan.layoutEntry;
+                const range = lines && pretextSource && pretextLayout && pageLineTextRange(plan.paragraph, pretextSource, pretextLayout,
+                  lines.startLineIndex, lines.endLineIndex);
+                if (lines && !range) throw new RangeError("The layout has no exact text boundary for this split table cell.");
+                add(plan.paragraph, originals[plan.paragraphIndex], range);
+              }
+            });
+          }
+        }
+      }
+      const terminal = terminalPageBreakAnchor(segments);
+      if (!ranges.length && terminal) {
+        const p = editor.model.nodes[terminal.nodeIndex], original = requestedModel.nodes[terminal.nodeIndex];
+        if (p?.type === "paragraph") add(p, original?.type === "paragraph" ? original : undefined, { start: terminal.sourceOffset, end: terminal.sourceOffset });
+      }
+      const last = ranges.at(-1);
+      if (last && last.end > last.start) {
+        const lastNode = editor.model.nodes[segments.at(-1)!.nodeIndex];
+        if (lastNode?.type === "paragraph" && collectParagraphExplicitPageBreakOffsets(lastNode)?.includes(last.end - 1)) last.end--;
+      }
+      return { totalPages: pageNodeSegmentsByPage.length, ranges };
+    },
+    root: () => viewerRootRef.current,
+    holdViewport: () => {
+      const rootElement = viewerRootRef.current;
+      if (rootElement) {
+        holdDocxViewport(rootElement);
+      }
+    },
+    hasFocus: () => {
+      const rootElement = viewerRootRef.current;
+      const activeElement =
+        typeof document === "undefined" ? null : document.activeElement;
+      return Boolean(
+        rootElement &&
+          activeElement &&
+          activeElement !== document.body &&
+          rootElement.contains(activeElement)
+      );
+    },
+    liveRange: () => {
+      // The layout-drawn paragraphs keep the model's caret current as the
+      // user types, so only a caret held by the browser itself, in a
+      // contenteditable host, can be ahead of the model.
+      const activeElement =
+        typeof document === "undefined" ? null : document.activeElement;
+      if (
+        isReadOnly ||
+        !(activeElement instanceof HTMLElement) ||
+        !activeElement.isContentEditable ||
+        !viewerRootRef.current?.contains(activeElement)
+      ) {
+        return undefined;
+      }
+      return resolveActiveRangeFromDomSelection();
+    },
+    settlePendingInput: () => {
+      if (!isReadOnly) {
+        // Cells that hold a nested table, and headers and footers, keep typed
+        // text in the page until focus leaves them. Commit it now.
+        tableCellDraftsRef.current.forEach((_, draftKey) => {
+          const [tableIndex, rowIndex, cellIndex] = draftKey
+            .split(":")
+            .map((part) => Number.parseInt(part, 10));
+          const element = tableCellEditorElementsRef.current.get(draftKey);
+          const tableNode =
+            tableIndex === undefined ? undefined : editor.model.nodes[tableIndex];
+          const cell =
+            tableNode?.type === "table" &&
+            rowIndex !== undefined &&
+            cellIndex !== undefined
+              ? tableNode.rows[rowIndex]?.cells[cellIndex]
+              : undefined;
+          if (
+            element &&
+            cell &&
+            tableIndex !== undefined &&
+            rowIndex !== undefined &&
+            cellIndex !== undefined
+          ) {
+            commitTableCellDraftFromElement(
+              tableIndex,
+              rowIndex,
+              cellIndex,
+              tableCellParagraphs(cell.nodes),
+              draftKey,
+              element
+            );
+          }
+        });
+        if (activeHeaderFooterEdit) {
+          const container =
+            activeHeaderFooterEdit.region === "header"
+              ? pageHeaderElementsRef.current.get(activeHeaderFooterEdit.pageIndex)
+              : pageFooterElementsRef.current.get(activeHeaderFooterEdit.pageIndex);
+          if (container) {
+            commitSectionRegionDraftsFromContainer(
+              container,
+              activeHeaderFooterEdit.region,
+              activeHeaderFooterEdit.partName
+            );
+          }
+        }
+        const textarea = wrappedParagraphTextareaRef.current;
+        const session = activeWrappedParagraphSession;
+        if (textarea && document.activeElement === textarea) {
+          // Typing in a layout-drawn paragraph goes through the hidden
+          // textarea. The page's own selection says nothing about it.
+          if (session && textarea.isConnected) {
+            const composing = session.isComposing || compositionActiveRef.current;
+            const paragraph = getParagraphAtLocation(
+              editor.model,
+              session.location
+            ).paragraph;
+            if (composing) {
+              // Text still being composed is on screen and not in the model.
+              // Put it in, so the change is made to what the user sees and
+              // cannot be written over when the composition ends.
+              if (
+                paragraph &&
+                wrappedParagraphSessionText(paragraph, typography) !==
+                  session.text
+              ) {
+                commitWrappedParagraphTextAtLocation(
+                  session.location,
+                  session.text
+                );
+              }
+            } else if (textarea.value === normalizeTextareaText(session.text)) {
+              // The textarea tells React about a moved caret a moment after
+              // it moves. Take it from the textarea itself.
+              const start = textareaOffsetToSourceOffset(
+                session.text,
+                textarea.selectionStart
+              );
+              const end = textareaOffsetToSourceOffset(
+                session.text,
+                textarea.selectionEnd
+              );
+              if (
+                start !== session.selectionStart ||
+                end !== session.selectionEnd
+              ) {
+                flushSync(() => {
+                  syncWrappedParagraphRange(session.location, start, end, {
+                    textOverride: session.text,
+                    textLength: session.text.length,
+                    anchorOffset:
+                      textarea.selectionDirection === "backward" ? end : start,
+                  });
+                });
+              }
+            }
+          }
+        } else {
+          const domRange = storeBridgeRef.current?.liveRange();
+          if (domRange) {
+            editor.setActiveTextRange(domRange);
+          }
+        }
+      }
+      // From here the model is the truth: a draft left behind would be shown
+      // in place of, or later written over, whatever changes next.
+      editingIntentContinuationRef.current = undefined;
+      tableCellDraftsRef.current.clear();
+      tableCellParagraphDraftsRef.current.clear();
+      sectionParagraphDraftsRef.current.clear();
+    },
+    carryCursor: (previous, next, cursor) => {
+      const textarea = wrappedParagraphTextareaRef.current;
+      // Typing in a layout-drawn paragraph: the hidden textarea has the
+      // keyboard, and the session below is what places the caret.
+      const typing = Boolean(
+        !isReadOnly && textarea && document.activeElement === textarea
+      );
+      // The session counts offsets in the text the layout engine draws.
+      const sessionText = (paragraph: ParagraphNode): string =>
+        wrappedParagraphSessionText(paragraph, typography);
+      // A session follows its paragraph whether or not the keyboard is
+      // attached to it yet: one that pointed at the wrong paragraph would
+      // have the next keystroke land there.
+      const held = activeWrappedParagraphSession;
+      const carried = carryWrappedParagraphSession(
+        held,
+        previous,
+        next,
+        sessionText
+      );
+      if (carried !== held) {
+        setActiveWrappedParagraphSession((current) =>
+          current === held
+            ? carried
+            : carryWrappedParagraphSession(current, previous, next, sessionText)
+        );
+        // A request to place the caret that has not been carried out yet
+        // names the old place. While typing the caret is placed as soon as
+        // the change has rendered; otherwise the request moves with it.
+        wrappedParagraphPendingSelectionRef.current =
+          carried && !typing && wrappedParagraphPendingSelectionRef.current
+            ? {
+                locationKey: carried.locationKey,
+                start: carried.selectionStart,
+                end: carried.selectionEnd,
+                text: carried.text,
+                anchorOffset: carried.anchorOffset,
+              }
+            : undefined;
+      }
+      return {
+        cursor: remapDocxCursor(
+          previous,
+          next,
+          cursor,
+          typing ? sessionText : editableParagraphText
+        ),
+        keepsCaret: typing,
+      };
+    },
+    settleCaret: (range) => {
+      if (isReadOnly || externalTextFocusRef.current) {
+        return;
+      }
+      const session = activeWrappedParagraphSession;
+      const textarea = wrappedParagraphTextareaRef.current;
+      if (!session || !textarea?.isConnected) {
+        // The paragraph being typed in is gone, or is no longer drawn by the
+        // layout engine. Put the caret where the model has it.
+        const start = range ? normalizeTextRange(range).start : undefined;
+        if (start && storeBridgeRef.current?.root()) {
+          focusParagraphLocationAtOffset(
+            paragraphLocationFromTextRangeLocation(start.location),
+            start.offset
+          );
+        }
+        return;
+      }
+      if (compositionActiveRef.current && !session.isComposing) {
+        // The paragraph changed under text that was being composed. That text
+        // is in the model; end the composition so it is not entered twice.
+        compositionActiveRef.current = false;
+        if (document.activeElement === textarea) {
+          textarea.blur();
+        }
+      }
+      if (
+        session.isComposing ||
+        textarea.value !== normalizeTextareaText(session.text)
+      ) {
+        return;
+      }
+      // The textarea may be a new element in the paragraph's new place, and a
+      // textarea whose text was replaced has its caret at the end. Attach the
+      // keyboard and place the caret now, before the next keystroke.
+      if (document.activeElement !== textarea) {
+        textarea.focus({ preventScroll: true });
+      }
+      const start = sourceOffsetToTextareaOffset(
+        session.text,
+        session.selectionStart
+      );
+      const end = Math.max(
+        start,
+        sourceOffsetToTextareaOffset(session.text, session.selectionEnd)
+      );
+      const direction =
+        session.anchorOffset === session.selectionEnd &&
+        session.selectionStart !== session.selectionEnd
+          ? "backward"
+          : "forward";
+      try {
+        if (
+          textarea.selectionStart !== start ||
+          textarea.selectionEnd !== end ||
+          textarea.selectionDirection !== direction
+        ) {
+          textarea.setSelectionRange(start, end, direction);
+        }
+      } catch {
+        // The session stays the truth; the next selection sync applies it.
+      }
+    },
+  };
+  // A view of chosen pages only is a preview of the document, not a place the
+  // user works in: it does not stand for the editor.
+  const standsForEditor = pageIndexes === undefined;
+  React.useEffect(() => {
+    if (!standsForEditor) {
+      return;
+    }
+    const key = viewerZoomControllerKey(editor);
+    const bridge: ViewerStoreBridge = {
+      getPage: (page, model) => storeBridgeRef.current!.getPage(page, model),
+      root: () => storeBridgeRef.current?.root() ?? null,
+      hasFocus: () => storeBridgeRef.current?.hasFocus() ?? false,
+      liveRange: () => storeBridgeRef.current?.liveRange(),
+      settlePendingInput: () => storeBridgeRef.current?.settlePendingInput(),
+      carryCursor: (previous, next, cursor) =>
+        storeBridgeRef.current?.carryCursor(previous, next, cursor) ?? {
+          cursor: remapDocxCursor(previous, next, cursor, editableParagraphText),
+          keepsCaret: false,
+        },
+      settleCaret: (range) => storeBridgeRef.current?.settleCaret(range),
+      holdViewport: () => storeBridgeRef.current?.holdViewport(),
+    };
+    return registerViewerStoreBridge(key, bridge);
+  }, [editor.syncPaginationInfo, standsForEditor]);
+
   function closeActiveHeaderFooterEdit(activeEdit: {
     region: DocxSectionRegion;
     partName: string;
@@ -50752,6 +52146,7 @@ export function DocxEditorViewer({
           paragraphIndex,
           nextText,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -50803,6 +52198,7 @@ export function DocxEditorViewer({
           cellIndex,
           nextText,
           {
+            preserveTextRevisions: true,
             insertedStyle,
           }
         );
@@ -50911,6 +52307,131 @@ export function DocxEditorViewer({
     [editor]
   );
 
+  const focusAfterParagraphSplit = React.useCallback((
+    location: ParagraphLocation,
+    split: { paragraphIndex: number; caretOffset: number }
+  ): void => {
+    pendingCaretFocusRef.current = {
+      owner: document.activeElement,
+      boundary: {
+        location: location.kind === "paragraph"
+          ? { ...location, nodeIndex: split.paragraphIndex }
+          : { ...location, paragraphIndex: split.paragraphIndex },
+        offset: split.caretOffset,
+      },
+    };
+  }, []);
+
+  const splitWrappedParagraph = React.useCallback(
+    (location: ParagraphLocation, text: string, start: number, end: number, lines?: readonly string[]): boolean => {
+      const paragraph = getParagraphAtLocation(editor.model, location).paragraph;
+      if (!paragraph) return false;
+      const split = !lines && location.kind === "paragraph" && paragraphIsList(paragraph, text)
+        ? editor.insertListItemAfterSelection(text, start, end, location)
+        : editor.splitParagraphAtSelection(text, start, end, location, location, lines);
+      if (!split) return false;
+      setActiveWrappedParagraphSession(undefined);
+      focusAfterParagraphSplit(location, split);
+      return true;
+    },
+    [editor, focusAfterParagraphSplit]
+  );
+
+  const joinCellParagraphs = React.useCallback((
+    location: Extract<ParagraphLocation, { kind: "table-cell" }>,
+    secondIndex: number
+  ): boolean => {
+    const first = { ...location, paragraphIndex: secondIndex - 1 };
+    const second = { ...location, paragraphIndex: secondIndex };
+    const previous = getParagraphAtLocation(editor.model, first).paragraph;
+    if (secondIndex < 1 || !previous || !getParagraphAtLocation(editor.model, second).paragraph) return false;
+    const collapsed = editor.deleteExpandedSelection({
+      start: { location: first, offset: paragraphText(previous).length },
+      end: { location: second, offset: 0 },
+    });
+    if (!collapsed) return false;
+    editingIntentContinuationRef.current = undefined;
+    pendingCaretFocusRef.current = { boundary: collapsed.start, owner: document.activeElement };
+    return true;
+  }, [editor]);
+
+  const handleViewerPaste = (event: React.ClipboardEvent<HTMLDivElement>): void => {
+    if (isReadOnly || event.defaultPrevented || compositionActiveRef.current) return;
+    const target = event.target;
+    const text = event.clipboardData.getData("text/plain");
+    if (!(target instanceof HTMLElement) || !text) return;
+    const lines = text.split(/\r\n?|\n/);
+    const root = event.currentTarget;
+    const wrapped = activeWrappedParagraphSessionRef.current;
+    let handled = false;
+    if (lines.length > 1 && wrapped && target instanceof HTMLTextAreaElement &&
+        target === wrappedParagraphTextareaRef.current) {
+      handled = splitWrappedParagraph(
+        wrapped.location, wrapped.text,
+        textareaOffsetToSourceOffset(wrapped.text, target.selectionStart),
+        textareaOffsetToSourceOffset(wrapped.text, target.selectionEnd), lines
+      );
+    } else if (target === root || (lines.length > 1 && target.isContentEditable &&
+        (target.closest("[data-docx-paragraph-host]") || target.matches("[data-docx-cell-key]")) && !target.closest("[data-docx-header-footer-region]"))) {
+      handled = replaceViewerSelection(lines.length > 1 ? lines : text);
+    }
+    if (handled) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  React.useEffect(() => {
+    const root = viewerRootRef.current;
+    if (isReadOnly || !root) return;
+    const ownerDocument = root.ownerDocument;
+
+    // A model selection can dispatch its clipboard event outside the focused viewer.
+    const handleViewerCopyOrCut = (event: ClipboardEvent): void => {
+      if (
+        event.defaultPrevented ||
+        !event.clipboardData ||
+        ownerDocument.activeElement !== root
+      ) {
+        return;
+      }
+      const range = currentViewerRange();
+      if (!range || compareTextRangeBoundaries(range.start, range.end) >= 0) return;
+      const slices = documentRangeSlices(editor.model, range);
+      const text = slices.map(slice => slice.text).join("\n");
+      if (!text) return;
+
+      const html = renderStaticHtml(<div>{slices.map(({ paragraph, start, end, text }, index) => {
+        let offset = 0;
+        const content = paragraph.children.every(run => run.type === "text")
+          ? paragraph.children.map((run, at) => {
+              const from = Math.max(0, start - offset);
+              const to = Math.min(run.text.length, end - offset);
+              offset += run.text.length;
+              if (to <= from) return null;
+              const value = run.text.slice(from, to);
+              const style = runStyleToCss(run.style, "light");
+              return run.link
+                ? <a key={at} href={run.link} style={style}>{value}</a>
+                : <span key={at} style={style}>{value}</span>;
+            })
+          : text;
+        return <p key={index} style={{ whiteSpace: "pre-wrap" }}>{content}</p>;
+      })}</div>);
+      if (event.type === "cut" && !replaceViewerSelection("")) return;
+      event.clipboardData.setData("text/plain", text);
+      event.clipboardData.setData("text/html", html);
+      event.preventDefault();
+    };
+
+    ownerDocument.addEventListener("copy", handleViewerCopyOrCut);
+    ownerDocument.addEventListener("cut", handleViewerCopyOrCut);
+    return () => {
+      ownerDocument.removeEventListener("copy", handleViewerCopyOrCut);
+      ownerDocument.removeEventListener("cut", handleViewerCopyOrCut);
+    };
+  }, [currentViewerRange, editor.model, isReadOnly, replaceViewerSelection]);
+
   // Intent capture for the beforeinput-driven hosts (body paragraph hosts and
   // table-cell hosts without nested tables). Cancelable input events are
   // preventDefault-ed and converted into offset-based model commits; the
@@ -50919,6 +52440,7 @@ export function DocxEditorViewer({
   // skipped here entirely.
   const handleEditableHostBeforeInput = React.useCallback(
     (event: InputEvent): void => {
+      pendingCaretFocusRef.current = undefined;
       if (isReadOnly) {
         return;
       }
@@ -50937,6 +52459,20 @@ export function DocxEditorViewer({
       if (!targetElement) {
         return;
       }
+      const wrapped = activeWrappedParagraphSessionRef.current;
+      if (event.inputType === "insertParagraph" && wrapped &&
+          targetElement instanceof HTMLTextAreaElement &&
+          targetElement === wrappedParagraphTextareaRef.current) {
+        if (splitWrappedParagraph(
+          wrapped.location, wrapped.text,
+          textareaOffsetToSourceOffset(wrapped.text, targetElement.selectionStart),
+          textareaOffsetToSourceOffset(wrapped.text, targetElement.selectionEnd)
+        )) {
+          event.preventDefault();
+          cancelPendingPointerSelectionReconcile();
+        }
+        return;
+      }
       if (
         targetElement.closest("textarea, input, [data-docx-textbox-editor='true']") ||
         targetElement.closest("[data-docx-header-footer-region]")
@@ -50953,6 +52489,17 @@ export function DocxEditorViewer({
         return;
       }
 
+      const replacement = intent.kind === "insertParagraph" ? PARAGRAPH_BREAK
+        : intent.kind === "insertLineBreak" ? "\n"
+        : intent.kind === "insertText" || intent.kind === "replaceText" ? intent.text
+        : intent.kind === "deleteContent" || intent.kind === "deleteRange" ? "" : undefined;
+      if (replacement !== undefined &&
+          replaceViewerSelection(replacement, targetElement !== viewerRootRef.current)) {
+        event.preventDefault();
+        cancelPendingPointerSelectionReconcile();
+        return;
+      }
+
       const resolveTargetRangeOffsets = (
         element: HTMLElement
       ): { start: number; end: number } | undefined => {
@@ -50963,6 +52510,18 @@ export function DocxEditorViewer({
         return targetRange
           ? staticRangeOffsetsWithinElementDom(element, targetRange)
           : undefined;
+      };
+
+      const resolveIntentOffsets = (
+        host: HTMLElement,
+        selection: { start: number; end: number }
+      ) => {
+        const target = resolveTargetRangeOffsets(host);
+        // Browsers can move a collapsed insertion target before a trailing
+        // line break even though the live caret is on the following line.
+        if (intent.kind === "insertText" && target && target.start === target.end &&
+            selection.start === selection.end) return selection;
+        return target ?? selection;
       };
 
       const paragraphHost = targetElement.closest<HTMLElement>(
@@ -51064,10 +52623,7 @@ export function DocxEditorViewer({
               location
             );
             if (insertedListItem !== undefined) {
-              focusParagraphAtOffset(
-                insertedListItem.paragraphIndex,
-                insertedListItem.caretOffset
-              );
+              focusAfterParagraphSplit(location, insertedListItem);
             }
             return;
           }
@@ -51078,10 +52634,7 @@ export function DocxEditorViewer({
             location
           );
           if (splitParagraph !== undefined) {
-            focusParagraphAtOffset(
-              splitParagraph.paragraphIndex,
-              splitParagraph.caretOffset
-            );
+            focusAfterParagraphSplit(location, splitParagraph);
           }
           return;
         }
@@ -51118,7 +52671,7 @@ export function DocxEditorViewer({
             intent.kind === "insertLineBreak" ||
             intent.kind === "deleteContent" ||
             intent.kind === "deleteRange")
-            ? resolveTargetRangeOffsets(paragraphHost) ?? selectionOffsets
+            ? resolveIntentOffsets(paragraphHost, selectionOffsets)
             : selectionOffsets;
 
         const applied = applyTextEditingIntent(
@@ -51383,71 +52936,45 @@ export function DocxEditorViewer({
         }
       }
 
-      // Enter inside a table cell inserts an in-paragraph line break, matching
-      // the keydown handler's plain-Enter behavior for cells.
-      const effectiveIntent: typeof intent =
-        intent.kind === "insertParagraph"
-          ? { kind: "insertLineBreak" }
-          : intent;
+      if (intent.kind === "insertParagraph") {
+        const offsets = resolveTargetRangeOffsets(paragraphElement) ?? selectionOffsets;
+        editingIntentContinuationRef.current = undefined;
+        const split = editor.splitParagraphAtSelection(currentText, offsets.start, offsets.end, cellLocation);
+        if (split) focusAfterParagraphSplit(cellLocation, split);
+        return;
+      }
 
       const rangeOffsets =
         !continuationActive &&
-        (effectiveIntent.kind === "insertText" ||
-          effectiveIntent.kind === "replaceText" ||
-          effectiveIntent.kind === "insertLineBreak" ||
-          effectiveIntent.kind === "deleteContent" ||
-          effectiveIntent.kind === "deleteRange")
-          ? resolveTargetRangeOffsets(paragraphElement) ?? selectionOffsets
+        (intent.kind === "insertText" ||
+          intent.kind === "replaceText" ||
+          intent.kind === "insertLineBreak" ||
+          intent.kind === "deleteContent" ||
+          intent.kind === "deleteRange")
+          ? resolveIntentOffsets(paragraphElement, selectionOffsets)
           : selectionOffsets;
 
       const applied = applyTextEditingIntent(
         currentText,
         rangeOffsets.start,
         rangeOffsets.end,
-        effectiveIntent
+        intent
       );
       if (!applied) {
         if (
-          effectiveIntent.kind === "deleteContent" &&
+          intent.kind === "deleteContent" &&
           rangeOffsets.start === rangeOffsets.end
         ) {
-          const paragraphTexts = cellParagraphNodes.map(
-            (cellParagraph, cellParagraphIndex) =>
-              cellParagraphIndex === paragraphIndex
-                ? currentText
-                : paragraphText(cellParagraph)
-          );
-          const mergeBoundaryIndex =
-            effectiveIntent.direction === "backward" && rangeOffsets.start === 0
-              ? paragraphIndex
-              : effectiveIntent.direction === "forward" &&
-                rangeOffsets.start >= currentText.length
-              ? paragraphIndex + 1
-              : undefined;
-          const merged =
-            mergeBoundaryIndex !== undefined
-              ? mergeCellParagraphTexts(paragraphTexts, mergeBoundaryIndex)
-              : undefined;
-          if (merged) {
-            editingIntentContinuationRef.current = undefined;
-            editor.commitTableCellTextAtRange(
-              tableIndex,
-              rowIndex,
-              cellIndex,
-              merged.cellText,
-              {
-                paragraphIndex: merged.caretParagraphIndex,
-                start: merged.caretOffset,
-                end: merged.caretOffset,
-              }
-            );
-            schedulePaginationMeasurementResume();
+          if (intent.direction === "backward" && rangeOffsets.start === 0) {
+            joinCellParagraphs(cellLocation, paragraphIndex);
+          } else if (intent.direction === "forward" && rangeOffsets.start >= currentText.length) {
+            joinCellParagraphs(cellLocation, paragraphIndex + 1);
           }
         }
         return;
       }
 
-      const coalesceClass = editingIntentCoalesceClass(effectiveIntent);
+      const coalesceClass = editingIntentCoalesceClass(intent);
       editor.commitParagraphTextAtRange(
         cellLocation,
         applied.text,
@@ -51461,6 +52988,10 @@ export function DocxEditorViewer({
             : undefined),
         }
       );
+      pendingCaretFocusRef.current = {
+        boundary: { location: cellLocation, offset: applied.caret },
+        owner: document.activeElement,
+      };
       editingIntentContinuationRef.current = {
         key: `${continuationPrefix}${paragraphIndex}`,
         text: applied.text,
@@ -51472,7 +53003,10 @@ export function DocxEditorViewer({
       activeTableCellParagraphContext,
       cancelPendingPointerSelectionReconcile,
       editor,
-      focusParagraphAtOffset,
+      focusAfterParagraphSplit,
+      joinCellParagraphs,
+      splitWrappedParagraph,
+      replaceViewerSelection,
       isReadOnly,
       schedulePaginationMeasurementResume,
       selectionOffsetsWithinElement,
@@ -54428,10 +55962,6 @@ export function DocxEditorViewer({
       lineIndex: number
     ): React.ReactNode => {
       const fragmentLineHeightPx = fragment.lineHeightPx ?? lineHeightPx;
-      const fragmentFont = (fragment.strutFont ?? fragment.font)?.replace(
-        /(\d+(?:\.\d+)?)px(?=\s)/,
-        `$1px/${fragmentLineHeightPx}px`
-      );
       const textPiecesKey = `${fragment.startOffset}|${fragment.endOffset}|${fragment.discretionaryHyphenOffset ?? ""}|${fragment.horizontalScale ?? 1}|${fragment.strutFont ?? fragment.font ?? layout.font}|${baseTextStyle?.fontSizePt ?? ""}`;
       const cachedPieces = canReuseTextPieces
         ? wrappedTextPiecesBySource.get(source)
@@ -54671,9 +56201,7 @@ export function DocxEditorViewer({
                 layout.lines[lineIndex]?.ascent ??
                 0),
             display: "inline-block",
-            ...(fragmentFont
-              ? { font: fragmentFont }
-              : { lineHeight: `${fragmentLineHeightPx}px` }),
+            ...fragmentFontStyle(fragment.strutFont ?? fragment.font, fragmentLineHeightPx),
             fontKerning: fragment.fontKerning,
             fontFeatureSettings: fragment.fontFeatureSettings,
             whiteSpace: "pre",
@@ -54941,13 +56469,7 @@ export function DocxEditorViewer({
             return;
           }
 
-          wrappedParagraphPendingSelectionRef.current = undefined;
-          if (activeWrappedParagraphSessionRef.current) {
-            // Remove the editing surface before attaching the selection to its text.
-            flushSync(() => setActiveWrappedParagraphSession(undefined));
-          }
-          viewerRootRef.current?.focus({ preventScroll: true });
-          setSelectionFromDocxBoundaries(dragState.anchorBoundary, endBoundary);
+          selectRangeOnViewer(dragState.anchorBoundary, endBoundary);
         }}
         onPointerUp={(event) => {
           if (
@@ -55054,11 +56576,16 @@ export function DocxEditorViewer({
             <textarea
               ref={(element) => {
                 if (activeSession.locationKey === locationKey) {
-                  if (
-                    element ||
-                    wrappedParagraphTextareaRef.current === registeredTextareaElement
-                  ) {
-                    wrappedParagraphTextareaRef.current = element;
+                  const current = wrappedParagraphTextareaRef.current;
+                  if (element) {
+                    if (!current?.isConnected || current !== document.activeElement) {
+                      wrappedParagraphTextareaRef.current = element;
+                    }
+                    if (document.activeElement === document.body) {
+                      focusWrappedParagraphTextarea();
+                    }
+                  } else if (current === registeredTextareaElement) {
+                    wrappedParagraphTextareaRef.current = null;
                   }
                   if (element) {
                     registeredTextareaElement = element;
@@ -55144,6 +56671,7 @@ export function DocxEditorViewer({
               }}
               onChange={(event) => {
                 cancelPendingPointerSelectionReconcile();
+                const before = wrappedParagraphInputHintRef.current;
                 const edit = wrappedTextareaEdit(event.currentTarget);
                 wrappedParagraphInputHintRef.current = undefined;
                 const nextText = edit.source;
@@ -55168,7 +56696,21 @@ export function DocxEditorViewer({
                 editor.beginSelectionSession("keyboard", {
                   settleAfterMs: 220,
                 });
-                commitWrappedParagraphTextAtLocation(location, nextText);
+                const intentClass = nativeInputEvent?.inputType === "insertText" ? "insert"
+                  : nativeInputEvent?.inputType === "deleteContentBackward" || nativeInputEvent?.inputType === "deleteContentForward" ? "delete"
+                  : undefined;
+                const table = location.kind === "table-cell" ? editor.model.nodes[location.tableIndex] : undefined;
+                const hasDirectParagraphs = location.kind === "paragraph" ||
+                  (table?.type === "table" && table.rows[location.rowIndex]?.cells[location.cellIndex]?.nodes.every(isParagraphCellContentNode));
+                if (hasDirectParagraphs && before?.locationKey === locationKey && intentClass && before.hint.start === before.hint.end) {
+                  editor.suppressNextDomSelectionRestore();
+                  editor.commitParagraphTextAtRange(location, nextText, { start: nextStart, end: nextEnd }, {
+                    insertionOffset: textareaOffsetToSourceOffset(before.source, before.hint.start),
+                    coalesceKey: `${locationKey}:${intentClass}`,
+                  });
+                } else {
+                  commitWrappedParagraphTextAtLocation(location, nextText);
+                }
                 syncWrappedParagraphRange(location, nextStart, nextEnd, {
                   textOverride: nextText,
                   textLength: nextText.length,
@@ -55256,14 +56798,8 @@ export function DocxEditorViewer({
                         offset: paragraphText(lastParagraph).length,
                       },
                     };
-                    setActiveWrappedParagraphSession(undefined);
                     clearTableCellSelection();
-                    viewerRootRef.current?.focus({ preventScroll: true });
-                    editor.setActiveTextRange(range);
-                    window.requestAnimationFrame(() => {
-                      setSelectionFromDocxBoundaries(range.start, range.end);
-                      editor.setActiveTextRange(range);
-                    });
+                    selectRangeOnViewer(range.start, range.end);
                   }
                   return;
                 }
@@ -55272,16 +56808,21 @@ export function DocxEditorViewer({
                 });
                 const textarea = event.currentTarget;
                 const currentText = wrappedTextareaEdit(textarea).source;
-                const nextParagraph = getParagraphAtLocation(
-                  editor.model,
-                  location
-                ).paragraph;
                 const selectionStart = textareaOffsetToSourceOffset(
                   currentText, textarea.selectionStart
                 );
                 const selectionEnd = textareaOffsetToSourceOffset(
                   currentText, textarea.selectionEnd
                 );
+                if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey &&
+                    splitWrappedParagraph(location, currentText, selectionStart, selectionEnd)) {
+                  event.preventDefault();
+                  return;
+                }
+                const nextParagraph = getParagraphAtLocation(
+                  editor.model,
+                  location
+                ).paragraph;
                 wrappedParagraphInputHintRef.current = {
                   locationKey,
                   source: currentText,
@@ -55325,11 +56866,6 @@ export function DocxEditorViewer({
                   selectionEnd,
                   { affinity: activeSession?.caretAffinity ?? "downstream" }
                 );
-                const isPlainEnterKey =
-                  event.key === "Enter" &&
-                  !event.metaKey &&
-                  !event.ctrlKey &&
-                  !event.altKey;
                 const isListParagraph =
                   location.kind === "paragraph" && nextParagraph
                     ? paragraphIsList(nextParagraph, currentText)
@@ -55429,10 +56965,7 @@ export function DocxEditorViewer({
                         location: cloneTextRangeLocation(target),
                         offset: backwards ? paragraphText(targetParagraph).length : 0,
                       };
-                      setActiveWrappedParagraphSession(undefined);
-                      viewerRootRef.current?.focus({ preventScroll: true });
-                      editor.setActiveTextRange(normalizeTextRange({ start: anchor, end: focus }));
-                      window.requestAnimationFrame(() => setSelectionFromDocxBoundaries(anchor, focus));
+                      selectRangeOnViewer(anchor, focus);
                       return;
                     }
                   }
@@ -55487,25 +57020,19 @@ export function DocxEditorViewer({
                   if (sharesContainer && target && targetParagraph) {
                     event.preventDefault();
                     const backward = event.key === "Backspace";
-                    let collapsed: DocxTextRange | undefined;
-                    flushSync(() => {
-                      setActiveWrappedParagraphSession(undefined);
-                      collapsed = editor.deleteExpandedSelection({
-                        start: {
-                          location: cloneTextRangeLocation(backward ? target : location),
-                          offset: backward ? paragraphText(targetParagraph).length : currentText.length,
-                        },
-                        end: {
-                          location: cloneTextRangeLocation(backward ? location : target),
-                          offset: 0,
-                        },
-                      });
+                    const collapsed = editor.deleteExpandedSelection({
+                      start: {
+                        location: cloneTextRangeLocation(backward ? target : location),
+                        offset: backward ? paragraphText(targetParagraph).length : currentText.length,
+                      },
+                      end: {
+                        location: cloneTextRangeLocation(backward ? location : target),
+                        offset: 0,
+                      },
                     });
                     if (collapsed) {
-                      focusParagraphLocationAtOffset(
-                        paragraphLocationFromTextRangeLocation(collapsed.start.location),
-                        collapsed.start.offset
-                      );
+                      pendingCaretFocusRef.current = { boundary: collapsed.start, owner: textarea };
+                      setActiveWrappedParagraphSession(undefined);
                     }
                     return;
                   }
@@ -55606,7 +57133,6 @@ export function DocxEditorViewer({
                             affinity: "downstream" as const,
                           };
                       const targetOffset = targetCaret.offset;
-                      setActiveWrappedParagraphSession(undefined);
                       if (event.shiftKey) {
                         const anchor: DocxTextRangeBoundary = {
                           location: cloneTextRangeLocation(location),
@@ -55616,10 +57142,9 @@ export function DocxEditorViewer({
                           location: cloneTextRangeLocation(target),
                           offset: targetOffset,
                         };
-                        viewerRootRef.current?.focus({ preventScroll: true });
-                        editor.setActiveTextRange(normalizeTextRange({ start: anchor, end: focus }));
-                        window.requestAnimationFrame(() => setSelectionFromDocxBoundaries(anchor, focus));
+                        selectRangeOnViewer(anchor, focus);
                       } else if (targetSurface?.element.isConnected) {
+                        setActiveWrappedParagraphSession(undefined);
                         focusWrappedParagraphRange(
                           target,
                           targetOffset,
@@ -55628,6 +57153,7 @@ export function DocxEditorViewer({
                           targetCaret.affinity
                         );
                       } else {
+                        setActiveWrappedParagraphSession(undefined);
                         const sourceSurface = textarea.closest<HTMLElement>(
                           "[data-docx-wrapped-paragraph-root='true']"
                         );
@@ -55761,52 +57287,6 @@ export function DocxEditorViewer({
                   return;
                 }
 
-                if (
-                  isPlainEnterKey &&
-                  !event.shiftKey &&
-                  location.kind === "paragraph" &&
-                  isListParagraph
-                ) {
-                  event.preventDefault();
-                  const inserted = editor.insertListItemAfterSelection(
-                    currentText,
-                    selectionStart,
-                    selectionEnd,
-                    location
-                  );
-                  if (inserted) {
-                    setActiveWrappedParagraphSession(undefined);
-                    focusParagraphAtOffset(
-                      inserted.paragraphIndex,
-                      inserted.caretOffset
-                    );
-                  }
-                  return;
-                }
-
-                if (
-                  isPlainEnterKey &&
-                  !event.shiftKey &&
-                  !isListParagraph
-                ) {
-                  event.preventDefault();
-                  const split = editor.splitParagraphAtSelection(
-                    currentText,
-                    selectionStart,
-                    selectionEnd,
-                    location
-                  );
-                  if (split) {
-                    setActiveWrappedParagraphSession(undefined);
-                    focusParagraphLocationAtOffset(
-                      location.kind === "paragraph"
-                        ? { ...location, nodeIndex: split.paragraphIndex }
-                        : { ...location, paragraphIndex: split.paragraphIndex },
-                      split.caretOffset
-                    );
-                  }
-                  return;
-                }
               }}
               onBlur={(event) => {
                 if (compositionActiveRef.current) {
@@ -55853,7 +57333,13 @@ export function DocxEditorViewer({
                 padding: 0,
                 margin: 0,
                 resize: "none",
-                overflow: "clip",
+                // The paragraph's whole text sits in this one-pixel box, so
+                // its own caret is far below the line the user sees. A
+                // textarea that can scroll keeps that caret inside the box.
+                // One that cannot ("clip") has the browser scroll the page
+                // instead, to bring the hidden caret into view, on every
+                // keystroke.
+                overflow: "hidden",
                 outline: "none",
                 zIndex: 5,
               }}
@@ -58218,6 +59704,11 @@ export function DocxEditorViewer({
                   zIndex: 8,
                   backgroundColor: "transparent",
                   cursor: "move",
+                  // Behind-text artwork can be grabbed along its edge without
+                  // intercepting clicks on the text in front of it.
+                  ...(!isSelectedImage && (widthPx ?? 0) > 24 && (heightPx ?? 0) > 24 ? {
+                    clipPath: "polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 5px 5px, 5px calc(100% - 5px), calc(100% - 5px) calc(100% - 5px), calc(100% - 5px) 5px, 5px 5px)",
+                  } : undefined),
                   ...(isSelectedImage
                     ? {
                         boxShadow: "inset 0 0 0 1px rgba(37, 99, 235, 0.8)",
@@ -58709,6 +60200,8 @@ export function DocxEditorViewer({
             nodes.push(
               <span
                 key={runKey}
+                data-docx-note-reference="true"
+                contentEditable={false}
                 style={{
                   ...runStyleToCss(
                     child.style,
@@ -59145,7 +60638,7 @@ export function DocxEditorViewer({
       object,
       string
     >();
-  }, [paragraphStructureEpoch]);
+  }, [bodyNodeCount]);
 
   const resolveTableCellParagraphSliceSignature = (
     cell: TableNode["rows"][number]["cells"][number]
@@ -60181,13 +61674,6 @@ export function DocxEditorViewer({
       const hasOnlyAbsoluteImages = hasImage && node.children.every(
         (child) => child.type !== "image" || shouldRenderAbsoluteFloatingImage(child)
       );
-      const editable =
-        (!hasImage || hasOnlyAbsoluteImages) &&
-        !isReadOnly &&
-        !(useExplicitLineLayout && shouldRenderParagraphSegmentWithPretext) &&
-        options?.forceReadOnly !== true &&
-        (!hasPartialLineRange || paragraphSegmentIsActiveEditable) &&
-        !isManualPageBreakParagraph;
       const resolvedPageLayout = options?.pageLayout ?? documentLayout;
       const paragraphContainsLikelyFullPageCoverImage = node.children.some(
         (child) =>
@@ -60230,6 +61716,16 @@ export function DocxEditorViewer({
             { minimumLineHeightPx: minimumLineHeightPx, gridLinePitchPx: resolveParagraphDocGridLinePitchPx(pretextParagraphForLayout, nodeDocGridLinePitchPx) }, typography
           )
       );
+      const editable =
+        (!hasImage || hasOnlyAbsoluteImages || node.children.every(
+          child => child.type === "text" || (child.type === "image" && !child.floating && !child.contentNodes?.length)
+        )) &&
+        !isReadOnly &&
+        !shouldRenderParagraphSegmentWithPretext &&
+        !hasDualWrappedFloatingImage &&
+        options?.forceReadOnly !== true &&
+        (!hasPartialLineRange || paragraphSegmentIsActiveEditable) &&
+        !isManualPageBreakParagraph;
       const beforeSpacingPx = effectiveParagraphBeforeSpacingPx(
         editor.model,
         nodeIndex,
@@ -60498,12 +61994,12 @@ export function DocxEditorViewer({
         <div
           key={
             hasPartialLineRange
-              ? `epoch-${paragraphStructureEpoch}-node-${nodeIndex}-lines-${paragraphSegmentStartLine}-${paragraphSegmentEndLine}${
+              ? `count-${bodyNodeCount}-node-${nodeIndex}-lines-${paragraphSegmentStartLine}-${paragraphSegmentEndLine}${
                   options?.syntheticKeySuffix
                     ? `-${options.syntheticKeySuffix}`
                     : ""
                 }`
-              : `epoch-${paragraphStructureEpoch}-node-${nodeIndex}${
+              : `count-${bodyNodeCount}-node-${nodeIndex}${
                   options?.syntheticKeySuffix
                     ? `-${options.syntheticKeySuffix}`
                     : ""
@@ -60810,7 +62306,7 @@ export function DocxEditorViewer({
               return;
             }
 
-            const replaced = replaceExpandedSelectionWithText(pastedText);
+            const replaced = replaceViewerSelection(pastedText);
             if (!replaced) {
               return;
             }
@@ -60854,7 +62350,7 @@ export function DocxEditorViewer({
               !event.ctrlKey &&
               !event.altKey;
             if (isPlainTextInsertKey) {
-              const replaced = replaceExpandedSelectionWithText(event.key);
+              const replaced = replaceViewerSelection(event.key);
               if (replaced) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -60867,8 +62363,8 @@ export function DocxEditorViewer({
               !event.metaKey &&
               !event.ctrlKey &&
               !event.altKey;
-            if (isPlainEnterKey && event.shiftKey) {
-              const replaced = replaceExpandedSelectionWithText("\n");
+            if (isPlainEnterKey) {
+              const replaced = replaceViewerSelection(event.shiftKey ? "\n" : PARAGRAPH_BREAK, !event.shiftKey);
               if (replaced) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -61142,30 +62638,6 @@ export function DocxEditorViewer({
               }
             }
 
-            if (isPlainEnterKey && event.shiftKey) {
-              event.preventDefault();
-              event.stopPropagation();
-              const start = Math.max(
-                0,
-                Math.min(
-                  selectionOffsets?.start ?? currentText.length,
-                  currentText.length
-                )
-              );
-              const end = Math.max(
-                start,
-                Math.min(selectionOffsets?.end ?? start, currentText.length)
-              );
-              const nextText = `${currentText.slice(
-                0,
-                start
-              )}\n${currentText.slice(end)}`;
-              editingIntentContinuationRef.current = undefined;
-              editor.commitParagraphText(nodeIndex, nextText);
-              focusParagraphAtOffset(nodeIndex, start + 1);
-              return;
-            }
-
             if (
               event.key === "Tab" &&
               !event.metaKey &&
@@ -61205,10 +62677,7 @@ export function DocxEditorViewer({
                 }
               );
               if (insertedListItem !== undefined) {
-                focusParagraphAtOffset(
-                  insertedListItem.paragraphIndex,
-                  insertedListItem.caretOffset
-                );
+                focusAfterParagraphSplit({ kind: "paragraph", nodeIndex }, insertedListItem);
               }
               return;
             }
@@ -61240,10 +62709,7 @@ export function DocxEditorViewer({
                 }
               );
               if (splitParagraph !== undefined) {
-                focusParagraphAtOffset(
-                  splitParagraph.paragraphIndex,
-                  splitParagraph.caretOffset
-                );
+                focusAfterParagraphSplit({ kind: "paragraph", nodeIndex }, splitParagraph);
               }
               return;
             }
@@ -61446,23 +62912,11 @@ export function DocxEditorViewer({
         }}
       >
         {(() => {
-          const { columnCount, tableIndentPx, rawColumnWidthsPx, resolvedTableWidthPx } = renderedTableGeometry;
+          const { columnCount, tableIndentPx, resolvedTableWidthPx } = renderedTableGeometry;
           const maxTableWidthPx = Math.max(120, nodeContentWidthPx - tableIndentPx - resolveCollapsedTableHorizontalOuterBleedPx(node, columnCount));
           const tableBorderSpacingPx =
             resolveTableSeparateBorderSpacingPx(node);
-          const tableColumnFitWidthPx = tableUsesSeparateBorderModel(node)
-            ? Math.max(
-                1,
-                resolvedTableWidthPx -
-                  tableBorderSpacingPx * Math.max(0, columnCount + 1)
-              )
-            : resolvedTableWidthPx;
-          const { columnWidthsPx, effectiveColumnCount } =
-            resolveFittedTableColumnWidths(
-              node,
-              rawColumnWidthsPx,
-              tableColumnFitWidthPx
-            );
+          const { columnWidthsPx, effectiveColumnCount } = fittedPageTableColumns(node, renderedTableGeometry);
           const rowHeightsPx = resolveTableRowHeights(nodeIndex, node);
           const floatingFragmentRowHeightsPx =
             tableRowRange && node.style?.floating?.verticalAnchor === "text"
@@ -61667,24 +63121,7 @@ export function DocxEditorViewer({
                       ...tableMoveHandleToneStyle,
                     }}
                   >
-                    <svg
-                      width="11"
-                      height="11"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M12 2v20" />
-                      <path d="m7 7 5-5 5 5" />
-                      <path d="m7 17 5 5 5-5" />
-                      <path d="M2 12h20" />
-                      <path d="m7 7-5 5 5 5" />
-                      <path d="m17 7 5 5-5 5" />
-                    </svg>
+                    <MoveHandleIcon />
                   </span>
                 </span>
               ) : null}
@@ -63250,7 +64687,7 @@ export function DocxEditorViewer({
                                     }
 
                                     const replaced =
-                                      replaceExpandedSelectionWithText(
+                                      replaceViewerSelection(
                                         pastedText
                                       );
                                     if (!replaced) {
@@ -63396,7 +64833,7 @@ export function DocxEditorViewer({
                                       !event.altKey;
                                     if (isPlainTextInsertKey) {
                                       const replaced =
-                                        replaceExpandedSelectionWithText(
+                                        replaceViewerSelection(
                                           event.key
                                         );
                                       if (replaced) {
@@ -63416,7 +64853,7 @@ export function DocxEditorViewer({
                                       !event.altKey
                                     ) {
                                       const replaced =
-                                        replaceExpandedSelectionWithText("\n");
+                                        replaceViewerSelection(event.shiftKey || cellUsesLegacyDraftEditing ? "\n" : PARAGRAPH_BREAK);
                                       if (replaced) {
                                         event.preventDefault();
                                         event.stopPropagation();
@@ -63462,7 +64899,32 @@ export function DocxEditorViewer({
                                       !event.metaKey &&
                                       !event.ctrlKey &&
                                       !event.altKey;
-                                    if (isPlainEnterKey && !isListParagraph) {
+                                    if (!cellUsesLegacyDraftEditing && isCollapsedSelection &&
+                                        !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                                        ((event.key === "Backspace" && selectionOffsets?.start === 0) ||
+                                         (event.key === "Delete" && selectionOffsets?.end === currentText.length))) {
+                                      const location = { kind: "table-cell" as const, tableIndex: nodeIndex, rowIndex, cellIndex, paragraphIndex: activeParagraphIndex };
+                                      if (joinCellParagraphs(location, event.key === "Backspace" ? activeParagraphIndex : activeParagraphIndex + 1)) {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        return;
+                                      }
+                                    }
+                                    if (isPlainEnterKey && !event.shiftKey && !cellUsesLegacyDraftEditing) {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      editingIntentContinuationRef.current = undefined;
+                                      const start = selectionOffsets?.start ?? currentText.length;
+                                      const location: ParagraphLocation = {
+                                        kind: "table-cell", tableIndex: nodeIndex, rowIndex, cellIndex, paragraphIndex: activeParagraphIndex,
+                                      };
+                                      const split = editor.splitParagraphAtSelection(
+                                        currentText, start, selectionOffsets?.end ?? start, location
+                                      );
+                                      if (split) focusAfterParagraphSplit(location, split);
+                                      return;
+                                    }
+                                    if (isPlainEnterKey && cellUsesLegacyDraftEditing && !isListParagraph) {
                                       event.preventDefault();
                                       event.stopPropagation();
                                       const start = Math.max(
@@ -64712,24 +66174,7 @@ export function DocxEditorViewer({
                             ...TABLE_MOVE_HANDLE_STYLE,
                           }}
                         >
-                          <svg
-                            width="11"
-                            height="11"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M12 2v20" />
-                            <path d="m7 7 5-5 5 5" />
-                            <path d="m7 17 5 5 5-5" />
-                            <path d="M2 12h20" />
-                            <path d="m7 7-5 5 5 5" />
-                            <path d="m17 7 5 5-5 5" />
-                          </svg>
+                          <MoveHandleIcon />
                         </span>
                       </span>
                     ) : null}
@@ -64932,24 +66377,7 @@ export function DocxEditorViewer({
                                   }
                                 >
                                   <span style={{ ...TABLE_MOVE_HANDLE_STYLE }}>
-                                    <svg
-                                      width="11"
-                                      height="11"
-                                      viewBox="0 0 24 24"
-                                      fill="none"
-                                      stroke="currentColor"
-                                      strokeWidth="2"
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      aria-hidden="true"
-                                    >
-                                      <path d="M12 2v20" />
-                                      <path d="m7 7 5-5 5 5" />
-                                      <path d="m7 17 5 5-5 5" />
-                                      <path d="M2 12h20" />
-                                      <path d="m7 7-5 5 5 5" />
-                                      <path d="m17 7 5 5-5 5" />
-                                    </svg>
+                                    <MoveHandleIcon />
                                   </span>
                                 </span>
                               ) : null}
@@ -65329,7 +66757,7 @@ export function DocxEditorViewer({
       data-docx-zoom-level={viewerZoom.level}
       data-docx-resolved-zoom={viewerZoom.resolvedZoom}
       ref={viewerRootRef}
-      tabIndex={isReadOnly ? undefined : -1}
+      tabIndex={-1}
       className={className}
       style={{
         position: "relative",
@@ -65347,6 +66775,11 @@ export function DocxEditorViewer({
       onDragLeave={onCanvasDragLeave}
       onDrop={(event) => void onCanvasDrop(event)}
       onDoubleClickCapture={onViewerFormFieldDoubleClick}
+      onFocusCapture={event => {
+        if (canEditDocument && (event.target.isContentEditable || event.target instanceof HTMLTextAreaElement)) {
+          setEditingLiveDocument(true);
+        }
+      }}
       onPointerDownCapture={onViewerPointerDown}
       onPointerMoveCapture={onViewerPointerMove}
       onPointerLeave={onViewerPointerLeave}
@@ -65354,8 +66787,10 @@ export function DocxEditorViewer({
       onPointerUp={flushActiveRangeFromSelection}
       onKeyUp={onViewerKeyUp}
       onKeyDownCapture={onViewerKeyDown}
+      onPasteCapture={handleViewerPaste}
       onContextMenu={onViewerContextMenu}
     >
+      {preview.error && <div role="alert">{preview.error}</div>}
       {hideDocumentUntilPaginationSettled ? (
         <div
           data-docx-initial-layout-overlay="true"

@@ -1,5 +1,5 @@
 import {
-  cloneDocModel,
+  retainSourceDrawingXml,
   resolveImagePaintBounds,
   type DocModel,
   type DocNode,
@@ -9,6 +9,7 @@ import {
   type TableNode,
 } from "@extend-ai/react-docx-doc-model";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
+import { initWasm } from "@extend-ai/react-docx-wasm";
 import { canPreserveImagePaintSource } from "@extend-ai/react-docx-serializer";
 
 export interface ImagePaintExportOptions {
@@ -188,7 +189,10 @@ export async function prepareImagePaintBoundsForExport(
   options: ImagePaintExportOptions = {},
 ): Promise<DocModel> {
   if (!serializedStories(model).some((story) => containsImagePaintBounds(story.nodes))) return model;
-  const snapshot = cloneDocModel(model);
+  const source = structuredClone(model);
+  if (basePackage) await initWasm();
+  const snapshot = retainSourceDrawingXml(source, basePackage);
+  if (!serializedStories(snapshot).some((story) => containsImagePaintBounds(story.nodes))) return snapshot;
   const preserve = options.canPreserveSource ?? canPreserveImagePaintSource;
   const rasterize = options.rasterize ?? rasterizeImagePaintBounds;
 

@@ -29,6 +29,11 @@
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
     },
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "import": "./dist/agent.js",
+      "require": "./dist/agent.cjs"
+    },
     "./vanilla": {
       "types": "./dist/vanilla.d.ts",
       "import": "./dist/vanilla.js",
@@ -67,6 +72,7 @@
     "utif": "^3.1.0"
   },
   "devDependencies": {
+    "@hugeicons/core-free-icons": "^3.1.1",
     "@tanstack/react-virtual": "^3.14.14",
     "preact": "^10.29.8",
     "preact-render-to-string": "^6.6.6",

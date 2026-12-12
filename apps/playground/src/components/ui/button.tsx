@@ -1,5 +1,7 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
+import { usePopupGlass } from "@/skins/popup";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
 import { cva, type VariantProps } from "class-variance-authority";
@@ -52,6 +54,7 @@ export interface ButtonProps extends useRender.ComponentProps<"button"> {
   variant?: VariantProps<typeof buttonVariants>["variant"];
   size?: VariantProps<typeof buttonVariants>["size"];
   loading?: boolean;
+  glass?: "action" | "button" | "primary" | "agent";
 }
 
 export function Button({
@@ -61,9 +64,12 @@ export function Button({
   render,
   children,
   loading = false,
+  glass,
   disabled: disabledProp,
   ...props
 }: ButtonProps): React.ReactElement {
+  const popup = usePopupGlass();
+  const anchor = props["aria-haspopup"] ? popup?.anchor : null;
   const isDisabled: boolean = Boolean(loading || disabledProp);
   const typeValue: React.ButtonHTMLAttributes<HTMLButtonElement>["type"] =
     render ? undefined : "button";
@@ -71,6 +77,7 @@ export function Button({
   const defaultProps = {
     children: (
       <>
+        {anchor ?? <Glass kind={glass ?? (variant === "default" || variant === undefined ? "primary" : "button")} />}
         {children}
         {loading && (
           <Spinner
@@ -84,6 +91,7 @@ export function Button({
     "aria-disabled": loading || undefined,
     "data-loading": loading ? "" : undefined,
     "data-slot": "button",
+    "data-glass-host": anchor ? "" : undefined,
     disabled: isDisabled,
     type: typeValue,
   };

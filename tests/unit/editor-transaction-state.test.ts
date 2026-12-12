@@ -46,6 +46,7 @@ const reduce = createTransactionalEditorStateReducer<
   sameTextRange: (a, b) =>
     a === b || (a?.start === b?.start && a?.end === b?.end),
   samePendingStyle: (a, b) => a?.bold === b?.bold,
+  sameDocument: (a, b) => a.id === b.id && a.maxOffset === b.maxOffset,
   normalizeCursor: (model, selection, activeTextRange) => ({
     selection: {
       offset: clamp(selection.offset, model.maxOffset),
@@ -210,5 +211,156 @@ describe("transactional editor state", () => {
     expect(current.history.past).toHaveLength(EDITOR_HISTORY_LIMIT);
     expect(current.history.past[0]?.model.id).toBe(5);
     expect(current.history.past.at(-1)?.model.id).toBe(104);
+  });
+
+  describe("history groups", () => {
+    const commit = (
+      current: TestState,
+      id: number,
+      historyGroup?: string,
+      pushHistory?: boolean
+    ): TestState =>
+      reduce(current, {
+        type: "commit",
+        patch: { model: { id, maxOffset: 10 } },
+        historyGroup,
+        pushHistory,
+      });
+
+    it("collapses commits that share a group key into one undo step", () => {
+      const initial = state();
+      let current = commit(initial, 1, "turn-1");
+      current = commit(current, 2, "turn-1");
+      current = commit(current, 3, "turn-1");
+
+      expect(current.model.id).toBe(3);
+      expect(current.history.past).toHaveLength(1);
+
+      const undone = reduce(current, { type: "undo" });
+      expect(undone.model.id).toBe(0);
+      expect(undone.selection).toEqual(initial.selection);
+
+      const redone = reduce(undone, { type: "redo" });
+      expect(redone.model.id).toBe(3);
+    });
+
+    it("keeps a group open across cursor-only commits", () => {
+      let current = commit(state(), 1, "turn-1");
+      current = reduce(current, {
+        type: "commit",
+        patch: { selection: { offset: 5 } },
+      });
+      current = commit(current, 2, "turn-1");
+
+      expect(current.history.past).toHaveLength(1);
+      expect(reduce(current, { type: "undo" }).model.id).toBe(0);
+    });
+
+    it("starts a new step for a different key or for no key", () => {
+      let current = commit(state(), 1, "turn-1");
+      current = commit(current, 2, "turn-2");
+      current = commit(current, 3);
+      current = commit(current, 4);
+
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 1, 2, 3,
+      ]);
+    });
+
+    it("closes a group when anything else changes the model", () => {
+      let current = commit(state(), 1, "turn-1");
+      current = commit(current, 2);
+      current = commit(current, 3, "turn-1");
+
+      // Three steps: the first half of the turn, the other edit, the rest.
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 1, 2,
+      ]);
+    });
+
+    it("closes a group when typing is coalesced into the step before it", () => {
+      let current = commit(state(), 1, "turn-1");
+      current = commit(current, 2, undefined, false);
+      current = commit(current, 3, "turn-1");
+
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 2,
+      ]);
+    });
+
+    it("closes a group on undo, redo and a history reset", () => {
+      const grouped = commit(state(), 1, "turn-1");
+
+      const afterUndo = commit(reduce(grouped, { type: "undo" }), 2, "turn-1");
+      expect(afterUndo.history.past.map((entry) => entry.model.id)).toEqual([
+        0,
+      ]);
+      expect(reduce(afterUndo, { type: "undo" }).model.id).toBe(0);
+
+      const redone = reduce(reduce(grouped, { type: "undo" }), {
+        type: "redo",
+      });
+      const afterRedo = commit(redone, 2, "turn-1");
+      expect(afterRedo.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 1,
+      ]);
+
+      const reset = reduce(grouped, {
+        type: "replace-history",
+        history: { past: [], future: [] },
+      });
+      const afterReset = commit(reset, 2, "turn-1");
+      expect(afterReset.history.past.map((entry) => entry.model.id)).toEqual([
+        1,
+      ]);
+    });
+
+    it("does not let a group key leak onto a commit that skips history", () => {
+      let current = commit(state(), 1, "turn-1", false);
+      current = commit(current, 2, "turn-1");
+
+      // The first commit recorded nothing to return to, so the second must.
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([1]);
+    });
+
+    it("leaves no step for a group that ends where it began", () => {
+      // Something is written into the document piece by piece, then taken
+      // out again: there is nothing for undo to go back to.
+      let current = commit(state(), 5);
+      current = commit(current, 6, "turn-1");
+      current = commit(current, 7, "turn-1");
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 5,
+      ]);
+      current = commit(current, 5, "turn-1");
+
+      expect(current.model.id).toBe(5);
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([0]);
+      expect(current.history.future).toEqual([]);
+      expect(reduce(current, { type: "undo" }).model.id).toBe(0);
+
+      // The turn goes on: what it does next is a step of its own again.
+      current = commit(current, 8, "turn-1");
+      current = commit(current, 9, "turn-1");
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 5,
+      ]);
+      expect(reduce(current, { type: "undo" }).model.id).toBe(5);
+    });
+
+    it("keeps the step of an edit that is undone by hand, outside a group", () => {
+      let current = commit(state(), 1);
+      current = commit(current, 0);
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 1,
+      ]);
+
+      // Nor does one group swallow the step of another.
+      current = commit(state(), 1, "turn-1");
+      current = commit(current, 0, "turn-2");
+      expect(current.history.past.map((entry) => entry.model.id)).toEqual([
+        0, 1,
+      ]);
+    });
   });
 });

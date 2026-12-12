@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { Input as InputPrimitive } from "@base-ui/react/input";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
@@ -44,6 +45,7 @@ export function Input({
       data-size={size}
       data-slot="input-control"
     >
+      {!unstyled && <Glass kind="input" />}
       {nativeInput ? (
         <input
           className={inputClassName}

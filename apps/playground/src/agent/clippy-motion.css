@@ -1,0 +1,23 @@
+[data-clippy-sprite] {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+[data-clippy-sprite] > div,
+[data-clippy-first-frame] {
+  flex: none;
+  transform: scale(0.225);
+}
+
+[data-clippy-large] [data-clippy-sprite] > div,
+[data-clippy-large] [data-clippy-first-frame] {
+  transform: scale(0.44);
+}
+
+[data-clippy-sprite]:not(:empty) + [data-clippy-first-frame] {
+  visibility: hidden;
+}

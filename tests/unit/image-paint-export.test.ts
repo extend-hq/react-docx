@@ -7,7 +7,8 @@ import {
   type ParagraphNode,
   type TableNode,
 } from "@extend-ai/react-docx-doc-model";
-import { createMinimalDocxPackage } from "@extend-ai/react-docx-ooxml-core";
+import { createDocxAgent, openDocxAgentDocument } from "@extend-ai/react-docx/agent";
+import { createMinimalDocxPackage, packageToArrayBuffer, parseDocx } from "@extend-ai/react-docx-ooxml-core";
 import { serializeDocModel } from "@extend-ai/react-docx-serializer";
 import { prepareImagePaintBoundsForExport } from "../../packages/react-viewer/src/image-paint-export";
 
@@ -38,7 +39,7 @@ describe("image paint export preparation", () => {
     expect(first(output).contentNodes).toHaveLength(1);
     expect(rasterize).not.toHaveBeenCalled();
   });
-  it("round-trips an imported floating line with its original geometry", async () => {
+  it.each([false, true])("retains an imported floating drawing on edit and review (text box = %s)", async (textBox) => {
     const drawing = `<w:drawing><wp:anchor simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">
       <wp:simplePos x="0" y="0"/>
       <wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>
@@ -50,7 +51,7 @@ describe("image paint export preparation", () => {
           <a:xfrm><a:off x="0" y="0"/><a:ext cx="2169695" cy="0"/></a:xfrm>
           <a:prstGeom prst="line"><a:avLst/></a:prstGeom>
           <a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>
-        </wps:spPr><wps:bodyPr/></wps:wsp>
+        </wps:spPr>${textBox ? "<wps:txbx><w:txbxContent><w:p><w:r><w:t>Caption</w:t></w:r></w:p></w:txbxContent></wps:txbx>" : ""}<wps:bodyPr/></wps:wsp>
       </a:graphicData></a:graphic>
     </wp:anchor></w:drawing>`;
     const pkg = createMinimalDocxPackage(`<w:document
@@ -58,7 +59,7 @@ describe("image paint export preparation", () => {
       xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
       xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
-      <w:body><w:p><w:r>${drawing}</w:r></w:p></w:body></w:document>`);
+      <w:body><w:p><w:r>${drawing}</w:r></w:p><w:p><w:r><w:t>Draft</w:t></w:r></w:p></w:body></w:document>`);
     const source = await buildDocModel(pkg);
     const line = first(source);
     expect(line.floating).toBeDefined();
@@ -67,6 +68,18 @@ describe("image paint export preparation", () => {
     const prepared = await prepareImagePaintBoundsForExport(source, pkg);
     const exported = await serializeDocModel(prepared, pkg);
     expect(exported.parts.get("word/document.xml")?.content).toContain(drawing);
+
+    const doc = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+    const agent = createDocxAgent(doc, { edits: "propose", trackChanges: { author: "Reviewer" } });
+    const result = await agent.callTool("docx_edit", { ops: [{
+      op: "replaceText", block: doc.getModel().nodes[1]!.blockId, find: "Draft", replace: "Final",
+    }] });
+    expect(result.isError, result.content[0]?.text).not.toBe(true);
+    const reviewed = (await parseDocx(await doc.getDocxBytes())).parts.get("word/document.xml")!.content;
+    expect(reviewed).toContain(drawing);
+    expect(reviewed).toContain(">Draft</w:delText>");
+    expect(reviewed).toContain(">Final</w:t>");
+    expect(line.paintBounds).toBeDefined();
 
     delete line.sourceXml;
     const rasterize = vi.fn();

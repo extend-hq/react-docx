@@ -1,14 +1,22 @@
 "use client";
 
+import { PopupGlass, usePopupGlass } from "@/skins/popup";
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
-import { ChevronRightIcon } from "lucide-react";
+import { ArrowRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 export const MenuCreateHandle: typeof MenuPrimitive.createHandle =
   MenuPrimitive.createHandle;
 
-export const Menu: typeof MenuPrimitive.Root = MenuPrimitive.Root;
+export function Menu<Payload = unknown>(props: MenuPrimitive.Root.Props<Payload>) {
+  return (
+    <PopupGlass opening="grow">
+      <MenuPrimitive.Root {...props} />
+    </PopupGlass>
+  );
+}
 
 export const MenuPortal: typeof MenuPrimitive.Portal = MenuPrimitive.Portal;
 
@@ -17,12 +25,15 @@ export function MenuTrigger({
   children,
   ...props
 }: MenuPrimitive.Trigger.Props): React.ReactElement {
+  const glass = usePopupGlass();
   return (
     <MenuPrimitive.Trigger
+      data-glass-host={glass ? "" : undefined}
       className={className}
       data-slot="menu-trigger"
       {...props}
     >
+      {!props.render && glass?.anchor}
       {children}
     </MenuPrimitive.Trigger>
   );
@@ -46,6 +57,7 @@ export function MenuPopup({
   anchor?: MenuPrimitive.Positioner.Props["anchor"];
   portalProps?: MenuPrimitive.Portal.Props;
 }): React.ReactElement {
+  const glass = usePopupGlass();
   return (
     <MenuPortal {...portalProps}>
       <MenuPrimitive.Positioner
@@ -54,8 +66,9 @@ export function MenuPopup({
         anchor={anchor}
         className="z-50"
         data-slot="menu-positioner"
+        positionMethod={glass ? "fixed" : undefined}
         side={side}
-        sideOffset={sideOffset}
+        sideOffset={glass ? 8 : sideOffset}
       >
         <MenuPrimitive.Popup
           className={cn(
@@ -63,9 +76,12 @@ export function MenuPopup({
             className,
           )}
           data-slot="menu-popup"
+          data-glass-popup={glass ? "grow" : undefined}
+          data-glass-skip={glass ? "" : undefined}
           {...props}
         >
-          <div className="max-h-(--available-height) w-full overflow-y-auto p-1">
+          {glass?.surface}
+          <div data-glass-list={glass ? "" : undefined} className="max-h-(--available-height) w-full overflow-y-auto p-1">
             {children}
           </div>
         </MenuPrimitive.Popup>
@@ -163,20 +179,7 @@ export function MenuCheckboxItem({
       ) : (
         <>
           <MenuPrimitive.CheckboxItemIndicator className="col-start-1 -ms-0.5">
-            <svg
-              aria-hidden="true"
-              fill="none"
-              height="24"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="2"
-              viewBox="0 0 24 24"
-              width="24"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path d="M5.252 12.7 10.2 18.63 18.748 5.37" />
-            </svg>
+            <HugeiconsIcon icon={Tick02Icon} aria-hidden="true" strokeWidth={2} />
           </MenuPrimitive.CheckboxItemIndicator>
           <span className="col-start-2">{children}</span>
         </>
@@ -206,20 +209,7 @@ export function MenuRadioItem({
       {...props}
     >
       <MenuPrimitive.RadioItemIndicator className="col-start-1 -ms-0.5">
-        <svg
-          aria-hidden="true"
-          fill="none"
-          height="24"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth="2"
-          viewBox="0 0 24 24"
-          width="24"
-          xmlns="http://www.w3.org/2000/svg"
-        >
-          <path d="M5.252 12.7 10.2 18.63 18.748 5.37" />
-        </svg>
+        <HugeiconsIcon icon={Tick02Icon} aria-hidden="true" strokeWidth={2} />
       </MenuPrimitive.RadioItemIndicator>
       <span className="col-start-2">{children}</span>
     </MenuPrimitive.RadioItem>
@@ -300,7 +290,7 @@ export function MenuSubTrigger({
       {...props}
     >
       {children}
-      <ChevronRightIcon className="ms-auto -me-0.5 opacity-80" />
+      <HugeiconsIcon icon={ArrowRight01Icon} aria-hidden="true" className="ms-auto -me-0.5 opacity-80" />
     </MenuPrimitive.SubmenuTrigger>
   );
 }

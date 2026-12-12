@@ -316,3 +316,13 @@ export {
   serialize_docx_from_json_wasm,
   serialize_docx_wasm
 };
+
+export function wasmModelToDocumentXmlSync(model: unknown, basePackage?: WasmOoxmlPackage): string {
+  initReviewSync();
+  return model_to_document_xml_wasm(model, basePackage ?? null);
+}
+
+export function wasmBuildDocModelFromPackageSync(pkg: WasmOoxmlPackage): unknown {
+  initReviewSync();
+  return build_doc_model_from_package_js(pkg);
+}

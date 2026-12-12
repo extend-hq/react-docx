@@ -1,5 +1,6 @@
 "use client";
 
+import { Glass } from "@/skins/glass";
 import { Collapsible as CollapsiblePrimitive } from "@base-ui/react/collapsible";
 import type React from "react";
 import { cn } from "@/lib/utils";
@@ -19,7 +20,10 @@ export function CollapsibleTrigger({
       className={className}
       data-slot="collapsible-trigger"
       {...props}
-    />
+    >
+      <Glass kind="button" />
+      {props.children}
+    </CollapsiblePrimitive.Trigger>
   );
 }
 

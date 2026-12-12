@@ -95,6 +95,152 @@ view-only use or `mode="edit"` for editing.
 
 It also re-exports lower-level document/model/layout/serializer APIs, so you can work below the UI layer when needed.
 
+## Agent tools and streaming
+
+Use `@extend-ai/react-docx/agent` with your own tool-calling harness. It runs independently of React and provider SDKs. Open the document once per editing session. For a live editor, use `getDocxEditorStore(editor)` from the main package in place of `openDocxAgentDocument(bytes)`.
+
+```ts
+import { createDocxAgent, openDocxAgentDocument } from "@extend-ai/react-docx/agent";
+
+const store = await openDocxAgentDocument(bytes);
+
+async function turn(prompt: string) {
+  const agent = createDocxAgent(store, { edits: "propose" });
+  await runTurn({
+    prompt,
+    instructions: agent.instructions,
+    tools: agent.listTools().tools,
+    execute: (id, name, input) => agent.callTool(name, input, id),
+  });
+  return agent.getProposal();
+}
+```
+
+`runTurn` represents your harness. Pass the model the instructions and JSON Schema tools, then forward each completed call with its original ID and parsed arguments. Results include text `content`, optional `structuredContent`, and `isError` for failures. Harnesses that accept executable tools can use `agent.tools` directly.
+
+Create a fresh agent each turn on the same store. Choose `edits: "propose"` for human review, `"apply"` for immediate changes (the default), or `"off"` for read-only access. Call `await store.getDocxBytes()` to export, including any pending suggestions as Word revisions.
+
+### Editing operations
+
+The same `docx_edit({ ops })` call runs all eleven operations. Use block IDs from `docx_read` or `docx_find`. To inspect styling, pass `formatting: true` to `docx_read`. The additional tags count toward the read limit. A property marked `mixed` varies within the paragraph.
+
+| Operation | What it changes |
+| --- | --- |
+| `replaceText`, `setText` | Replace a quote or rewrite an entire paragraph, including text in table cells. |
+| `insertParagraphs`, `deleteBlock` | Insert paragraphs before or after a body block, or remove a paragraph or table. |
+| `splitParagraph`, `joinParagraphs` | Split before a quote, or join adjacent body paragraphs by `block` and `next`. Optional `text` separates the joined runs. The first paragraph supplies the paragraph style. |
+| `formatText` | Apply a partial `style` to a quote or whole paragraph. Supports fonts, size, emphasis, caps, character spacing, color, highlight, superscript, subscript and hyperlinks. |
+| `setParagraphStyle` | Set `heading`, `align` or `layout`. Layout covers spacing, indents, background, lists, page breaks before a paragraph, and keeping lines or paragraphs together. |
+| `insertTable` | Insert rectangular `rows` of text cells before or after a body block. Omit both anchors to append. |
+| `editTable` | Use the table ID with `insertRow`, `deleteRow`, `insertColumn` or `deleteColumn`. The one-based `index` selects the position. Insert at count plus one to append. Optional `values` supplies one string per new cell. |
+| `addComment` | Anchor a Word comment to a quote or an entire simple body paragraph. The host controls the author through `commentAuthor`, which defaults to `trackChanges.author` or `Assistant`. |
+
+```ts
+const agent = createDocxAgent(store, {
+  edits: "propose",
+  trackChanges: { author: "Editorial assistant" },
+  operations: ["formatText", "setParagraphStyle"],
+});
+
+await agent.callTool("docx_edit", {
+  ops: [
+    { op: "formatText", block, find: phrase, style: { bold: true, color: "#004488" } },
+    { op: "setParagraphStyle", block, layout: { afterPt: 6, lineSpacing: 1.5, keepNext: true } },
+  ],
+});
+```
+
+Omit `operations` to expose every operation. An empty array disables writing. Restricted calls are checked before execution, including streaming previews. Page insertion requires `insertParagraphs`. A batch containing a disabled operation is refused as a whole. Within an allowed batch, check `structuredContent.refused` for individual errors.
+
+Use `occurrence` to disambiguate repeated quotes. Style keys you omit keep their current values. Clear emphasis with `false`, a highlight with `"none"`, a raised or lowered baseline with `"baseline"`, and a link with `""`. Use `layout.list` with `"bullet"`, `"decimal"` or `"none"`. List levels start at zero. A negative `firstLinePt` creates a hanging indent.
+
+The operations target the document body. Resizing requires a rectangular table without merged cells, nested tables or pending structural revisions. Comment creation requires an unannotated source paragraph with simple runs. The tools refuse edits that would discard protected markup under the default loss policy. New structural or formatting edits appear when the tool call completes.
+
+### Reading and streaming
+
+For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block id with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` to continue from the same character boundary. Your harness controls how much conversation history to retain across calls.
+
+With a mounted editor, `docx_read({ page: 2 })` reads body text on the second physical page in the current layout. Each returned paragraph includes its `start` and `end` UTF-16 offsets. For a long page, send the same `page` number with the continuation cursor. The layout covers pages outside the viewport.
+
+Use `docx_insert_at_page({ page: 2, edge: "top", text: "Note: " })` to insert inline, or `{ page: 2, edge: "end", paragraphs: [{ text: "Closing note." }] }` to insert a standalone paragraph. A boundary inside a body paragraph splits it around the new paragraphs. Text may reflow onto another page. Insertions use the configured direct, tracked, or proposal mode. The tool checks the current layout again before editing. Table cells support inline text edits, and the normal protected-content rules apply.
+
+A headless host can pass `getPage(page, model)` to `createDocxAgent`. Return `{ totalPages, ranges: [{ block, start, end }] }` in body reading order from the layout shown to the user. Page-aware tools use this resolver independently of the model harness.
+
+For direct edits with tracking off, `streaming: true` writes new paragraphs, quoted replacements (`replaceText`), and paragraph rewrites (`setText`) progressively into the document. Forward argument deltas to start showing words during generation. If your harness supplies only complete calls, just call `agent.callTool`. The same option paces the available words into the document once the call arrives. Omit `streaming` for immediate backend execution, or call `agent.stream.flush()` to show all currently available text at once.
+
+To stream a turn, forward the same tool-call ID through each callback and settle the stream on exit.
+
+Use a fresh ID for each new call. Retrying a completed ID returns the cached result. After `tool-abandoned`, the same ID cannot start an edit. Calling `settle()` closes the turn to further calls.
+
+```ts
+const agent = createDocxAgent(store, { streaming: true, signal });
+
+try {
+  await runTurn({
+    prompt,
+    instructions: agent.instructions,
+    tools: agent.listTools().tools,
+    onToolStart: (id, name) => agent.stream?.handle({ type: "tool-start", id, name }),
+    onToolInputDelta: (id, delta) => agent.stream?.handle({ type: "tool-input-delta", id, delta }),
+    onToolAbandoned: (id) => agent.stream?.handle({ type: "tool-abandoned", id }),
+    execute: (id, name, input) => agent.callTool(name, input, id),
+  });
+} finally {
+  agent.stream?.settle();
+}
+```
+
+Use `onStreamText` for transient visual feedback. Each callback identifies the block, the starting UTF-16 offset and the new text. Completion preserves inserted block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews.
+
+With a live editor, `agent.getContext()` provides the current selection and visible blocks.
+
+### Reviewing proposed edits
+
+Each proposal turn reads and edits the pending wording. `agent.getProposal()` returns the same open review while the store, author metadata, comment author, allowed operations and loss policy match. A follow-up can revise an earlier suggestion. Word receives the changes from the original to the final wording. Accepting the review takes one undo step. Accepting or discarding closes it.
+
+All edits start selected. Use `proposal.setSelected(index, false)` to uncheck an edit. Call `proposal.accept()` to apply the checked edits and discard the rest, or `proposal.discard()` to reject everything. An explicit `proposal.accept({ only: indices })` overrides the checkboxes. Indices are zero-based and each edit runs once in its original order.
+
+Check the return value of `accept()`. An empty or invalid selection returns `ok: false` without applying anything. If reviewed content changed or a selection depends on an omitted edit, it returns `ok: false` and leaves the review open. Show the error and current `proposal.getSnapshot()` for another decision. Only set `matchReview: false` if you intend to replay edits without that check.
+
+In React, pass a state setter to `onProposal` and render `DocxProposalReview` from `@extend-ai/react-docx` once the turn finishes. Its default controls let the user accept all, accept a selection, or reject all.
+
+Use `renderReview` to provide your own design-system components. The callback receives the edit descriptions, before and after values, selection, status, errors, and decision handlers. An app can review all pending edits together.
+
+```tsx
+<DocxProposalReview
+  proposal={proposal}
+  renderReview={({ edits, status, canAccept, accept, reject, error }) => {
+    if (status !== "open") return <span>{status}</span>;
+    return (
+      <section aria-label="Proposed edits">
+        {edits.map((edit, i) => (
+          <p key={i}>{edit.label} <del>{edit.before}</del> <ins>{edit.after}</ins></p>
+        ))}
+        {error && <p role="alert">{error}</p>}
+        <Button onClick={reject}>Reject</Button>
+        <Button disabled={!canAccept} onClick={accept}>Accept</Button>
+      </section>
+    );
+  }}
+/>
+```
+
+Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. The viewer shows open proposals as inline redlines. The checkboxes control which edits **Accept selected** applies. Downloads include all pending changes until the review closes. Comments are saved as Word comments and can be managed separately from tracked changes.
+
+Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
+
+```ts
+const trackChanges = { author: "Editorial assistant" };
+const reviewer = createDocxAgent(store, { edits: "propose", trackChanges });
+const editor = createDocxAgent(store, { edits: "apply", trackChanges });
+```
+
+Direct edits write ordinary content by default. Pass `trackChanges: true` to use the default author. You can also supply an ISO timestamp as `trackChanges.date`. To display tracked direct edits inline, set `showTrackedChanges` and `revisionDisplay="inline"` on `DocxEditorViewer`. Native redlines appear when an edit tool call completes. The same options work with any harness using the document tools.
+
+In edit mode, clicking into the document returns you to the underlying text while a proposal is pending. The preview returns when you leave the document. Both the editor download and `getDocxBytes()` on a document opened with `openDocxAgentDocument` include pending revisions. If your typing conflicts with a proposal, resolve it in the review controls before downloading.
+
+For a custom document store, attach `createDocxAgentRevisions(() => originalPackage)` as `store.agentRevisions` and serialize `store.agentRevisions.project(store.getModel())` when saving. Built-in stores handle this automatically. When creating proposals directly with the lower-level primitives, register each open proposal with `store.agentRevisions.stage(proposal)` to include it in the viewer and exports.
+
 ## Supported formats
 
 The parser decides the format from the file's bytes, not its name. The file name is only checked against the extensions below when a file is opened through `editor.importDocxFile` or dropped on the viewer.

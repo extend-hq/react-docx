@@ -731,6 +731,8 @@ export interface NumberingAbstractDefinition {
 }
 
 export interface NumberingInstanceDefinition {
+  /** @internal List definition to materialize on export. */
+  generatedList?: "bullet" | "decimal";
   numId: number;
   abstractNumId: number;
   levelStartOverrides?: Record<string, number>;
@@ -804,6 +806,8 @@ export interface DocModel {
   metadata: {
     documentId?: string;
     sourcePartNames?: Record<string, string>;
+    /** @internal Relationships referenced by native tracked edits. */
+    revisionLinks?: string[];
     sourceParts: number;
     warnings: string[];
     documentPageCount?: number;

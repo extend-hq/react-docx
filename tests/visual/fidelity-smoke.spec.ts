@@ -1,8 +1,11 @@
 import path from "node:path";
+import { readFile } from "node:fs/promises";
+import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
 import { fileURLToPath } from "node:url";
 
 import { expect, test, type Locator } from "@playwright/test";
 
+import { startMockLlmServer } from "../../apps/playground/scripts/mock-llm-server.mjs";
 import { createZip } from "../unit/helpers/zip";
 
 const OPEN_DOCUMENT_FIXTURES = path.resolve(
@@ -35,15 +38,698 @@ const DOCUMENT_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   </w:body>
 </w:document>`;
 
-function smokeDocx(): Buffer {
+function smokeDocx(documentXml = DOCUMENT_XML): Buffer {
   return Buffer.from(
     createZip([
       { name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
       { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
-      { name: "word/document.xml", content: DOCUMENT_XML },
+      { name: "word/document.xml", content: documentXml },
     ])
   );
 }
+
+test("changes playground skins without losing the editor, agent draft or zoom controls", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "skins.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(),
+  });
+  const paragraph = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page one" }).first();
+  await expect(paragraph).toBeVisible();
+  await page.getByRole("button", { name: "Open agent", exact: true }).click();
+  const composer = page.getByRole("textbox", { name: "Message the assistant" });
+  await composer.fill("Keep this draft");
+  const slider = page.getByRole("slider", { name: "Zoom level" });
+  const track = page.locator('footer [data-slot="slider-track"]');
+  const readOnly = page.getByRole("switch", { name: /read only/i });
+  const picker = page.getByRole("button", { name: /^Theme,/ });
+  const canvasBackground = () => page.locator("main > .bg-canvas").evaluate((element) => {
+    const style = getComputedStyle(element);
+    return [style.backgroundColor, style.backgroundImage];
+  });
+  const neutral = await canvasBackground();
+  let edits = "";
+  for (const [skin, label] of [
+    ["glass", "Liquid Glass"], ["aqua", "Aqua"], ["terminal", "Terminal"],
+    ["win98", "Windows 98"], ["material", "Material You"], ["default", "Default"],
+  ]) {
+    await picker.click();
+    await page.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-skin", skin);
+    if (skin === "glass" || skin === "aqua") expect(await canvasBackground()).toEqual(neutral);
+    await expect(composer).toHaveValue("Keep this draft");
+    await expect(readOnly).not.toBeChecked();
+    await expect(page.locator("[data-clippy-sprite]")).toHaveCount(skin === "default" ? 1 : 0);
+    if (skin !== "default") {
+      await expect(page.locator(`[data-agent-symbol="${skin}"]`)).toHaveCount(3);
+    }
+    expect((await track.boundingBox())!.width).toBeGreaterThanOrEqual(150);
+    await expect(slider).toHaveAttribute("aria-valuenow", "100");
+    await paragraph.click();
+    await page.keyboard.press("Home");
+    await page.keyboard.type("x");
+    edits += "x";
+    await expect(paragraph).toContainText(edits + "Fidelity smoke page one");
+  }
+  await slider.press("ArrowRight");
+  await expect(slider).toHaveAttribute("aria-valuenow", "101");
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect((await track.boundingBox())!.width).toBeGreaterThanOrEqual(100);
+  await expect(page.getByRole("combobox", { name: "Zoom", exact: true })).toBeInViewport();
+});
+
+test("keeps glass popups inside the viewport and respects the motion preference", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/?skin=glass");
+  const orb = page.locator('header + [data-slot="tabs"] [data-agent-symbol="glass"] canvas');
+  const frame = () => orb.evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
+  const initial = await frame();
+  await expect.poll(async () => (await frame()) !== initial).toBe(true);
+  const picker = page.getByRole("button", { name: /^Theme,/ });
+  await expect(picker).toHaveAttribute("data-glass-host", "");
+  await expect(page.getByRole("link", { name: "Vanilla JS" })).toHaveCSS("font-size", "0px");
+  const overflow = () => page.evaluate(() => {
+    const root = document.documentElement;
+    return [root.scrollWidth - root.clientWidth, root.scrollHeight - root.clientHeight];
+  });
+  for (const trigger of [picker, page.getByRole("combobox", { name: "Zoom", exact: true })]) {
+    await trigger.click();
+    const popup = page.locator("[data-glass-popup][data-open]");
+    await expect(popup).toBeVisible();
+    await expect(popup.locator("..")).toHaveCSS("position", "fixed");
+    expect(await overflow()).toEqual([0, 0]);
+    await page.mouse.click(40, 570);
+    await expect(page.locator("[data-glass-popup]:visible")).toHaveCount(0);
+    expect(await overflow()).toEqual([0, 0]);
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const still = await frame();
+  await picker.click();
+  await expect(page.getByRole("menuitemradio")).toHaveCount(6);
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveAttribute("aria-expanded", "false");
+  expect((await frame()) === still).toBe(true);
+});
+
+test("keeps the full editor layout and applies glass menu choices to selected text", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "selection.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(),
+  });
+  const paragraph = page.locator('[data-docx-paragraph-node-index="0"]').first();
+  await expect(paragraph).toContainText("Fidelity smoke page one");
+  await page.getByRole("button", { name: "Open agent", exact: true }).click();
+  const layout = () => page.locator("header, main, aside[aria-label=Assistant], footer").evaluateAll(
+    (elements) => elements.map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return [x, y, width, height];
+    }),
+  );
+  const normal = await layout();
+  const picker = page.getByRole("button", { name: /^Theme,/ });
+  await picker.click();
+  await expect(page.locator('[data-theme-menu] [role^="menuitem"]')).toHaveCount(6);
+  await page.getByRole("menuitemradio", { name: "Liquid Glass" }).click();
+  await expect(picker).toHaveAttribute("data-glass-host", "");
+  await expect.poll(layout).toEqual(normal);
+  await picker.click();
+  const menu = page.locator('[data-theme-menu][data-glass-popup="grow"]');
+  await expect(menu.locator(":scope > canvas")).toBeAttached();
+  await expect(menu.getByRole("menuitemradio")).toHaveCount(6);
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+
+  await selectTextOffsets(paragraph, 0, 8);
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe("Fidelity");
+  await page.locator('button[aria-label="Font"]').click();
+  const list = page.locator('[data-glass-popup="stretch"][data-open]');
+  await expect(list.locator(":scope > canvas")).toBeAttached();
+  await list.getByRole("option", { name: "Arial", exact: true }).click();
+  await expect(list).toBeHidden();
+  const font = (start: number, end: number) => page.evaluate(({ start, end }) => {
+    const location = { kind: "paragraph", nodeIndex: 0 };
+    return (window as any).__DOCX_TEST_HOOKS__.getRangeState({
+      start: { location, offset: start }, end: { location, offset: end },
+    }).styles[0].fontFamily;
+  }, { start, end });
+  await expect.poll(() => font(0, 8)).toBe("Arial");
+  expect(await font(9, 14)).not.toBe("Arial");
+});
+
+test("glass leaves switches, popup choices, keyboard zoom and live edit review interactive", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 25 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+    }, server.url);
+    await page.goto("/?skin=glass");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "review.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    await expect(page.locator("[data-docx-paragraph-host]").first()).toContainText("Fidelity smoke page one");
+    const readOnly = page.getByRole("switch", { name: /read only/i });
+    await expect(readOnly.locator("canvas[data-glass-control=switch]")).toBeAttached();
+    await readOnly.click();
+    await expect(readOnly).toBeChecked();
+    await readOnly.press("Space");
+    await expect(readOnly).not.toBeChecked();
+    const slider = page.getByRole("slider", { name: "Zoom level" });
+    await slider.press("ArrowRight");
+    await expect(slider).toHaveAttribute("aria-valuenow", "101");
+    await slider.press("ArrowLeft");
+    await page.locator('button[aria-label="Font"]').click();
+    await expect(page.locator('[data-slot="select-popup"][data-glass-popup="stretch"] > canvas')).toBeAttached();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Open agent", exact: true }).click();
+    await page.getByRole("button", { name: "Propose edits", exact: true }).click();
+    await page.getByRole("textbox", { name: "Message the assistant" })
+      .fill('replace "page one" with "first page" and replace "page two" with "second page"');
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    await expect(review).toBeVisible({ timeout: 15000 });
+    await expect(review).toHaveCSS("overflow", "visible");
+    await expect(page.locator("[data-clippy-sprite]")).toHaveCount(0);
+    const second = review.getByRole("checkbox").nth(1);
+    await expect(second.locator("canvas[data-glass-control=checkbox]")).toBeAttached();
+    await second.click();
+    await expect(second).not.toBeChecked();
+    await page.getByRole("button", { name: /^Theme,/ }).click();
+    await page.getByRole("menuitemradio", { name: "Material You" }).click();
+    await expect(second).not.toBeChecked();
+    await review.getByRole("button", { name: /Accept/ }).click();
+    await expect(review).toHaveCount(0);
+    await expect(page.locator("[data-docx-paragraph-host]").first()).toContainText("Fidelity smoke first page");
+    await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page two" }).first()).toBeVisible();
+  } finally {
+    await server.close();
+  }
+});
+
+test("clears visible highlights in tracked agent edits and restores them on undo", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "google-adk", provider: "google", trackChanges: true, baseURLs: { google: url + "/v1beta" },
+      }));
+    }, server.url);
+    const body = ["Title", "Body"].map(label =>
+      `<w:p><w:r><w:t>${label}</w:t></w:r><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>marked</w:t></w:r></w:p>`
+    ).join("");
+    await page.goto("/?skin=glass");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "review.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, body + "<w:sectPr>")),
+    });
+    const marks = page.locator("[data-docx-paragraph-host]").getByText("marked", { exact: true });
+    const colors = () => marks.evaluateAll(runs => runs.map(run => getComputedStyle(run).backgroundColor));
+    const yellow = ["rgb(255, 245, 157)", "rgb(255, 245, 157)"];
+    await expect.poll(colors).toEqual(yellow);
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("textbox", { name: "Message the assistant" })
+      .fill('clear highlights in "Title" and clear highlights in "Body"');
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const changes = page.locator('[data-slot="changes-card"]');
+    await expect(changes).toContainText("2 changes in the document");
+    await expect(changes).toHaveCSS("overflow", "visible");
+    await expect.poll(colors).toEqual(["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]);
+    await changes.getByRole("button", { name: "Undo" }).click();
+    await expect.poll(colors).toEqual(yellow);
+  } finally {
+    await server.close();
+  }
+});
+
+test("keeps glass switches within the assistant settings at phone width", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?skin=glass");
+  await page.getByRole("button", { name: "Open agent", exact: true }).click();
+  const assistant = page.getByRole("complementary", { name: "Assistant" });
+  await assistant.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(assistant.getByRole("heading", { name: "Assistant settings" })).toBeVisible();
+  const control = assistant.getByRole("switch", { name: /Track direct edits/ });
+  await expect(control.locator("canvas[data-glass-control=switch]")).toBeAttached();
+  await control.scrollIntoViewIfNeeded();
+  const viewport = assistant.locator(".overflow-y-auto");
+  await expect.poll(() => viewport.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+});
+
+test("keeps an agent key across panel toggles and forgets it on reload", async ({ page }) => {
+  await page.addInitScript(() => {
+    const key = "react-docx-playground.agent.key.anthropic";
+    localStorage.setItem(key, "previous-local-key");
+    sessionStorage.setItem(key, "previous-session-key");
+  });
+  await page.goto("/");
+  const openSettings = async () => {
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+  };
+  const keyInput = page.getByLabel("Anthropic API key", { exact: true });
+  await openSettings();
+  await expect(keyInput).toHaveValue("");
+  await expect(page.getByRole("switch", { name: /remember/i })).toHaveCount(0);
+  await keyInput.fill("temporary-playground-key");
+  await page.getByRole("button", { name: "Close agent" }).click();
+  await openSettings();
+  await expect(keyInput).toHaveValue("temporary-playground-key");
+  const storedValues = await page.evaluate(() => [
+    ...Object.values(localStorage),
+    ...Object.values(sessionStorage),
+  ]);
+  for (const key of ["previous-local-key", "previous-session-key", "temporary-playground-key"]) {
+    expect(JSON.stringify(storedValues)).not.toContain(key);
+  }
+  await page.reload();
+  await openSettings();
+  await expect(keyInput).toHaveValue("");
+});
+
+test("reveals a buffered paragraph on the page with a fading foreground", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "google", models: { google: "gemini-4-neon" },
+        baseURLs: { google: url + "/v1beta" }, streamEdits: true,
+      }));
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "streaming.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    const anchor = "Fidelity smoke page one";
+    await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: anchor }).first()).toBeVisible();
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByLabel("Google Gemini API key", { exact: true }).fill("mock-key");
+    await page.getByRole("button", { name: "Back to the conversation" }).click();
+    const text = "New words appear one at a time while the document is being edited.";
+    await page.getByRole("textbox", { name: "Message the assistant" }).fill(`insert "${text}" after "${anchor}"`);
+    const [result] = await Promise.all([
+      page.evaluate(async expected => {
+        const states = new Set<string>();
+        let tinted = false;
+        let background = false;
+        let finished = false;
+        const deadline = performance.now() + 12_000;
+        while (performance.now() < deadline && !finished) {
+          await new Promise(requestAnimationFrame);
+          const paragraph = Array.from(document.querySelectorAll("[data-docx-paragraph-host]"))
+            .find(el => el.textContent?.startsWith("New "));
+          if (!paragraph) continue;
+          const visible = Array.from(paragraph.querySelectorAll("[data-docx-text-start]"), el => el.textContent).join("");
+          if (visible) states.add(visible);
+          let active = false;
+          for (const [name, ranges] of CSS.highlights) {
+            if (!name.startsWith("docx-stream-")) continue;
+            for (const range of ranges) {
+              const element = range.startContainer.parentElement;
+              if (!element || !paragraph.contains(element)) continue;
+              active = true;
+              const style = getComputedStyle(element, `::highlight(${name})`);
+              tinted ||= style.color !== getComputedStyle(element).color;
+              background ||= style.backgroundColor !== "rgba(0, 0, 0, 0)";
+            }
+          }
+          finished = visible === expected && tinted && !active;
+        }
+        return { states: [...states], tinted, background, finished };
+      }, text),
+      page.getByRole("button", { name: "Send" }).click(),
+    ]);
+    expect(result.finished).toBe(true);
+    expect(result.tinted).toBe(true);
+    expect(result.background).toBe(false);
+    expect(result.states.length).toBeGreaterThan(3);
+    expect(result.states.every(value => text.startsWith(value))).toBe(true);
+  } finally {
+    await server.close();
+  }
+});
+
+test("plays original Clippy sprites in the empty state and during agent activity", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 75 });
+  try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+      new MutationObserver(() => {
+        for (const sprite of document.querySelectorAll<HTMLElement>("[data-clippy-sprite] > div")) {
+          const animation = sprite.parentElement!.dataset.clippySprite!;
+          if (!sessionStorage.getItem(animation) && sprite.style.backgroundImage.startsWith('url("data:image/png')
+            && sprite.style.backgroundPosition && sprite.style.backgroundPosition !== "0px 0px") {
+            sessionStorage.setItem(animation, sprite.style.backgroundPosition);
+          }
+        }
+      }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["style"] });
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "activity.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page one" }).first()).toBeVisible();
+    const scripts = /\.m?js(?:\?|$)/;
+    await page.route(scripts, route => route.abort());
+    await page.getByRole("button", { name: "Open agent" }).click();
+    const idle = page.locator('[data-clippy-sprite="IdleEyeBrowRaise"]');
+    await expect(idle.locator("..").locator("img")).toHaveCount(0);
+    await expect(idle.locator("..")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem("IdleEyeBrowRaise")))
+      .toMatch(/^-\d+px -186px$/);
+    const idleSheet = await idle.locator("div").evaluate(sprite => getComputedStyle(sprite).backgroundImage);
+    await page.unroute(scripts);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(idle.locator("div")).toHaveCount(0);
+    const still = page.locator('[data-clippy-sprite="IdleEyeBrowRaise"] + [data-clippy-first-frame]');
+    await expect(still).toBeVisible();
+    expect(await still.evaluate(sprite => getComputedStyle(sprite).backgroundImage)).toBe(idleSheet);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const composer = page.getByRole("textbox", { name: "Message the assistant" });
+    const send = async (prompt: string) => {
+      await composer.fill(prompt);
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+    };
+    await send('replace "page one" with "first page"');
+    await expect(idle).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => [
+      sessionStorage.getItem("Thinking"), sessionStorage.getItem("CheckingSomething"),
+      sessionStorage.getItem("Processing"), sessionStorage.getItem("Writing"),
+    ])).toEqual([
+      expect.stringMatching(/^-\d+px -93px$/),
+      expect.stringMatching(/^-\d+px -1488px$/),
+      expect.stringMatching(/^-\d+px -1023px$/),
+      expect.stringMatching(/^-\d+px -1860px$/),
+    ]);
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+    await send('find "first page"');
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem("Searching")))
+      .toMatch(/^-\d+px -2511px$/);
+    await expect(page.locator("[data-clippy-sprite] > div")).toHaveCount(0);
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.evaluate(() => sessionStorage.removeItem("Searching"));
+    await send('find "first page"');
+    await expect(page.locator('[data-clippy-sprite="Searching"] + [data-clippy-first-frame]')).toBeVisible();
+    await expect(page.locator("[data-clippy-sprite] > div")).toHaveCount(0);
+    await expect(page.locator("[data-clippy-sprite]")).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem("Searching"))).toBeNull();
+  } finally {
+    await server.close();
+  }
+});
+
+test("shows an imported insertion in the revision margin", async ({ page }) => {
+  const added = "New first-page text";
+  const xml = DOCUMENT_XML.replace(
+    '<w:r><w:t>Fidelity smoke page one</w:t></w:r>',
+    `<w:ins w:id="1" w:author="Editor"><w:r><w:t>${added}</w:t></w:r></w:ins>`
+  );
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "insertion.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const canvas = page.getByTestId("docx-editor-viewer");
+  await expect(canvas.locator("[data-docx-paragraph-host]").filter({ hasText: added })).toBeVisible();
+  await page.getByRole("tab", { name: "Review", exact: true }).click();
+  await page.getByRole("switch", { name: /Show tracked changes/ }).click();
+  const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
+  await expect(balloons).toHaveCount(1);
+  await expect(balloons).toContainText(`Inserted: ${added}`);
+});
+
+for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
+  test(`inserts at both edges of a split page with ${harness}`, async ({ page }) => {
+    const server = await startMockLlmServer({ chunkDelayMs: 0 });
+    try {
+      await page.addInitScript(({ url, harness }) => {
+        const provider = harness === "anthropic-sdk" ? "anthropic" : harness === "google-adk" ? "google" : "openai";
+        localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+          harness, provider, openaiApi: "responses", baseURLs: { openai: url + "/v1", anthropic: url, google: url + "/v1beta" },
+        }));
+      }, { url: server.url, harness });
+      const body = Array.from({ length: 1400 }, (_, i) => `word${i}`).join(" ");
+      const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, `<w:p><w:r><w:t>${body}</w:t></w:r></w:p><w:sectPr>`);
+      await page.goto("/");
+      await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+        name: "pages.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: Buffer.from(createZip([{ name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
+          { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML }, { name: "word/document.xml", content: xml }])),
+      });
+      await page.getByRole("button", { name: "Open agent" }).click();
+      const spans = page.locator('[data-docx-page-index="1"] [data-docx-paragraph-host] [data-docx-text-start]');
+      await expect(spans.first()).toBeAttached();
+      const boundaries = await spans.evaluateAll(nodes => ({
+        start: Number(nodes[0]!.getAttribute("data-docx-text-start")),
+        end: Number(nodes.at(-1)!.getAttribute("data-docx-text-end")),
+      }));
+      expect(boundaries.start).toBeGreaterThan(0);
+      expect(boundaries.end).toBeLessThan(body.length);
+      const send = async (prompt: string, count: number) => {
+        await page.getByRole("textbox", { name: "Message the assistant" }).fill(prompt);
+        await page.getByRole("button", { name: "Send", exact: true }).click();
+        await expect(page.getByText("Page edit complete.", { exact: true })).toHaveCount(count);
+      };
+      const saved = async () => {
+        const download = page.waitForEvent("download");
+        await page.getByRole("button", { name: "Download" }).click();
+        const bytes = await readFile((await (await download).path())!);
+        const content = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+        return [...content.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)].map(match =>
+          [...match[1]!.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map(text => text[1]).join(""));
+      };
+      await send('insert text "TOP MARK " at top of page 2', 1);
+      const read = server.requests.flatMap(request => request.conversation)
+        .find(message => message.role === "tool" && message.name === "docx_read");
+      const reported = read?.text.match(/\[[^\]]+\] ([^\n]*)/)?.[1];
+      expect(reported?.trimEnd()).toBe(body.slice(boundaries.start, boundaries.end).trimEnd());
+      const afterTop = body.slice(0, boundaries.start) + "TOP MARK " + body.slice(boundaries.start);
+      expect(await saved()).toEqual([afterTop]);
+      const third = page.locator('[data-docx-page-index="2"] [data-docx-paragraph-host] [data-docx-text-start]').first();
+      await expect(third).toBeAttached();
+      const end = Number(await third.getAttribute("data-docx-text-start"));
+      await send('insert paragraph "END MARK" at end of page 2', 2);
+      expect(await saved()).toEqual([afterTop.slice(0, end), "END MARK", afterTop.slice(end)]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test(`reviews proposed edits and tracks direct edits with ${harness}`, async ({ page }) => {
+    const server = await startMockLlmServer({ chunkDelayMs: 0 });
+    try {
+      await page.addInitScript(({ url, harness }) => {
+        localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+          harness, provider: harness === "anthropic-sdk" ? "anthropic" : harness === "google-adk" ? "google" : "openai",
+          openaiApi: "responses", baseURLs: { openai: url + "/v1", anthropic: url, google: url + "/v1beta" },
+        }));
+      }, { url: server.url, harness });
+      await page.goto("/");
+      await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+        name: "review.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: smokeDocx(),
+      });
+      const paragraph = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke page one" }).first();
+      await expect(paragraph).toBeVisible();
+      await page.getByRole("button", { name: "Open agent" }).click();
+      const mode = page.getByRole("button", { name: "Propose edits" });
+      await mode.click();
+      await expect(mode).toHaveAttribute("aria-pressed", "true");
+      const composer = page.getByRole("textbox", { name: "Message the assistant" });
+      const review = page.getByRole("region", { name: "Proposed edits" });
+      const send = async (prompt: string) => {
+        await composer.fill(prompt);
+        await expect(composer).toHaveValue(prompt, { timeout: 2000 });
+        await expect(composer).toBeFocused();
+        await page.getByRole("button", { name: "Send", exact: true }).click();
+        await expect(review).toBeVisible();
+      };
+      await send('replace "page one" with "early version"');
+      await expect(review.locator("ins")).toHaveText(["early version"]);
+      await send('replace "early version" with "first page" and replace "page two" with "second page"');
+      await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+      await expect(review).toHaveCount(1);
+      await expect(review.locator("ins")).toHaveText(["early version", "first page", "second page"]);
+      const canvas = page.getByTestId("docx-editor-viewer");
+      await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+      await page.getByRole("tab", { name: "Review", exact: true }).click();
+      const showRevisions = page.getByRole("switch", { name: /Show tracked changes/ });
+      const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
+      await showRevisions.click();
+      await expect(balloons.filter({ hasText: "Inserted: first page" })).toBeVisible();
+      await expect(balloons.filter({ hasText: "Deleted: page one" })).toBeVisible();
+      await showRevisions.click();
+      await expect(balloons).toHaveCount(0);
+      await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
+      const first = canvas.locator("[data-docx-paragraph-host]").first();
+      await first.click();
+      await page.keyboard.press("Home");
+      await page.keyboard.type("My ");
+      await expect(first).toContainText("My Fidelity smoke page one");
+      await expect(review).toBeVisible();
+      await composer.focus();
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+      const downloadEvent = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const downloaded = await downloadEvent;
+      const bytes = await readFile((await downloaded.path())!);
+      const xml = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+      expect(xml).toContain("<w:ins ");
+      expect(xml).toContain("<w:delText");
+      expect(xml).toContain("My Fidelity");
+      expect(xml).toContain("page one</w:delText>");
+      expect(xml).toContain("first page</w:t>");
+      expect(xml).not.toContain("early version");
+      expect(xml.match(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)?.join("")).not.toContain("My ");
+      await expect(review.locator("del")).toHaveText(["page one", "early version", "page two"]);
+      await review.getByRole("checkbox").nth(2).uncheck();
+      await page.getByRole("button", { name: "Close agent" }).click();
+      await page.getByRole("button", { name: "Open agent" }).click();
+      await expect(review.getByRole("checkbox").nth(2)).not.toBeChecked();
+      await review.getByRole("button", { name: "Accept selected (2)" }).click();
+      const edited = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Fidelity smoke first page" }).first();
+      await expect(edited).toBeVisible();
+      await expect(canvas.locator("[data-docx-tracked-change]")).toHaveCount(0);
+      await expect(page.getByText("Accepted 2 of 3 edits", { exact: true })).toBeVisible();
+      await first.click();
+      await page.keyboard.press("ControlOrMeta+z");
+      await expect(first).toContainText("My Fidelity smoke page one");
+      await page.keyboard.press("ControlOrMeta+Shift+z");
+      await expect(first).toContainText("My Fidelity smoke first page");
+      await send('replace "first page" with "rejected wording"');
+      await review.getByRole("button", { name: "Reject", exact: true }).click();
+      await expect(page.getByText("Rejected edit", { exact: true })).toBeVisible();
+      await expect(edited).toBeVisible();
+      await expect(page.locator("[data-docx-paragraph-host]").filter({ hasText: "page two" }).first()).toBeVisible();
+      await send('bold "first page" and table after "page two"');
+      await expect(review.getByText("Format text", { exact: true })).toBeVisible();
+      await expect(review.getByText("Insert table", { exact: true })).toBeVisible();
+      const pendingDownload = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const pending = await readFile((await (await pendingDownload).path())!);
+      const pendingXml = (await parseDocx(pending)).parts.get("word/document.xml")!.content;
+      expect(pendingXml).toContain("<w:rPrChange ");
+      expect(pendingXml).toMatch(/<w:trPr><w:ins /);
+      await review.getByRole("button", { name: "Reject all", exact: true }).click();
+      await expect(review).toHaveCount(0);
+      await mode.click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("switch", { name: /Track direct edits in Word/ }).click();
+      await page.getByRole("button", { name: "Back to the conversation" }).click();
+      const replacement = "revised wording in this text";
+      await composer.fill(`replace "first page" with "${replacement}"`);
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const [revealed] = await Promise.all([
+        page.evaluate(async () => {
+          const suffixes = new Set<string>();
+          const deadline = performance.now() + 6000;
+          while (performance.now() < deadline) {
+            await new Promise(requestAnimationFrame);
+            const reveal = [...CSS.highlights].find(([name]) => name.startsWith("docx-reveal-"));
+            if (reveal) {
+              const hidden = [...reveal[1]].map(range => range.toString()).join("");
+              if (hidden) suffixes.add(hidden);
+            } else if (suffixes.size) break;
+          }
+          return [...suffixes];
+        }),
+        page.getByRole("button", { name: "Send", exact: true }).click(),
+      ]);
+      expect(revealed.length).toBeGreaterThan(1);
+      expect(revealed.every(suffix => replacement.endsWith(suffix))).toBe(true);
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: replacement }).first()).toBeVisible();
+      await expect(canvas.locator("[data-docx-revision-bar]:visible")).toHaveCount(0);
+      await expect(review).toHaveCount(0);
+      await showRevisions.click();
+      await expect(balloons.filter({ hasText: `Inserted: ${replacement}` })).toBeVisible();
+      await expect(balloons.filter({ hasText: "Deleted: first page" })).toBeVisible();
+      await showRevisions.click();
+      await expect(balloons).toHaveCount(0);
+      const revised = canvas.locator("[data-docx-paragraph-host]").filter({ hasText: "revised wording" }).first();
+      await revised.click();
+      await page.keyboard.press("End");
+      await page.keyboard.type(" by hand");
+      await expect(revised).toContainText(`${replacement} by hand`);
+      const manualDownload = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download" }).click();
+      const updated = await readFile((await (await manualDownload).path())!);
+      const updatedXml = (await parseDocx(updated)).parts.get("word/document.xml")!.content;
+      expect(updatedXml).toContain(" by hand");
+      const insertion = updatedXml.match(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)?.join("");
+      expect(insertion).toContain("revised wording");
+      expect(insertion).not.toContain("by hand");
+      expect(updatedXml).toMatch(/<w:delText[^>]*>first page<\/w:delText>/);
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+test("edits unchanged text between two inline proposals at the clicked position", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "inline.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    const first = page.locator("[data-docx-page-surface] [data-docx-paragraph-host]").first();
+    await expect(first).toHaveText("Fidelity smoke page one");
+    await page.getByRole("button", { name: "Open agent" }).click();
+    await page.getByRole("button", { name: "Propose edits" }).click();
+    await page.getByRole("textbox", { name: "Message the assistant" }).fill(
+      'replace "Fidelity" with "Quick" and replace "page one" with "test"'
+    );
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    await expect(review.locator("ins")).toHaveText(["Quick", "test"]);
+    await expect(first.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+    const point = await first.evaluate(host => {
+      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const start = node.textContent?.indexOf("smoke") ?? -1;
+        if (start < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, start + 4);
+        range.setEnd(node, start + 5);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.right - 1, y: rect.top + rect.height / 2 };
+      }
+      throw new Error("Unchanged text is missing");
+    });
+    await page.mouse.click(point.x, point.y);
+    await page.keyboard.type(" manual");
+    await expect(first).toContainText("Fidelity smoke manual page one");
+    await review.getByRole("button", { name: "Accept all" }).click();
+    await expect(first).toHaveText("Quick smoke manual test");
+  } finally {
+    await server.close();
+  }
+});
 
 test("keeps automatic text lines clear while honoring explicit exact spacing", async ({ page }) => {
   const paragraph = (rule: string, spacing: number) => `<w:p><w:pPr><w:jc w:val="both"/><w:spacing w:line="${spacing}" w:lineRule="${rule}"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Verdana" w:hAnsi="Verdana"/><w:sz w:val="21"/></w:rPr><w:t>Upper glyphs</w:t><w:br/><w:t>Lower glyphs</w:t></w:r></w:p>`;
@@ -228,6 +914,145 @@ async function selectTextOffsets(
     { startOffset, endOffset }
   );
 }
+
+test("uses the following style only when Enter ends the paragraph", async ({ page }) => {
+  const heading = (style: string, text: string) =>
+    `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="44"/></w:rPr><w:t>${text}</w:t></w:r></w:p>`;
+  const styles = `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style>
+    <w:style w:type="paragraph" w:styleId="Lead"><w:name w:val="Lead"/><w:next w:val="Body"/></w:style>
+    <w:style w:type="paragraph" w:styleId="Body"><w:name w:val="Body"/><w:rPr><w:i/><w:sz w:val="20"/></w:rPr></w:style>
+  </w:styles>`;
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/,
+    heading("Heading1", "First title") + heading("Lead", "Second title") + "<w:sectPr>");
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "styles.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: Buffer.from(createZip([
+      { name: "[Content_Types].xml", content: CONTENT_TYPES_XML.replace("</Types>",
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>') },
+      { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
+      { name: "word/_rels/document.xml.rels", content: ROOT_RELATIONSHIPS_XML.replace(
+        'officeDocument" Target="word/document.xml"', 'styles" Target="styles.xml"') },
+      { name: "word/document.xml", content: xml },
+      { name: "word/styles.xml", content: styles },
+    ])),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  await expect(body.first()).toHaveText("First title");
+  await selectTextOffsets(body.first(), 6, 6);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Normal text");
+  await expect(body.nth(3)).toHaveText("Second title");
+  await selectTextOffsets(body.nth(3), 12, 12);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Body text");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const bytes = await readFile((await (await download).path())!);
+  const saved = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  const paragraphs = saved.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)!;
+  expect(paragraphs).toHaveLength(5);
+  expect(paragraphs[1]).toContain('w:pStyle w:val="Heading1"');
+  expect(paragraphs[2]).toContain("Normal text");
+  expect(paragraphs[2]).not.toMatch(/Heading1|<w:b\b|<w:outlineLvl\b|w:sz w:val="44"/);
+  expect(paragraphs[4]).toContain('w:pStyle w:val="Body"');
+  expect(paragraphs[4]).toContain("Body text");
+  expect(paragraphs[4]).toContain("<w:i/>");
+  expect(paragraphs[4]).not.toContain("<w:b/>");
+});
+
+test("Enter on an empty list item returns to body text without leaving a blank item", async ({ page }) => {
+  const numbered = '<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr>';
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/,
+    [`<w:p>${numbered}<w:r><w:t>Native</w:t></w:r></w:p>`,
+      "<w:p><w:r><w:t>1. Ordered</w:t></w:r></w:p>",
+      "<w:p><w:r><w:t>• Bullet</w:t></w:r></w:p><w:sectPr>"].join(""));
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "lists.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  for (const text of ["Native", "Ordered", "Bullet"]) {
+    await body.filter({ hasText: text }).first().click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("Next");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("Done");
+  }
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const bytes = await readFile((await (await download).path())!);
+  const saved = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  expect(saved.match(/<w:numPr>/g)).toHaveLength(2);
+  expect(saved.match(/<w:p\b/g)).toHaveLength(9);
+  expect([...saved.matchAll(/<w:t\b[^>]*>([^<]*)<\/w:t>/g)].map(match => match[1])).toEqual([
+    "Native", "Next", "Done", "1. Ordered", "2. Next", "Done", "• Bullet", "• Next", "Done",
+  ]);
+});
+
+test("keeps typing in the new paragraph after splitting a heading or a table header", async ({ page }) => {
+  const heading = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>';
+  const table = `<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>
+    <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Column label</w:t></w:r></w:p></w:tc></w:tr>
+    <w:tr><w:tc><w:p><w:r><w:t>Cell value</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`;
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, `${heading}${table}<w:sectPr>`);
+  await page.goto("/");
+  const upload = page.locator('input[type="file"][accept*=".doc"]');
+  await upload.setInputFiles({
+    name: "headings.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  const header = page.locator("[data-docx-page-surface] tr").first().locator("[data-docx-paragraph-host]");
+  await expect(body.first()).toHaveText("First heading");
+  await selectTextOffsets(body.first(), 6, 6);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("new ");
+  await expect(body.nth(1)).toContainText("new heading");
+
+  await selectTextOffsets(header.first(), 12, 12);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Second");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("Next");
+  await page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", " line\nLabel");
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true, cancelable: true, clipboardData,
+    }));
+  });
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type(" two");
+  await expect(header.nth(2)).toContainText("Label two");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const exported = await (await download).path();
+  const bytes = await readFile(exported!);
+  await page.reload();
+  await upload.setInputFiles({
+    name: "reopened.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: bytes,
+  });
+  await expect(body.nth(1)).toHaveText("new heading");
+  const savedXml = (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  expect(savedXml).toMatch(/>Second<\/w:t>(?:(?!<\/w:p>)[\s\S])*?<w:br\b[^>]*\/>/);
+  await expect(header).toHaveCount(3);
+  await expect(header.first()).toHaveText("Column label");
+  await expect(header.nth(1)).toContainText("Next line");
+  await expect(header.nth(2)).toHaveText("Label two");
+  await expect(page.locator("[data-docx-page-surface] tr").nth(1)).toHaveText("Cell value");
+});
 
 test("keeps continued table paragraphs and following rows in flow", async ({ page }) => {
   const text = "A continued paragraph must keep every visible line inside its table cell. ".repeat(5);
