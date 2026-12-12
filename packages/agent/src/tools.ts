@@ -607,6 +607,14 @@ export function createDocxTools(
   session: DocxAgentSession,
   options: DocxToolsOptions = {}
 ): DocxTools {
+  return createTurnTools(session, options);
+}
+
+export function createTurnTools(
+  session: DocxAgentSession,
+  options: DocxToolsOptions,
+  previous?: DocxProposal
+): DocxTools {
   const operations = OP_NAMES.filter(
     (name) => !options.operations || options.operations.includes(name)
   );
@@ -619,21 +627,21 @@ export function createDocxTools(
   for (const key of Object.keys(fields)) if (!enabled.has(key)) delete fields[key];
   // Reads mark a block locked under the same rules the session edits by.
   const policy = lossPolicy(session);
-  let proposal: DocxProposal | undefined;
+  let proposal = mode === "propose" ? previous : undefined;
+  let previewRevision: number | undefined;
 
   const openProposal = (): DocxProposal | undefined =>
     proposal?.status === "open" ? proposal : undefined;
 
   /** What the model should be shown: the document with its own proposals in. */
-  const visibleModel = (): DocModel => {
+  const visibleModel = (): DocModel | AgentToolResult => {
     const open = openProposal();
-    if (open) {
-      // A refresh that fails leaves the last good preview in place; the
-      // conflict is reported when the model next tries to add to it.
-      open.refresh();
-      return open.preview;
-    }
-    return session.getModel();
+    if (!open) return session.getModel();
+    if (previewRevision === session.getRevision()) return open.preview;
+    const refreshed = open.refresh();
+    if (!refreshed.ok) return errorResult(refreshed.error.message);
+    previewRevision = session.getRevision();
+    return open.preview;
   };
 
   const resolvePage = options.getPage ?? session.view?.getPage;
@@ -664,6 +672,7 @@ export function createDocxTools(
         return errorResult('"from" must be a block id.');
       }
       const model = visibleModel();
+      if ("content" in model) return model;
       let result;
       let layout: DocxPageLayout | undefined;
       try {
@@ -726,7 +735,9 @@ export function createDocxTools(
       if (!isRecord(args) || typeof args.query !== "string" || !args.query) {
         return errorResult('"query" must be the text to look for.');
       }
-      const result = findInDocx(visibleModel(), args.query, {
+      const model = visibleModel();
+      if ("content" in model) return model;
+      const result = findInDocx(model, args.query, {
         caseSensitive: args.caseSensitive === true,
       });
       if (result.total === 0) {
@@ -781,6 +792,7 @@ export function createDocxTools(
       }
       if (added.results.length > 0) {
         proposal = open;
+        previewRevision = session.getRevision();
         options.onProposal?.(open);
       }
       return editReport(
@@ -836,6 +848,7 @@ export function createDocxTools(
       if (!isRecord(args) || (args.edge !== "top" && args.edge !== "end")) return errorResult("Supply a page and an edge of top or end.");
       if ((args.text !== undefined) === (args.paragraphs !== undefined)) return errorResult("Supply either text or paragraphs.");
       const model = visibleModel();
+      if ("content" in model) return model;
       try {
         const layout = getPage(args.page, model);
         const observed = observedPages.get(args.page as number);

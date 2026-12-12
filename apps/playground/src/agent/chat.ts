@@ -350,10 +350,10 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     );
   };
 
-  const pending = new Map<DocxProposal, () => void>();
+  const pending = new Map<DocxProposal, { messageId: string; unsubscribe(): void }>();
   let decisions: string[] = [];
   const clearProposals = () => {
-    for (const [proposal, unsubscribe] of pending) {
+    for (const [proposal, { unsubscribe }] of pending) {
       unsubscribe();
       proposal.discard();
     }
@@ -362,6 +362,11 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
   };
 
   const watchProposal = (proposal: DocxProposal, messageId: string) => {
+    const previous = pending.get(proposal);
+    if (previous) {
+      previous.unsubscribe();
+      replace(previous.messageId, message => ({ ...message, proposal: undefined }));
+    }
     const unsubscribe = proposal.subscribe(() => {
       const { status, edits, acceptedIndices } = proposal.getSnapshot();
       if (status === "open") return;
@@ -377,7 +382,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       replace(messageId, current => ({ ...current, proposal: undefined, proposalDecision: label }));
       publish();
     });
-    pending.set(proposal, unsubscribe);
+    pending.set(proposal, { messageId, unsubscribe });
   };
 
   const applyEvent = (
@@ -578,12 +583,14 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       const mine = generation;
       const controller = new AbortController();
 
+      let updatedProposal: DocxProposal | undefined;
       const kit = createDocxAgent(store, {
         turnId,
         readOnly: turn.readOnly,
         streaming: turn.streamEdits,
         trackChanges: turn.trackChanges,
         edits: turn.proposeEdits ? "propose" : "apply",
+        onProposal: proposal => { updatedProposal = proposal; },
         signal: controller.signal,
         onStreamText: addition => { for (const listener of streamListeners) listener(addition); },
       });
@@ -651,7 +658,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         if (running?.controller === controller) {
           running = undefined;
         }
-        const proposal = kit.getProposal();
+        const proposal = updatedProposal?.status === "open" ? updatedProposal : undefined;
         if (mine !== generation) {
           proposal?.discard();
           return;

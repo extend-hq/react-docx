@@ -181,19 +181,36 @@ describe("backend agent extension", () => {
     expect(document.undo()).toBe(false);
   });
 
-  it("asks for a fresh review when the paragraph being rewritten has changed", async () => {
+  it("requires a fresh review by default even after a follow-up reads or tries to edit", async () => {
     const document = await open();
     const block = document.getModel().nodes[0]!.blockId!;
     const agent = createDocxAgent(document, { edits: "propose" });
     await agent.callTool("docx_edit", { ops: [{ op: "setText", block, text: "Suggested" }] });
     const proposal = agent.getProposal()!;
     await createDocxAgent(document).callTool("docx_edit", { ops: [{ op: "setText", block, text: "Newer wording" }] });
-    expect(proposal.accept({ matchReview: true }).ok).toBe(false);
+    const followUp = createDocxAgent(document, { edits: "propose" });
+    expect((await followUp.callTool("docx_read", {})).isError).toBe(true);
+    expect((await followUp.callTool("docx_find", { query: "Suggested" })).isError).toBe(true);
+    expect((await followUp.callTool("docx_edit", {
+      ops: [{ op: "setText", block, text: "Another suggestion" }],
+    })).isError).toBe(true);
+    expect(proposal.getSnapshot().edits[0]?.before).toBe("Original");
+    expect(proposal.accept().ok).toBe(false);
     expect(bodyTexts(document.getModel())).toEqual(["Newer wording"]);
     expect(proposal.getSnapshot()).toMatchObject({ status: "open", edits: [{ before: "Newer wording", after: "Suggested" }] });
-    expect(proposal.accept({ matchReview: true }).ok).toBe(true);
+    expect(proposal.accept().ok).toBe(true);
     expect(document.undo()).toBe(true);
     expect(bodyTexts(document.getModel())).toEqual(["Newer wording"]);
+  });
+
+  it("allows explicit replay against changed text", async () => {
+    const document = await open();
+    const agent = createDocxAgent(document, { edits: "propose" });
+    const rewrite = (text: string) => ({ ops: [{ op: "setText", block: "body/0", text }] });
+    await agent.callTool("docx_edit", rewrite("Suggested"));
+    await createDocxAgent(document).callTool("docx_edit", rewrite("Changed"));
+    expect(agent.getProposal()!.accept({ matchReview: false }).ok).toBe(true);
+    expect(bodyTexts(document.getModel())).toEqual(["Suggested"]);
   });
 
   it("keeps dependent edits pending when their prerequisite is unchecked", async () => {
@@ -207,7 +224,7 @@ describe("backend agent extension", () => {
     const proposal = agent.getProposal()!;
     proposal.setSelected(0, false);
     expect(proposal.getSnapshot().edits.map(item => item.before)).toEqual(["Original", "Intermediate"]);
-    expect(proposal.accept({ only: proposal.getSnapshot().selected, matchReview: true }).ok).toBe(false);
+    expect(proposal.accept({ only: proposal.getSnapshot().selected }).ok).toBe(false);
     expect(document.canUndo()).toBe(false);
     proposal.setSelected(0, true);
     expect(proposal.accept({ only: proposal.getSnapshot().selected, matchReview: true }).ok).toBe(true);

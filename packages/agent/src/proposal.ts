@@ -32,7 +32,7 @@ export type DocxProposalResult =
 
 export interface DocxProposalAcceptOptions extends DocxApplyOptions {
   only?: readonly number[];
-  /** Verify the reviewed text and formatting when applying a selection or rebasing. */
+  /** Defaults to true. Set false only to replay edits without checking the reviewed content. */
   matchReview?: boolean;
 }
 
@@ -305,7 +305,7 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
   };
 
   /** Replays the proposal onto the session's document if that has moved on. */
-  const rebase = (): DocxProposalResult => {
+  const rebase = (updateReview = false): DocxProposalResult => {
     const live = session.getModel();
     const edits: DocxProposalEdit[] = [];
     const outcome = applyDocxOpsWithSteps(live, ops, options, (op, before) =>
@@ -319,6 +319,20 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
           message: `The document was changed after these edits were proposed, and they no longer fit it. ${outcome.error.message}`,
         },
       };
+    }
+    // A background read or follow-up must never replace the user's review baseline.
+    if (!updateReview) {
+      const mismatch = edits.findIndex((edit, i) => !matchesReview(edit, snapshot.edits[i]!));
+      if (mismatch >= 0) {
+        return {
+          ok: false,
+          error: {
+            index: mismatch,
+            code: "invalid_op",
+            message: "The document changed. Review or discard the pending edits before continuing.",
+          },
+        };
+      }
     }
     baseRevision = session.getRevision();
     preview = outcome.model;
@@ -421,7 +435,7 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
       if (status !== "open") {
         return { ok: false, revision: session.getRevision(), error: closed() };
       }
-      const { only, matchReview, ...rest } = applyOptions;
+      const { only, matchReview = true, ...rest } = applyOptions;
       const included = only && new Set(only);
       const selected = ops
         .map((_, i) => i)
@@ -444,7 +458,7 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
           (item, i) => !matchesReview(item, snapshot.edits[selected[i]!]!)
         );
         if (mismatch >= 0) {
-          const rebased = baseRevision !== revision && rebase().ok;
+          const rebased = baseRevision !== revision && rebase(true).ok;
           return {
             ok: false,
             revision,

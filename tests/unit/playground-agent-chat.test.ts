@@ -203,6 +203,40 @@ describe("playground agent chat", () => {
     expect(createConversation).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps one review across follow-ups and moves it only when edits are added", async () => {
+    const { chat, respond, store, replies } = await open();
+    const mode = { ...APPLY, proposeEdits: true };
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", {
+        ops: [{ op: "insertParagraphs", paragraphs: [{ text: "Pending" }] }],
+      });
+    });
+    await chat.send("Add", CONFIG, mode);
+    const proposal = replies()[0]!.proposal!;
+    const block = idAt(proposal.preview, 2);
+    proposal.setSelected(0, false);
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "read", "docx_read", {});
+    });
+    await chat.send("Read", CONFIG, mode);
+    expect(replies().map(m => m.proposal)).toEqual([proposal, undefined]);
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", {
+        ops: [{ op: "replaceText", block, find: "Pending", replace: "Revised" }],
+      });
+    });
+    await chat.send("Revise", CONFIG, mode);
+    expect(replies().map(m => m.proposal)).toEqual([undefined, undefined, proposal]);
+    expect(bodyTexts(proposal.preview)).toEqual(["Alpha", "Bravo", "Revised"]);
+    expect(proposal.getSnapshot().selected).toEqual([1]);
+    proposal.discard();
+    expect(replies().map(m => m.proposalDecision)).toEqual([undefined, undefined, "Rejected 2 edits"]);
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Bravo"]);
+    expect(store.canUndo()).toBe(false);
+    await chat.send("Continue", CONFIG, mode);
+    expect(respond.mock.calls[3]![0].context?.match(/Rejected 2 edits/g)).toHaveLength(1);
+  });
+
   it.each(["reset", "load", "dispose"])("invalidates a pending proposal on %s", async action => {
     const { chat, respond, store, replies } = await open();
     respond.mockImplementationOnce(async turn => {

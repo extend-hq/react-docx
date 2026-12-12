@@ -97,31 +97,28 @@ It also re-exports lower-level document/model/layout/serializer APIs, so you can
 
 ## Agent tools and streaming
 
-Use `@extend-ai/react-docx/agent` on the backend to open DOCX bytes, run document tools from your own model harness, and export the result. It works independently of React and provider SDKs. Open one document per editing session and create one agent per model turn.
+Use `@extend-ai/react-docx/agent` with your own tool-calling harness. It runs independently of React and provider SDKs. Open the document once per editing session. For a live editor, use `getDocxEditorStore(editor)` from the main package in place of `openDocxAgentDocument(bytes)`.
 
 ```ts
 import { createDocxAgent, openDocxAgentDocument } from "@extend-ai/react-docx/agent";
 
-const document = await openDocxAgentDocument(bytes);
-const agent = createDocxAgent(document, { streaming: true, signal });
+const store = await openDocxAgentDocument(bytes);
 
-try {
+async function turn(prompt: string) {
+  const agent = createDocxAgent(store, { edits: "propose" });
   await runTurn({
+    prompt,
     instructions: agent.instructions,
     tools: agent.listTools().tools,
-    onToolStart: (id, name) => agent.stream?.handle({ type: "tool-start", id, name }),
-    onToolInputDelta: (id, delta) => agent.stream?.handle({ type: "tool-input-delta", id, delta }),
-    onToolAbandoned: (id) => agent.stream?.handle({ type: "tool-abandoned", id }),
     execute: (id, name, input) => agent.callTool(name, input, id),
   });
-} finally {
-  agent.stream?.settle();
+  return agent.getProposal();
 }
-
-const editedBytes = await document.getDocxBytes();
 ```
 
-`runTurn` represents your harness. Pass its original tool-call ID through every callback and await execution of the complete parsed arguments. The tool list uses JSON Schema. Each result has text `content`, optional `structuredContent`, and an `isError` flag for failures. Harnesses that accept executable tools can take `agent.tools` directly.
+`runTurn` represents your harness. Pass the model the instructions and JSON Schema tools, then forward each completed call with its original ID and parsed arguments. Results include text `content`, optional `structuredContent`, and `isError` for failures. Harnesses that accept executable tools can use `agent.tools` directly.
+
+Create a fresh agent each turn on the same store. Choose `edits: "propose"` for human review, `"apply"` for immediate changes (the default), or `"off"` for read-only access. Call `await store.getDocxBytes()` to export, including any pending suggestions as Word revisions.
 
 ### Editing operations
 
@@ -169,17 +166,41 @@ Use `docx_insert_at_page({ page: 2, edge: "top", text: "Note: " })` to insert in
 
 A headless host can pass `getPage(page, model)` to `createDocxAgent`. Return `{ totalPages, ranges: [{ block, start, end }] }` in body reading order from the layout shown to the user. Page-aware tools use this resolver independently of the model harness.
 
-`streaming: true` writes new paragraphs, quoted replacements (`replaceText`), and paragraph rewrites (`setText`) progressively into the document. Forward argument deltas to start showing words during generation. If your harness supplies only complete calls, just call `agent.callTool`. The same option paces the available words into the document once the call arrives. Omit `streaming` for immediate backend execution, or call `agent.stream.flush()` to show all currently available text at once.
+For direct edits with tracking off, `streaming: true` writes new paragraphs, quoted replacements (`replaceText`), and paragraph rewrites (`setText`) progressively into the document. Forward argument deltas to start showing words during generation. If your harness supplies only complete calls, just call `agent.callTool`. The same option paces the available words into the document once the call arrives. Omit `streaming` for immediate backend execution, or call `agent.stream.flush()` to show all currently available text at once.
+
+To stream a turn, forward the same tool-call ID through each callback and settle the stream on exit.
+
+```ts
+const agent = createDocxAgent(store, { streaming: true, signal });
+
+try {
+  await runTurn({
+    prompt,
+    instructions: agent.instructions,
+    tools: agent.listTools().tools,
+    onToolStart: (id, name) => agent.stream?.handle({ type: "tool-start", id, name }),
+    onToolInputDelta: (id, delta) => agent.stream?.handle({ type: "tool-input-delta", id, delta }),
+    onToolAbandoned: (id) => agent.stream?.handle({ type: "tool-abandoned", id }),
+    execute: (id, name, input) => agent.callTool(name, input, id),
+  });
+} finally {
+  agent.stream?.settle();
+}
+```
 
 Use `onStreamText` for transient visual feedback. Each callback identifies the block, the starting UTF-16 offset and the new text. Completion preserves inserted block IDs and groups consecutive edits from the turn into one undo step. Aborting the signal or settling a disconnected turn rolls back unfinished previews.
 
-To use the same tools with a live viewer, pass `getDocxEditorStore(editor)` from the main entry point to `createDocxAgent`. Its `getContext()` provides the current selection and visible blocks. Set `edits: "propose"` to review edits through `getProposal()`, or `edits: "off"` for a read-only tool list.
+With a live editor, `agent.getContext()` provides the current selection and visible blocks.
 
 ### Reviewing proposed edits
 
-Create the agent with `edits: "propose"` and pass its `onProposal` callback a React state setter. Render `DocxProposalReview` from `@extend-ai/react-docx` once the turn finishes. Its default controls show the proposed changes and let the user accept all, accept a selection, or reject all. Accepting a selection applies it in one undo step and discards the unchecked edits.
+Each proposal turn reads and edits the pending wording. `agent.getProposal()` returns the same open review while the store, author metadata, comment author, allowed operations and loss policy match. A follow-up can revise an earlier suggestion. Word receives the changes from the original to the final wording. Accepting the review takes one undo step. Accepting or discarding closes it.
 
-Use `renderReview` to provide your own design-system components. The callback receives the edit descriptions, before and after values, selection, status, errors, and decision handlers. For example, an app that reviews a turn as a whole can render:
+Use `proposal.accept()` to apply all edits, `proposal.accept({ only: indices })` to apply a selection and discard the rest, or `proposal.discard()` to reject everything. Check the return value of `accept()`. If reviewed content changed or a selection depends on an omitted edit, it returns `ok: false` and leaves the review open. Show the error and current `proposal.getSnapshot()` for another decision. Only set `matchReview: false` if you intend to replay edits without that check.
+
+In React, pass a state setter to `onProposal` and render `DocxProposalReview` from `@extend-ai/react-docx` once the turn finishes. Its default controls let the user accept all, accept a selection, or reject all.
+
+Use `renderReview` to provide your own design-system components. The callback receives the edit descriptions, before and after values, selection, status, errors, and decision handlers. An app can review all pending edits together.
 
 ```tsx
 <DocxProposalReview
@@ -200,7 +221,7 @@ Use `renderReview` to provide your own design-system components. The callback re
 />
 ```
 
-Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can read `proposal.getSnapshot()`, subscribe to changes with `proposal.subscribe(listener)`, and use `proposal.accept({ only: indices, matchReview: true })` or `proposal.discard()`. The viewer shows open proposals as inline redlines. Downloading with a proposal open saves pending edits as native Word revisions. Comments are saved as Word comments and can be managed separately from tracked changes. The checkboxes control which edits **Accept selected** applies. Accepting finalizes the selected edits, and rejecting removes the proposal from the document and future downloads.
+Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. The viewer shows open proposals as inline redlines. The checkboxes control which edits **Accept selected** applies. Downloads include all pending changes until the review closes. Comments are saved as Word comments and can be managed separately from tracked changes.
 
 Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
 

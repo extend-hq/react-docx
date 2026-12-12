@@ -1,9 +1,10 @@
 import { initWasm } from "@extend-ai/react-docx-wasm";
 import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type LiveEdits } from "./live-edit";
+import type { DocxProposal } from "./proposal";
 import { createDocxSession, type DocxSessionOptions } from "./session";
 import type { DocxDocumentStore } from "./store";
 import { callAgentTool, errorResult, listAgentTools, type AgentToolCallContext, type AgentToolResult } from "./tool";
-import { createDocxTools, type DocxTools, type DocxToolsOptions } from "./tools";
+import { createTurnTools, type DocxTools, type DocxToolsOptions } from "./tools";
 
 export interface DocxAgentOptions extends DocxSessionOptions, DocxToolsOptions {
   /** Consecutive edits in this turn share one undo step. */
@@ -26,19 +27,58 @@ export interface DocxAgent extends DocxTools {
 
 let nextTurn = 0;
 
-/** Creates document tools and optional live previews for a single model turn. */
+// Reuse the review across turns, never the turn's tool IDs, signal or callbacks.
+const reviews = new WeakMap<DocxDocumentStore, Map<string, DocxProposal>>();
+
+function reviewKey(options: DocxAgentOptions): string {
+  const stamp = typeof options.trackChanges === "object" ? options.trackChanges : undefined;
+  const author = stamp?.author ?? "Assistant";
+  return JSON.stringify([
+    author,
+    stamp?.date,
+    options.commentAuthor ?? author,
+    options.allowLoss === "all" ? "all" : [...(options.allowLoss ?? [])].sort(),
+    options.operations && [...options.operations].sort(),
+  ]);
+}
+
+function rememberReview(store: DocxDocumentStore, key: string, proposal: DocxProposal) {
+  let open = reviews.get(store);
+  if (!open) {
+    open = new Map();
+    reviews.set(store, open);
+  }
+  if (open.get(key) === proposal) return;
+  open.set(key, proposal);
+  const unsubscribe = proposal.subscribe(() => {
+    if (proposal.status === "open") return;
+    unsubscribe();
+    if (open.get(key) === proposal) open.delete(key);
+  });
+}
+
+/**
+ * Creates tools for one model turn. Proposal turns on the same store with
+ * matching authors and edit permissions continue the open review.
+ */
 export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOptions = {}): DocxAgent {
   const turnId = options.turnId ?? globalThis.crypto?.randomUUID?.() ?? `turn-${Date.now()}-${++nextTurn}`;
-  const session = createDocxSession(store, options.edits === "propose" ? { ...options, trackChanges: false } : options);
   const edits = options.readOnly ? "off" : options.edits ?? "apply";
+  const session = createDocxSession(store, {
+    readOnly: options.readOnly,
+    allowLoss: options.allowLoss,
+    trackChanges: edits === "propose" ? false : options.trackChanges,
+  });
   const commentAuthor = options.commentAuthor ?? (typeof options.trackChanges === "object" ? options.trackChanges.author : undefined);
-  const kit = createDocxTools(session, {
+  const key = edits === "propose" ? reviewKey(options) : undefined;
+  const kit = createTurnTools(session, {
     ...options, edits, commentAuthor,
     onProposal(proposal) {
+      if (key !== undefined) rememberReview(store, key, proposal);
       store.agentRevisions?.stage(proposal, typeof options.trackChanges === "object" ? options.trackChanges : undefined, { allowLoss: options.allowLoss });
       options.onProposal?.(proposal);
     },
-  });
+  }, key === undefined ? undefined : reviews.get(store)?.get(key));
   const live = options.streaming && edits === "apply" && !options.trackChanges
     ? createLiveEdits({ store, session, operations: options.operations, commentAuthor, tools: kit.tools, onText: options.onStreamText })
     : undefined;

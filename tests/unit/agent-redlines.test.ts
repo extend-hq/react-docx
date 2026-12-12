@@ -19,6 +19,59 @@ async function documentXml(bytes: ArrayBuffer) {
 }
 
 describe("native agent revisions", () => {
+  it("continues a pending replacement across turns and exports only the final wording", async () => {
+    const doc = await open(p("Meet on Tuesday") + p("Notes"));
+    const start = () => createDocxAgent(doc, { edits: "propose", trackChanges: { author: "Team" } });
+    const replace = (find: string, replace: string) => ({
+      ops: [{ op: "replaceText", block: "body/0", find, replace }],
+    });
+    const first = start();
+    await first.callTool("docx_edit", replace("Tuesday", "Thursday"), "edit");
+    const proposal = first.getProposal()!;
+    await createDocxAgent(doc).callTool("docx_edit", {
+      ops: [{ op: "setText", block: "body/1", text: "Updated notes" }],
+    });
+    const second = start();
+    expect(second.getProposal()).toBe(proposal);
+    const read = (await second.callTool("docx_read", {})).content[0]!.text;
+    expect(read).toContain("Meet on Thursday");
+    expect(read).toContain("Updated notes");
+    expect((await second.callTool("docx_find", { query: "Thursday" })).structuredContent?.total).toBe(1);
+    const result = await second.callTool("docx_edit", replace("Thursday", "Friday"), "edit");
+    expect(result.isError).not.toBe(true);
+    expect(bodyTexts(doc.getModel())).toEqual(["Meet on Tuesday", "Updated notes"]);
+    const xml = await documentXml(await doc.getDocxBytes());
+    expect(xml).toContain('w:author="Team"');
+    expect(xml).toContain("Tuesday</w:delText>");
+    expect(xml).toContain("Friday</w:t>");
+    expect(xml).not.toContain("Thursday");
+    expect(proposal.accept().ok).toBe(true);
+    expect(bodyTexts(doc.getModel())).toEqual(["Meet on Friday", "Updated notes"]);
+    expect(start().getProposal()).toBeUndefined();
+    expect(doc.undo()).toBe(true);
+    expect(bodyTexts(doc.getModel())).toEqual(["Meet on Tuesday", "Updated notes"]);
+  });
+
+  it("keeps another author's or differently authorized turn out of an open review", async () => {
+    const doc = await open(p("Original"));
+    const first = createDocxAgent(doc, { edits: "propose", trackChanges: { author: "A" } });
+    await first.callTool("docx_edit", {
+      ops: [{ op: "setText", block: "body/0", text: "Pending" }],
+    });
+    for (const other of [
+      createDocxAgent(doc, { edits: "propose", trackChanges: { author: "B" } }),
+      createDocxAgent(doc, { edits: "propose", trackChanges: { author: "A" }, operations: ["formatText"] }),
+      createDocxAgent(doc, { edits: "propose", trackChanges: { author: "A" }, allowLoss: "all" }),
+      createDocxAgent(doc, { edits: "propose", trackChanges: { author: "A" }, readOnly: true }),
+      createDocxAgent(doc),
+    ]) {
+      expect(other.getProposal()).toBeUndefined();
+      expect((await other.callTool("docx_read", {})).content[0]!.text).toContain("Original");
+    }
+    first.getProposal()!.discard();
+    expect(createDocxAgent(doc, { edits: "propose", trackChanges: { author: "A" } }).getProposal()).toBeUndefined();
+  });
+
   it.each(["propose", "apply"] as const)(
     "exports %s text edits with their author and original run formatting",
     async (edits) => {
