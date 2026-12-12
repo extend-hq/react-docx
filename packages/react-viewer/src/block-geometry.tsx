@@ -193,6 +193,40 @@ function pageMetrics(surface: HTMLElement, wrapper: HTMLElement, cache: Geometry
   return cache.pages.get(surface);
 }
 
+/** Maps paragraph offsets to painted text nodes without measuring or changing the DOM.
+ * Recreate the resolver when the paragraph is rendered again.
+ */
+export function createDocxTextRangeResolver(element: HTMLElement): (start: number, end: number, expectedText?: string) => Range[] {
+  const index = textRangeIndex(element, createGeometryCache());
+  return (start, end, expectedText) => {
+    const ranges = [];
+    for (const { range, matches } of textRanges(index, start, end, expectedText)) {
+      if (matches) ranges.push(range);
+    }
+    return ranges;
+  };
+}
+
+function* textRanges({ entries, prefixEnds }: TextRangeIndex, start: number, end: number, expectedText?: string) {
+  let low = 0, high = entries.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (prefixEnds[middle] <= start) low = middle + 1;
+    else high = middle;
+  }
+  for (let index = low; index < entries.length && entries[index].start < end; index++) {
+    const { node, start: nodeStart, end: nodeEnd } = entries[index];
+    const from = Math.max(start, nodeStart), to = Math.min(end, nodeEnd);
+    if (to <= from) continue;
+    const range = document.createRange();
+    range.setStart(node, from - nodeStart);
+    range.setEnd(node, to - nodeStart);
+    const matches = expectedText === undefined ||
+      node.data.slice(from - nodeStart, to - nodeStart) === expectedText.slice(from - start, to - start);
+    yield { range, node, matches };
+  }
+}
+
 function rangeBoxes(
   element: HTMLElement,
   surface: HTMLElement,
@@ -209,26 +243,13 @@ function rangeBoxes(
   const boxes: BlockBoundingBox[] = [];
   let mismatch = false;
   const start = ref.start!, end = ref.end!;
-  const { entries, prefixEnds } = textRangeIndex(element, cache);
-  let low = 0, high = entries.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (prefixEnds[middle] <= start) low = middle + 1;
-    else high = middle;
-  }
-  for (let index = low; index < entries.length && entries[index].start < end; index++) {
-    const { node, start: nodeStart, end: nodeEnd } = entries[index];
-    const from = Math.max(start, nodeStart), to = Math.min(end, nodeEnd);
-    if (to <= from) continue;
-    if (expectedText !== undefined && node.data.slice(from - nodeStart, to - nodeStart) !== expectedText.slice(from - start, to - start)) {
+  for (const { range, node, matches } of textRanges(textRangeIndex(element, cache), start, end, expectedText)) {
+    if (!matches) {
       mismatch = true;
       continue;
     }
     const clip = cachedVisibleBox(node.parentElement!, surface, cache);
     if (!clip) continue;
-    const range = document.createRange();
-    range.setStart(node, from - nodeStart);
-    range.setEnd(node, to - nodeStart);
     for (const rect of range.getClientRects()) {
       const box = intersect(rect, clip);
       if (box.right > box.left && box.bottom > box.top) boxes.push(box);

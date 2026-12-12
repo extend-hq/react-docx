@@ -22,6 +22,12 @@ export interface TransactionalEditorState<
   activeTextRange?: TextRange;
   pendingRunStyle?: PendingStyle;
   history: EditorHistory<Model, Selection, TextRange>;
+  /**
+   * The group key of the most recent model change, while that change is still
+   * the newest undo step. A commit carrying the same key joins that step
+   * instead of adding one.
+   */
+  historyGroup?: string;
 }
 
 export interface TransactionalEditorStatePatch<
@@ -51,6 +57,12 @@ export type TransactionalEditorStateAction<
         PendingStyle
       >;
       pushHistory?: boolean;
+      /**
+       * Commits that change the model and share a key collapse into one undo
+       * step, for as long as nothing else changes the model in between. Only
+       * meaningful on commits that push history.
+       */
+      historyGroup?: string;
     }
   | { type: "undo" }
   | { type: "redo" }
@@ -79,6 +91,13 @@ export interface TransactionalEditorStateAdapter<
     selection: Selection;
     activeTextRange?: TextRange;
   };
+  /**
+   * Whether two models hold the same document. Used to tell when a group of
+   * commits has come back to where it began, so that it leaves no undo step
+   * behind. May say no for documents that are in fact alike, never the other
+   * way round. Left out, a group always leaves its step.
+   */
+  sameDocument?: (a: Model, b: Model) => boolean;
 }
 
 function owns(object: object, key: PropertyKey): boolean {
@@ -147,6 +166,7 @@ export function createTransactionalEditorStateReducer<
       return {
         ...state,
         history: action.history,
+        historyGroup: undefined,
       };
     }
 
@@ -225,8 +245,28 @@ export function createTransactionalEditorStateReducer<
       return state;
     }
 
+    // A commit joins the newest undo step when it carries that step's group
+    // key: the snapshot to return to is already on the stack.
+    const joinsHistoryGroup =
+      modelChanged &&
+      action.pushHistory !== false &&
+      action.historyGroup !== undefined &&
+      action.historyGroup === state.historyGroup &&
+      state.history.past.length > 0;
+    // A group that has come back to where it began has nothing to undo, as
+    // when something written into the document a piece at a time is taken
+    // out again. Its step would be a keypress that does nothing.
+    const endsHistoryGroupWhereItBegan =
+      joinsHistoryGroup &&
+      adapter.sameDocument?.(state.history.past.at(-1)!.model, nextModel) ===
+        true;
     const history = modelChanged
-      ? action.pushHistory !== false
+      ? endsHistoryGroupWhereItBegan
+        ? {
+            past: state.history.past.slice(0, -1),
+            future: [],
+          }
+        : action.pushHistory !== false && !joinsHistoryGroup
         ? {
             past: [
               ...state.history.past.slice(-(EDITOR_HISTORY_LIMIT - 1)),
@@ -250,6 +290,13 @@ export function createTransactionalEditorStateReducer<
         ? nextPendingStyle
         : state.pendingRunStyle,
       history,
+      // Any model change by anything else closes the group, including typing
+      // that is coalesced into the step before it.
+      historyGroup: modelChanged
+        ? action.pushHistory !== false && !endsHistoryGroupWhereItBegan
+          ? action.historyGroup
+          : undefined
+        : state.historyGroup,
     };
   };
 }

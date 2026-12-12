@@ -32,7 +32,7 @@ export function DocumentViewer() {
 
 Use `mode="edit"` for editing and `editor.exportDocx()` for export. For a parsed document, use `useDocxEditor({ document })`. Vanilla apps use `createDocxViewer` from `@extend-ai/react-docx/vanilla` and call `destroy()` on teardown.
 
-[Full API and hooks](packages/react-viewer/README.md) · [Vanilla API](packages/react-viewer/README.md#vanilla-javascript) · [Thumbnails](packages/react-viewer/README.md#thumbnail-only-rendering)
+[Full API and hooks](packages/react-viewer/README.md) · [Agent tools and streaming](packages/react-viewer/README.md#agent-tools-and-streaming) · [Vanilla API](packages/react-viewer/README.md#vanilla-javascript) · [Thumbnails](packages/react-viewer/README.md#thumbnail-only-rendering)
 
 ## Integration notes
 

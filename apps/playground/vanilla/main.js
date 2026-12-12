@@ -179,7 +179,7 @@ function render(controller) {
   const loading = controller.isLoading || controller.isImporting;
   byId("status-spinner").hidden = !loading;
   byId("status-text").textContent = controller.error ? "Could not open document" : loading ? "Opening…" : controller.status || "Ready";
-  byId("open-icon").innerHTML = loading ? '<span class="spinner" style="width:16px;height:16px"></span>' : icon("folder-open");
+  byId("open-icon").replaceChildren(loading ? icon("loading", "spinner") : icon("folder-open"));
   byId("open-label").textContent = loading ? "Opening…" : "Open";
   byId("open-file").disabled = loading;
   byId("export").disabled = !ready || Boolean(viewOnlyReason);

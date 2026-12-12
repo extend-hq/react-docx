@@ -52,7 +52,7 @@ body { margin: 0; min-width: 320px; background: var(--chrome); color: var(--fore
 button, input, select { font: inherit; color: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
 :where(button, a, input, select, [tabindex]):focus-visible { outline: 2px solid color-mix(in srgb, var(--ring) 70%, transparent); outline-offset: 1px; }
-svg.icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+svg.icon { width: 16px; height: 16px; flex: none; }
 [hidden] { display: none !important; }
 
 .app { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; background: var(--chrome); }
@@ -130,7 +130,7 @@ svg.icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentCol
 .status-dot { width: 6px; height: 6px; flex: none; border-radius: 999px; background: #10b981; }
 .status-dot[data-state="loading"] { background: #f59e0b; }
 .status-dot[data-state="error"] { background: #ef4444; }
-.spinner { width: 12px; height: 12px; flex: none; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 999px; animation: spin 700ms linear infinite; }
+.spinner { animation: spin 700ms linear infinite; }
 @keyframes spin { to { rotate: 360deg; } }
 .zoom { display: flex; align-items: center; gap: 4px; }
 .status-btn { width: 20px; height: 20px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 4.8px; background: transparent; color: var(--muted-foreground); cursor: pointer; }

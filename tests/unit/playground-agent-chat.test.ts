@@ -1,0 +1,282 @@
+import { describe, expect, it, vi } from "vitest";
+import { createDocxMemoryStore, type DocxDocumentStore } from "@extend-ai/react-docx-agent";
+import { createAgentChat, type ChatAssistantMessage } from "../../apps/playground/src/agent/chat";
+import { AgentHarnessError, type AgentModelConfig, type AgentTurnRequest } from "../../apps/playground/src/agent/types";
+import { getDocxEditorStore } from "../../packages/react-viewer/src/editor";
+import { bodyTexts, idAt, loadDocx, p } from "./agent-fixtures";
+import { captureEditor } from "./editor-fixtures";
+
+const CONFIG: AgentModelConfig = {
+  harness: "anthropic-sdk", provider: "anthropic", model: "test-model", apiKey: "test-key",
+};
+const APPLY = { readOnly: false, streamEdits: false };
+
+async function open() {
+  const { model } = await loadDocx(p("Alpha") + p("Bravo"));
+  const store = createDocxMemoryStore(model);
+  return { store, ...chatOver(store) };
+}
+
+function chatOver(store: DocxDocumentStore) {
+  const respond = vi.fn<(turn: AgentTurnRequest) => Promise<void>>();
+  const reset = vi.fn();
+  const createConversation = vi.fn(() => ({
+    reset,
+    async send(turn: AgentTurnRequest) {
+      await respond(turn);
+      return { stopReason: "done" as const };
+    },
+  }));
+  const chat = createAgentChat({
+    store, loadHarness: async () => ({ createConversation }), describe: config => config.model,
+  });
+  const replies = () => chat.getState().messages.filter(
+    (message): message is ChatAssistantMessage => message.role === "assistant"
+  );
+  return { chat, respond, createConversation, reset, replies };
+}
+
+async function call(turn: AgentTurnRequest, id: string, name: string, input: unknown) {
+  const tool = turn.tools.find(tool => tool.name === name)!;
+  turn.onEvent({ type: "tool-start", id, name });
+  turn.onEvent({ type: "tool-input-delta", id, delta: JSON.stringify(input) });
+  turn.onEvent({ type: "tool-input", id, input });
+  const result = await tool.execute(input, { turnId: turn.turnId, toolCallId: id });
+  turn.onEvent({ type: "tool-result", id, result });
+  return result;
+}
+
+describe("playground agent chat", () => {
+  it("assembles streamed events, usage and document changes into one reply", async () => {
+    const { store, chat, respond, replies } = await open();
+    const block = idAt(store.getModel(), 1);
+    const input = { ops: [{ op: "setText", block, text: "Edited" }] };
+    respond.mockImplementationOnce(async turn => {
+      for (const delta of ["Checking", " now"]) turn.onEvent({ type: "reasoning", delta });
+      for (const delta of ["Let me ", "look."]) turn.onEvent({ type: "text", delta });
+      await call(turn, "read", "docx_read", {});
+      await call(turn, "edit", "docx_edit", input);
+      turn.onEvent({ type: "text", delta: "Done." });
+      turn.onEvent({ type: "usage", inputTokens: 1200, outputTokens: 34 });
+    });
+    await chat.send("  Fix Bravo  ", CONFIG, APPLY);
+    const turn = respond.mock.calls[0]![0];
+    expect(turn).toMatchObject({ prompt: "Fix Bravo", config: CONFIG, system: expect.stringContaining("docx_edit") });
+    expect(chat.getState().messages[0]).toMatchObject({ role: "user", text: "Fix Bravo" });
+    expect(replies()).toMatchObject([{
+      turnId: turn.turnId, model: CONFIG.model, status: "done", stopReason: "done",
+      parts: [
+        { type: "reasoning", text: "Checking now", done: true },
+        { type: "text", text: "Let me look." },
+        { type: "tool", name: "docx_read", state: "done" },
+        { type: "tool", name: "docx_edit", state: "done", input },
+        { type: "text", text: "Done." },
+      ],
+      changes: [{ block, change: "changed", preview: "Edited" }],
+      usage: { inputTokens: 1200, outputTokens: 34 },
+    }]);
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Edited"]);
+  });
+
+  it("sends selection context and limits a read-only turn to read tools", async () => {
+    const { model } = await loadDocx(p("Alpha one"));
+    const block = idAt(model, 0);
+    const { chat, respond } = chatOver({
+      ...createDocxMemoryStore(model),
+      view: {
+        reveal: () => true, select: () => true,
+        getContext: () => ({
+          visibleBlocks: [block], selection: { start: { block, offset: 0 }, end: { block, offset: 5 } },
+        }),
+      },
+    });
+    expect(chat.getSelection()).toBe("Alpha");
+    await chat.send("Explain this", CONFIG, { ...APPLY, readOnly: true });
+    const turn = respond.mock.calls[0]![0];
+    expect(turn.prompt).toBe("Explain this");
+    expect(turn.context).toMatch(/^<document_context>\n[\s\S]*"Alpha"[\s\S]*\n<\/document_context>$/);
+    expect(turn.tools.map(tool => tool.name)).toEqual(["docx_read", "docx_find"]);
+    expect(turn.system).toContain("cannot change the document");
+  });
+
+  it.each([true, false])("shows pending text only with streaming enabled (%s) and rolls it back on stop", async streamEdits => {
+    const { model } = await loadDocx(p("Original"));
+    const store = getDocxEditorStore(captureEditor(model));
+    const { chat, respond, replies } = chatOver(store);
+    respond.mockImplementationOnce(async turn => {
+      const id = "pending";
+      turn.onEvent({ type: "tool-start", id, name: "docx_edit" });
+      turn.onEvent({ type: "tool-input-delta", id, delta: '{"ops":[{"op":"insertParagraphs","paragraphs":[{"text":"Added some words ' });
+      await new Promise<void>(resolve => turn.signal.addEventListener("abort", () => resolve(), { once: true }));
+      turn.onEvent({ type: "tool-abandoned", id });
+      throw turn.signal.reason;
+    });
+    const pending = chat.send("Write", CONFIG, { ...APPLY, streamEdits });
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledOnce());
+    try {
+      if (streamEdits) {
+        await vi.waitFor(() => expect(chat.getState().writing).toHaveLength(1));
+        expect(bodyTexts(store.getModel())[1]).toContain("Added");
+      } else {
+        expect(chat.getState().writing).toEqual([]);
+        expect(bodyTexts(store.getModel())).toEqual(["Original"]);
+      }
+    } finally {
+      chat.stop();
+      await pending;
+    }
+    expect(bodyTexts(store.getModel())).toEqual(["Original"]);
+    expect(store.canUndo()).toBe(false);
+    expect(chat.getState()).toMatchObject({ running: false, writing: [] });
+    expect(replies()[0]).toMatchObject({ status: "stopped", changes: [], parts: [{ state: "abandoned" }] });
+  });
+
+  it("commits streamed insertions to the editor and records them on the reply", async () => {
+    const { model } = await loadDocx(p("Original"));
+    const store = getDocxEditorStore(captureEditor(model));
+    const { chat, respond, replies } = chatOver(store);
+    const input = { ops: [{ op: "insertParagraphs", paragraphs: [{ text: "New text" }] }] };
+    respond.mockImplementationOnce(async turn => { await call(turn, "insert", "docx_edit", input); });
+    await chat.send("Insert", CONFIG, { ...APPLY, streamEdits: true });
+    expect(bodyTexts(store.getModel())).toEqual(["Original", "New text"]);
+    expect(replies()[0]!.changes).toEqual([{ block: idAt(store.getModel(), 1), change: "created", preview: "New text" }]);
+    expect(chat.getState().writing).toEqual([]);
+    expect(store.undo()).toBe(true);
+    expect(bodyTexts(store.getModel())).toEqual(["Original"]);
+    expect(store.canUndo()).toBe(false);
+  });
+
+  it("reports net changes across calls and reverts only the chosen turn", async () => {
+    const { chat, store, respond, replies } = await open();
+    const [first, second] = store.getModel().nodes.map(node => node.blockId!);
+    respond.mockImplementationOnce(async turn => {
+      const added = await call(turn, "add", "docx_edit", { ops: [
+        { op: "setText", block: first, text: "First edit" },
+        { op: "insertParagraphs", paragraphs: [{ text: "Temporary" }] },
+      ] });
+      const touched = added.structuredContent!.touched as Array<{ block: string; change: string }>;
+      await call(turn, "remove", "docx_edit", { ops: [
+        { op: "deleteBlock", block: touched.find(item => item.change === "created")!.block },
+      ] });
+    }).mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", { ops: [{ op: "setText", block: second, text: "Later edit" }] });
+    });
+    await chat.send("First", CONFIG, APPLY);
+    await chat.send("Second", CONFIG, APPLY);
+    const [earlier, later] = replies();
+    expect(earlier!.changes).toEqual([{ block: first, change: "changed", preview: "First edit" }]);
+    expect(earlier!.turnId).not.toBe(later!.turnId);
+    expect(chat.revert(earlier!.id)).toBe(true);
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Later edit"]);
+    expect(replies().map(reply => reply.reverted)).toEqual([true, false]);
+    expect(chat.revert(earlier!.id)).toBe(false);
+    expect(store.undo()).toBe(true);
+    expect(bodyTexts(store.getModel())).toEqual(["First edit", "Later edit"]);
+  });
+
+  it.each([
+    [{ model: "another-model" }, true],
+    [{ harness: "ai-sdk" }, true],
+    [{ baseURL: "http://localhost/v1" }, true],
+    [{ openaiApi: "responses" }, true],
+    [{ apiKey: "another-key" }, false],
+  ] as const)("uses the correct conversation after a settings change (%j)", async (change, restart) => {
+    const { chat, createConversation } = await open();
+    await chat.send("First", CONFIG, APPLY);
+    await chat.send("Second", { ...CONFIG, ...change }, APPLY);
+    expect(createConversation).toHaveBeenCalledTimes(restart ? 2 : 1);
+    expect(chat.getState().messages.filter(message => message.role === "note")).toHaveLength(restart ? 1 : 0);
+  });
+
+  it("recovers after a provider error and ignores empty and overlapping sends", async () => {
+    const { chat, respond, replies, createConversation } = await open();
+    respond.mockRejectedValueOnce(new AgentHarnessError("auth", "Key rejected", 401));
+    await chat.send("  ", CONFIG, APPLY);
+    const pending = chat.send("First", CONFIG, APPLY);
+    await chat.send("Too soon", CONFIG, APPLY);
+    await pending;
+    expect(chat.getState().running).toBe(false);
+    expect(replies()[0]).toMatchObject({ status: "failed", error: { kind: "auth", message: "Key rejected" } });
+    await chat.send("Retry", CONFIG, APPLY);
+    expect(replies()[1]!.status).toBe("done");
+    expect(respond.mock.calls.map(([turn]) => turn.prompt)).toEqual(["First", "Retry"]);
+    expect(createConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps one review across follow-ups and moves it only when edits are added", async () => {
+    const { chat, respond, store, replies } = await open();
+    const mode = { ...APPLY, proposeEdits: true };
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", {
+        ops: [{ op: "insertParagraphs", paragraphs: [{ text: "Pending" }] }],
+      });
+    });
+    await chat.send("Add", CONFIG, mode);
+    const proposal = replies()[0]!.proposal!;
+    const block = idAt(proposal.preview, 2);
+    proposal.setSelected(0, false);
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "read", "docx_read", {});
+    });
+    await chat.send("Read", CONFIG, mode);
+    expect(replies().map(m => m.proposal)).toEqual([proposal, undefined]);
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", {
+        ops: [{ op: "replaceText", block, find: "Pending", replace: "Revised" }],
+      });
+    });
+    await chat.send("Revise", CONFIG, mode);
+    expect(replies().map(m => m.proposal)).toEqual([undefined, undefined, proposal]);
+    expect(bodyTexts(proposal.preview)).toEqual(["Alpha", "Bravo", "Revised"]);
+    expect(proposal.getSnapshot().selected).toEqual([1]);
+    proposal.discard();
+    expect(replies().map(m => m.proposalDecision)).toEqual([undefined, undefined, "Rejected 2 edits"]);
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Bravo"]);
+    expect(store.canUndo()).toBe(false);
+    await chat.send("Continue", CONFIG, mode);
+    expect(respond.mock.calls[3]![0].context?.match(/Rejected 2 edits/g)).toHaveLength(1);
+  });
+
+  it.each(["reset", "load", "dispose"])("invalidates a pending proposal on %s", async action => {
+    const { chat, respond, store, replies } = await open();
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", { ops: [{ op: "setText", block: idAt(store.getModel(), 0), text: "Proposed" }] });
+    });
+    await chat.send("Suggest an edit", CONFIG, { ...APPLY, proposeEdits: true, streamEdits: true });
+    const proposal = replies()[0]!.proposal!;
+    expect(proposal.getSnapshot().edits[0]).toMatchObject({ before: "Alpha", after: "Proposed" });
+    expect(replies()[0]!.changes).toEqual([]);
+    expect(store.canUndo()).toBe(false);
+    if (action === "reset") chat.reset();
+    if (action === "dispose") chat.dispose();
+    if (action === "load") store.load((await loadDocx(p("Another document"))).model);
+    expect(proposal.status).toBe("discarded");
+    expect(proposal.accept().ok).toBe(false);
+  });
+
+  it.each(["reset", "load"])("handles conversation history on %s", async action => {
+    const { store, chat, respond, reset, replies, createConversation } = await open();
+    const block = idAt(store.getModel(), 0);
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", { ops: [{ op: "setText", block, text: "Edited" }] });
+    });
+    await chat.send("Edit", CONFIG, APPLY);
+    const message = replies()[0]!;
+    expect(message.changes).toHaveLength(1);
+    if (action === "reset") {
+      chat.reset();
+      expect(chat.getState()).toEqual({ messages: [], running: false, writing: [] });
+      expect(bodyTexts(store.getModel())).toEqual(["Edited", "Bravo"]);
+    } else {
+      store.load((await loadDocx(p("Another document"))).model);
+      expect(chat.getState().messages.at(-1)?.role).toBe("note");
+      expect(replies()[0]!.detached).toBe(true);
+      expect(chat.revert(message.id)).toBe(false);
+      expect(bodyTexts(store.getModel())).toEqual(["Another document"]);
+    }
+    expect(reset).toHaveBeenCalledTimes(1);
+    await chat.send("Hello", CONFIG, APPLY);
+    expect(createConversation).toHaveBeenCalledTimes(2);
+    expect(replies().at(-1)).toMatchObject({ status: "done", detached: false });
+  });
+});

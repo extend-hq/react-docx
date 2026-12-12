@@ -482,6 +482,7 @@ function cloneNumberingDefinitions(
       })),
     })),
     instances: numberingDefinitions.instances.map((instanceDefinition) => ({
+      generatedList: instanceDefinition.generatedList,
       numId: instanceDefinition.numId,
       abstractNumId: instanceDefinition.abstractNumId,
       levelStartOverrides: instanceDefinition.levelStartOverrides
@@ -505,6 +506,7 @@ export function cloneDocModel(model: DocModel): DocModel {
     nodes: model.nodes.map(cloneDocNode),
     metadata: {
       documentId: model.metadata.documentId,
+      revisionLinks: model.metadata.revisionLinks?.slice(),
       sourcePartNames: model.metadata.sourcePartNames ? { ...model.metadata.sourcePartNames } : undefined,
       sourceParts: model.metadata.sourceParts,
       warnings: [...model.metadata.warnings],

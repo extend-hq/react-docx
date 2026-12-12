@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 
 const bundledWorkspacePackages = [
   "@extend-ai/office-fonts",
+  "@extend-ai/agent-core",
+  "@extend-ai/react-docx-agent",
+  "diff",
   "@extend-ai/react-docx-doc-model",
   "@extend-ai/react-docx-editor-ops",
   "@extend-ai/react-docx-layout-core",
@@ -41,6 +44,17 @@ export default defineConfig([
     clean: true,
     shims: true,
     noExternal: bundledWorkspacePackages,
+    dts: { resolve: true },
+  },
+  {
+    entry: { agent: "src/agent.ts" },
+    format: ["esm", "cjs"],
+    sourcemap: true,
+    clean: false,
+    shims: true,
+    external: ["@extend-ai/react-docx/internal"],
+    noExternal: bundledWorkspacePackages,
+    esbuildPlugins: [sharedRuntimePlugin()],
     dts: { resolve: true },
   },
   {
@@ -95,6 +109,7 @@ export default defineConfig([
       await copyFile("../wasm/src/docx_wasm_bg.wasm", "dist/docx_wasm_bg.wasm");
       await copyFile("../wasm/src/generated/build-info.json", "dist/rust-runtime-build-info.json");
       await copyFile("src/pretext-license.txt", "dist/pretext-license.txt");
+      await copyFile("src/hugeicons-license.txt", "dist/hugeicons-license.txt");
       await copyFile(createRequire(import.meta.url).resolve("@extend-ai/office-fonts/FONT-LICENSES.txt"), "dist/Office-Font-Licenses.txt");
       await copyFile("node_modules/preact/LICENSE", "dist/preact-license.txt");
       await copyFile("node_modules/preact-render-to-string/LICENSE", "dist/preact-render-to-string-license.txt");

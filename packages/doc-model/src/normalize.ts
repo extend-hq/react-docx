@@ -1,12 +1,15 @@
+import { wasmReviewReady } from "@extend-ai/react-docx-wasm";
 import type {
   DocModel,
   DocNode,
   ImageRunNode,
   ParagraphChildNode,
+  ParagraphNode,
   TableCellContentNode
 } from "./types";
 import { invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
 import { imageDataSource, isOpenDocumentModel } from "./opendocument";
+import { extractDocumentReviewSync } from "./review";
 
 interface NormalizeContext {
   invalidated: Set<object>;
@@ -78,6 +81,38 @@ function normalizeTableCellContent(node: TableCellContentNode, context: Normaliz
   return normalizeDocNode(node, context) as TableCellContentNode;
 }
 
+function normalizeTrackedHighlights(paragraph: ParagraphNode): void {
+  const xml = paragraph.sourceXml;
+  if (!xml?.includes("<w:rPrChange") || !xml.includes("<w:highlight")) return;
+  // Prebuilt models can be normalized before the host configures or loads WASM.
+  if (!wasmReviewReady()) return;
+
+  // A nested prior color can be picked up as the current color when the new run has none.
+  // Use revision ranges so adjacent runs and the original review markup stay intact.
+  const { revisions } = extractDocumentReviewSync({
+    nodes: [paragraph],
+    metadata: { sourceParts: 0, warnings: [], headerSections: [], footerSections: [], paragraphStyles: [] },
+  });
+  const runs = paragraph.sourceRunProvenance?.runs.slice();
+  for (const { kind, scope, properties, childStart, childEnd } of revisions) {
+    if (kind !== "formatting" || scope !== "text" || !properties ||
+        childStart === undefined || childEnd === undefined) continue;
+    const prior = properties.before.find((p) => p.name === "w:highlight")?.attributes?.["w:val"];
+    if (!prior || properties.after.some((p) => p.name === "w:highlight")) continue;
+    for (let i = childStart; i < childEnd; i++) {
+      const child = paragraph.children[i];
+      if (child?.type !== "text" || child.style?.highlight !== prior) continue;
+      const style = { ...child.style, highlight: undefined };
+      paragraph.children[i] = { ...child, style };
+      const run = runs?.[i];
+      if (runs && run?.style?.highlight === prior) {
+        runs[i] = { ...run, style: { ...run.style, highlight: undefined } };
+      }
+    }
+  }
+  if (runs) paragraph.sourceRunProvenance = { runs };
+}
+
 function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
   const { invalidated } = context;
   if (node.type === "paragraph") {
@@ -92,6 +127,7 @@ function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
       ...(stateChanged ? { sourceXml: undefined, sourceTextPatch: undefined } : {}),
       children
     };
+    normalizeTrackedHighlights(normalized);
     if (stateChanged) invalidated.add(normalized);
     return normalized;
   }
