@@ -9,6 +9,7 @@ import {
   type DocxEditorController,
   DocxEditorViewer,
   getDocxEditorStore,
+  groupTrackedChanges,
   type DocxSelectedFormField,
   type DocxTableContextMenuActionId,
   type DocxTableContextMenuRenderProps,
@@ -105,6 +106,7 @@ import { agentChatFor } from "@/agent/use-agent-chat";
 import { createStreamPaint, revealTrackedInsertions } from "@/agent/stream-paint";
 import { AgentToggle } from "@/agent/agent-toggle";
 import { BlockInspector } from "@/components/block-inspector";
+import { ExportTextCopy } from "@/components/export-text-copy";
 import {
   keepSelection,
   RibbonButton,
@@ -223,6 +225,19 @@ function CountBadge({ count }: { count: number }): React.JSX.Element {
       {count}
     </span>
   );
+}
+
+function CommentCount({ store, count }: { store: ReturnType<typeof getDocxEditorStore>; count: number }) {
+  const revisions = store.agentRevisions;
+  React.useSyncExternalStore(revisions.subscribe, revisions.version, revisions.version);
+  if (revisions.pending) {
+    try {
+      count = revisions.project(store.getModel()).metadata.comments?.length ?? 0;
+    } catch {
+      // The viewer reports conflicts and continues to show the live document.
+    }
+  }
+  return count ? <CountBadge count={count} /> : null;
 }
 
 function countWordsInText(text: string): number {
@@ -599,7 +614,7 @@ const HIGHLIGHT_PREVIEW_COLOR: Record<string, string> = {
   green: "#bbf7d0",
   cyan: "#a5f3fc",
   magenta: "#f5d0fe",
-  red: "#fecaca",
+  red: "#ff0000",
   blue: "#bfdbfe",
   black: "#111827",
   white: "#ffffff",
@@ -611,7 +626,7 @@ const HIGHLIGHT_PRESET_OPTIONS = [
   { id: "green", label: "Green", color: "#bbf7d0" },
   { id: "cyan", label: "Cyan", color: "#a5f3fc" },
   { id: "magenta", label: "Magenta", color: "#f5d0fe" },
-  { id: "red", label: "Red", color: "#fecaca" },
+  { id: "red", label: "Red", color: "#ff0000" },
   { id: "blue", label: "Blue", color: "#bfdbfe" },
 ] as const;
 
@@ -1921,6 +1936,10 @@ function PlaygroundApp(): React.JSX.Element {
   });
   useDocxAgentDevHooks(editor);
   const agentStore = getDocxEditorStore(editor);
+  const trackedChangeCount = React.useMemo(
+    () => groupTrackedChanges(editor.trackedChanges).length,
+    [editor.trackedChanges]
+  );
   const [agentKeys, setAgentKeys] = React.useState<AgentKeys>({
     anthropic: "",
     openai: "",
@@ -2087,9 +2106,11 @@ function PlaygroundApp(): React.JSX.Element {
     left: number;
     href: string;
   } | null>(null);
-  const [zoomPercent, setZoomPercent] = React.useState<ViewerZoomLevel>(
-    () => pageLayout.viewportDefaults.zoomPercent
-  );
+  const [chosenZoom, setZoomPercent] = React.useState<ViewerZoomLevel>();
+  const reviewMargin = showComments || (showTrackedChanges && revisionDisplay === "balloons");
+  const zoomPercent = chosenZoom ?? (showAgent && reviewMargin
+    ? "automatic"
+    : pageLayout.viewportDefaults.zoomPercent);
   const [readOnlyRequested, setIsReadOnly] = React.useState(false);
   // OpenDocument files open view-only whatever the toggle says.
   const viewOnlyReason = editor.viewOnlyReason;
@@ -3470,8 +3491,8 @@ function PlaygroundApp(): React.JSX.Element {
           checked={showTrackedChanges}
           onCheckedChange={setShowTrackedChanges}
         >
-          {editor.trackedChanges.length > 0 ? (
-            <CountBadge count={editor.trackedChanges.length} />
+          {trackedChangeCount > 0 ? (
+            <CountBadge count={trackedChangeCount} />
           ) : null}
         </RibbonToggle>
         <Select
@@ -3507,8 +3528,11 @@ function PlaygroundApp(): React.JSX.Element {
           checked={showComments}
           onCheckedChange={setShowComments}
         >
-          {comments.length > 0 ? <CountBadge count={comments.length} /> : null}
+          <CommentCount store={agentStore} count={comments.length} />
         </RibbonToggle>
+      </RibbonGroup>
+      <RibbonGroup>
+        <ExportTextCopy store={agentStore} disabled={editor.isImporting || Boolean(viewOnlyReason)} />
       </RibbonGroup>
     </>
   );
@@ -3910,7 +3934,7 @@ function PlaygroundApp(): React.JSX.Element {
                 mode={isReadOnly ? "read-only" : "edit"}
                 showTrackedChanges={showTrackedChanges}
                 revisionDisplay={showTrackedChanges ? revisionDisplay : undefined}
-                showInsertionBalloons
+                groupParagraphMarks
                 renderTrackedChangeCard={renderTrackedChangeCard}
                 showComments={showComments}
                 renderCommentCard={renderCommentCard}

@@ -221,7 +221,8 @@ export function createDocxSession(
             return undefined;
           }
           if (options.trackChanges) {
-            const marked = revisions.record(model, outcome.model, author);
+            const applied = outcome.results.map(result => ops[result.index]!);
+            const marked = revisions.record(model, outcome.model, author, applied);
             ownTouched.set(marked, outcome.touched);
             return marked;
           }
@@ -264,7 +265,7 @@ export function createDocxSession(
       if (reasonNotEditable() !== undefined) {
         return false;
       }
-      return store.commit((model) => revertDocxBlocks(model, base, blocks), {
+      return store.commit((model) => revisions.revert?.(model, base, blocks) ?? revertDocxBlocks(model, base, blocks), {
         origin: revertOptions.origin ?? "user",
         label: revertOptions.label ?? "Discard edit",
         ...(revertOptions.group === undefined

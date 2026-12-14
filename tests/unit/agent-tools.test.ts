@@ -144,7 +144,7 @@ describe("docx_read", () => {
     const { call, tag } = await open();
     const result = await call("docx_read", null);
     const shown = result.content[0]!.text;
-    expect(shown).toContain(`[${tag}/2 locked:trackedChange] 1. Term`);
+    expect(shown).toContain(`[${tag}/2 pending-insertion] 1. Term`);
     expect(shown).toContain(`r2c2 [${tag}/4/row/1/cell/1/0 empty]`);
     expect(shown).toContain(`[${tag}/5] Line one\nline two`);
     const data = result.structuredContent!;
@@ -152,7 +152,7 @@ describe("docx_read", () => {
     expect(data.next).toBeUndefined();
     expect(data.blocks).toHaveLength(11);
     expect(data.blocks).toEqual(expect.arrayContaining([
-      { id: `${tag}/2`, type: "paragraph", text: "1. Term", locked: ["trackedChange"] },
+      { id: `${tag}/2`, type: "paragraph", text: "1. Term", pendingInsertion: true },
       { id: `${tag}/4`, type: "table", rows: 2, columns: 2 },
       { id: `${tag}/4/row/1/cell/1/0`, type: "paragraph", text: "", cell: { table: `${tag}/4`, row: 2, column: 2 } },
     ]));
@@ -264,12 +264,12 @@ describe("docx_read", () => {
     expect((await call("docx_read", { from: 3 })).isError).toBe(true);
   });
 
-  it("marks a block locked exactly when the session would refuse to edit it", async () => {
+  it("marks a pending insertion while allowing edits to surrounding text", async () => {
     const edit = { op: "setText", text: "1. Duration" };
 
     const strict = await open();
     expect(await strict.text("docx_read", {})).toContain(
-      `[${strict.tag}/2 locked:trackedChange] 1. Term`
+      `[${strict.tag}/2 pending-insertion] 1. Term`
     );
     expect(
       (await strict.call("docx_edit", { ops: [{ ...edit, block: `${strict.tag}/2` }] }))
@@ -473,7 +473,7 @@ describe("docx_edit", () => {
       })
     ).toContain("cannot be added inside table cells yet");
     expect(await refusal({ op: "bold", block: `${tag}/1` })).toContain(
-      'Unknown op "bold". Use one of replaceText, setText, insertParagraphs, deleteBlock, setParagraphStyle, formatText, insertTable, editTable, addComment, splitParagraph, joinParagraphs.'
+      'Unknown op "bold". Use one of replaceText, setText, insertParagraphs, deleteBlock, setParagraphStyle, formatText, insertTable, editTable, formatTableCells, addComment, splitParagraph, joinParagraphs.'
     );
     expect(await refusal({ op: "deleteBlock", block: `${tag}/42` })).toContain(
       "Ids come from the read and find tools"
@@ -658,7 +658,7 @@ describe("proposing edits", () => {
     expect(result.content[0]!.text).toBe(
       [
         "Proposed 2 of 3 edits. Nothing has changed yet: the user decides whether to keep them. One was refused and is not in the document:",
-        `- Edit 1: Changing ${tag}/2 would remove tracked changes from the document, so the edit was refused. Leave this block as it is, and tell the user it was not changed and why.`,
+        `- Edit 1: Changing ${tag}/2 would remove tracked changes from the document. This edit overlaps a pending insertion. Leave the original block intact and tell the user which edit needs review.`,
         "With them, these blocks would read:",
         `Would delete ${tag}/6.`,
         `Would be added after ${tag}/3:`,
@@ -767,6 +767,6 @@ describe("a whole turn, the way a harness runs it", () => {
       "docx_read",
       {}
     );
-    expect(reread.content[0]!.text).toContain("locked:trackedChange] 1. Term");
+    expect(reread.content[0]!.text).toContain("pending-insertion] 1. Term");
   });
 });

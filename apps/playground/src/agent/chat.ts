@@ -1,6 +1,7 @@
 import {
   createDocxSession,
   createDocxAgent,
+  resolveDocxInsertionConflict,
   type LiveEditWriting,
   type DocxStreamText,
   findDocxBlock,
@@ -11,6 +12,7 @@ import {
   type DocxBlockIndex,
   type DocxDocumentStore,
   type DocxProposal,
+  type DocxOpError,
 } from "@extend-ai/react-docx/agent";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import {
@@ -81,8 +83,15 @@ export interface ChatUserMessage {
   id: string;
   role: "user";
   text: string;
+  referenceName?: string;
   /** The note on the user's selection and screen that went with the message. */
   context?: string;
+}
+
+export interface ChatConflict extends Required<Pick<DocxOpError, "block" | "insertions" | "replacement">> {
+  propose: boolean;
+  decide(accept: boolean): void;
+  decision?: string;
 }
 
 export interface ChatAssistantMessage {
@@ -100,6 +109,7 @@ export interface ChatAssistantMessage {
   changes: ChatChange[];
   proposal?: DocxProposal;
   proposalDecision?: string;
+  conflicts?: ChatConflict[];
   /** The user took this turn's changes out again. */
   reverted: boolean;
   /**
@@ -121,6 +131,7 @@ export type ChatMessage = ChatUserMessage | ChatAssistantMessage | ChatNote;
 export interface AgentChatState {
   messages: readonly ChatMessage[];
   running: boolean;
+  reference?: { name: string; status: "loading" | "ready" | "failed" };
   /** Blocks being written into the document right now, per tool call. */
   writing: readonly LiveEditWriting[];
 }
@@ -143,6 +154,7 @@ export interface AgentTurnOptions {
 
 export interface AgentChat {
   getState(): AgentChatState;
+  attachReference(source?: { name: string; load(signal: AbortSignal): Promise<DocModel> }): Promise<void>;
   onStreamText(listener: (addition: DocxStreamText) => void): () => void;
   subscribe(listener: () => void): () => void;
   /** Runs one turn. Resolves when it is over, however it ended. */
@@ -302,6 +314,15 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
   let messages: ChatMessage[] = [];
   let state: AgentChatState = { messages, running: false, writing: [] };
+  let reference: AgentChatState["reference"];
+  let referenceModel: DocModel | undefined;
+  let referenceLoad: AbortController | undefined;
+  const clearReference = () => {
+    referenceLoad?.abort();
+    referenceLoad = undefined;
+    reference = undefined;
+    referenceModel = undefined;
+  };
   const streamListeners = new Set<(addition: DocxStreamText) => void>();
   const listeners = new Set<() => void>();
   /** The document as it was when each turn began, for taking the turn back. */
@@ -323,6 +344,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     }
     state = {
       messages,
+      ...(reference && { reference }),
       running: running !== undefined,
       writing: running?.getWriting() ?? [],
     };
@@ -384,6 +406,50 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     });
     pending.set(proposal, { messageId, unsubscribe });
   };
+
+  function conflictsFor(message: ChatAssistantMessage, turn: AgentTurnOptions) {
+    const conflicts: ChatConflict[] = [];
+    for (const part of message.parts) {
+      if (part.type !== "tool" || part.name !== "docx_edit") continue;
+      const refused = part.result?.structuredContent?.refused;
+      if (!Array.isArray(refused)) continue;
+      for (const error of refused as DocxOpError[]) {
+        const { block, replacement, insertions } = error;
+        if (!block || !replacement || !insertions?.length || conflicts.some(c => c.block === block)) continue;
+        const conflict: ChatConflict = {
+          block, replacement, insertions, propose: !!turn.proposeEdits,
+          decide(accept) {
+            const active = messages.find((m): m is ChatAssistantMessage => m.role === "assistant" && m.id === message.id);
+            if (!active?.conflicts?.includes(conflict) || active.detached || active.reverted || running) return;
+            let decision = "Kept the original text.";
+            if (accept) {
+              const result = resolveDocxInsertionConflict(store, conflict, {
+                edits: conflict.propose ? "propose" : "apply", trackChanges: turn.trackChanges, turnId: message.turnId,
+              });
+              if (!result) decision = "This edit no longer fits. Ask for it again.";
+              else {
+                const { proposal } = result;
+                if (proposal) watchProposal(proposal, message.id);
+                replace(message.id, current => proposal ? { ...current, proposal, proposalDecision: undefined } : {
+                  ...current,
+                  changes: mergeChanges(current.changes, [{ block, change: "changed" }], store.getModel(), bases.get(message.turnId)),
+                });
+                decision = proposal ? "Accepted the earlier change and proposed the edit." : "Accepted the earlier change and applied the edit.";
+              }
+            }
+            decisions.push(`${decision} Re-read ${block} before editing it again.`);
+            replace(message.id, current => ({
+              ...current,
+              conflicts: current.conflicts?.map(c => c === conflict ? { ...c, decision } : c),
+            }));
+            publish();
+          },
+        };
+        conflicts.push(conflict);
+      }
+    }
+    return conflicts.length ? conflicts : undefined;
+  }
 
   const applyEvent = (
     message: ChatAssistantMessage,
@@ -531,7 +597,9 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     conversation = undefined;
     bases.clear();
     clearProposals();
+    clearReference();
     if (messages.length === 0) {
+      if (state.reference) publish();
       return;
     }
     messages = [
@@ -562,6 +630,28 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
   return {
     getState: () => state,
+    async attachReference(source) {
+      clearReference();
+      if (!source) {
+        publish();
+        return;
+      }
+      const controller = new AbortController();
+      referenceLoad = controller;
+      reference = { name: source.name, status: "loading" };
+      publish();
+      try {
+        const model = await source.load(controller.signal);
+        if (controller.signal.aborted) return;
+        referenceModel = model;
+        reference = { name: source.name, status: "ready" };
+      } catch {
+        if (controller.signal.aborted) return;
+        reference = { name: source.name, status: "failed" };
+      }
+      referenceLoad = undefined;
+      publish();
+    },
     onStreamText(listener) {
       streamListeners.add(listener);
       return () => { streamListeners.delete(listener); };
@@ -575,7 +665,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
     async send(prompt, config, turn) {
       const text = prompt.trim();
-      if (!text || running) {
+      if (!text || running || (reference && !referenceModel)) {
         return;
       }
       const turnId = newId("turn");
@@ -584,8 +674,10 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       const controller = new AbortController();
 
       let updatedProposal: DocxProposal | undefined;
+      const referenceName = reference?.name;
       const kit = createDocxAgent(store, {
         turnId,
+        reference: referenceModel,
         readOnly: turn.readOnly,
         streaming: turn.streamEdits,
         trackChanges: turn.trackChanges,
@@ -594,6 +686,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         signal: controller.signal,
         onStreamText: addition => { for (const listener of streamListeners) listener(addition); },
       });
+      clearReference();
       const live = kit.stream;
       // What the user is looking at goes in front of what they typed, in a
       // tag of its own so that the model can tell the two apart.
@@ -631,6 +724,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
           id: newId("user"),
           role: "user",
           text,
+          ...(referenceName && { referenceName }),
           ...(note === undefined ? {} : { context: note }),
         },
         {
@@ -669,6 +763,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         replace(messageId, (message) => ({
           ...message,
           ...(proposal && attached ? { proposal } : {}),
+          conflicts: attached && !turn.readOnly ? conflictsFor(message, turn) : undefined,
           parts: settled(message),
           ...update(message),
         }));
@@ -685,7 +780,8 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         }
         const result = await conversation.value.send({
           config,
-          system: kit.instructions,
+          system: kit.instructions +
+            "\nFor redaction, tell the user to inspect Review → Export text copy for a separate text-only Word document after resolving proposals. Download preserves the original package.",
           prompt: text,
           ...(context === undefined ? {} : { context }),
           tools: kit.tools,
@@ -729,6 +825,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
     reset() {
       generation += 1;
+      clearReference();
       running?.controller.abort();
       running = undefined;
       conversation?.value.reset();
@@ -775,6 +872,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
     dispose() {
       generation += 1;
+      clearReference();
       running?.controller.abort();
       running = undefined;
       clearProposals();

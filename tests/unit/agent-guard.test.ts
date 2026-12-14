@@ -87,12 +87,14 @@ const PROTECTED: Protected[] = [
     paragraph: `<w:p><w:r><w:t xml:space="preserve">Revision alpha </w:t></w:r><w:ins w:id="5" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>inserted</w:t></w:r></w:ins></w:p>`,
     marker: "<w:ins ",
     kinds: ["trackedChange"],
+    kept: true,
   },
   {
     name: "a tracked deletion",
     paragraph: `<w:p><w:r><w:t xml:space="preserve">Deletion alpha </w:t></w:r><w:del w:id="6" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>removed</w:delText></w:r></w:del></w:p>`,
     marker: "<w:del ",
     kinds: ["trackedChange"],
+    kept: true,
   },
   {
     name: "a content control",
@@ -204,22 +206,24 @@ describe("content an edit would drop from the file", () => {
     expect(result.error.protected).toEqual(["field"]);
   });
 
-  it("refuses a style change too, because that always rewrites the paragraph", async () => {
-    const { model } = await loadDocx(
+  it("changes paragraph properties without rewriting bookmarks or section breaks", async () => {
+    const { model, pkg } = await loadDocx(
       `<w:p><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:t>Heading text</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>` +
         p("Ends a section", PORTRAIT) +
         p("Last"),
       { sectionProperties: LANDSCAPE }
     );
-    const bookmark = applyDocxOps(model, [
+    const result = applyDocxOps(model, [
       { op: "setParagraphStyle", block: "body/0", heading: 1 },
-    ]);
-    expect(!bookmark.ok && bookmark.error.protected).toEqual(["bookmark"]);
-
-    const section = applyDocxOps(model, [
       { op: "setParagraphStyle", block: "body/1", align: "center" },
     ]);
-    expect(!section.ok && section.error.protected).toEqual(["sectionBreak"]);
+    if (!result.ok) throw Error(result.error.message);
+    expect(result.rewritten).toEqual([]);
+    const saved = await savedBody(result.model, pkg);
+    expect(saved).toContain('<w:pStyle w:val="Heading1"/>');
+    expect(saved).toContain('<w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:t>Heading text</w:t></w:r><w:bookmarkEnd w:id="1"/>');
+    expect(saved).toContain('<w:jc w:val="center"/>' + PORTRAIT);
+    expect(saved).toContain(LANDSCAPE);
   });
 });
 

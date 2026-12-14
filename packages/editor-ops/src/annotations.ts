@@ -7,6 +7,7 @@ import type {
   TextStyle,
 } from "@extend-ai/react-docx-doc-model";
 import { cloneDocModel } from "@extend-ai/react-docx-doc-model";
+import { currentParagraphXml } from "./source-text";
 
 import {
   decodeXmlText,
@@ -19,7 +20,7 @@ import {
   xmlAttribute,
   type XmlElementRange,
   type XmlScanResult,
-} from "./xml";
+} from "@extend-ai/react-docx-doc-model";
 
 export type AnnotationMutationFailureReason =
   | "stale"
@@ -252,7 +253,8 @@ function modelMatchesSourceRunProvenance(paragraph: ParagraphNode): boolean {
 
 function safeParagraphContext(
   model: DocModel,
-  nodeIndex: number
+  nodeIndex: number,
+  includePendingText = false
 ):
   | { ok: true; context: SafeParagraphContext }
   | { ok: false; reason: AnnotationMutationFailureReason } {
@@ -263,11 +265,13 @@ function safeParagraphContext(
   if (paragraph.type !== "paragraph") {
     return { ok: false, reason: "unsupported" };
   }
-  if (!paragraph.sourceXml || paragraph.sourceTextPatch) {
+  const sourceXml = includePendingText
+    ? currentParagraphXml(paragraph)
+    : paragraph.sourceTextPatch ? undefined : paragraph.sourceXml;
+  if (!sourceXml) {
     return { ok: false, reason: "stale" };
   }
 
-  const sourceXml = paragraph.sourceXml;
   const scan = scanBalancedXml(sourceXml);
   if (scan.malformed) {
     return { ok: false, reason: "unsafe-xml" };
@@ -940,7 +944,7 @@ export function createParagraphComment(
   model: DocModel,
   input: CreateParagraphCommentInput
 ): CommentCreationResult {
-  const prepared = safeParagraphContext(model, input.nodeIndex);
+  const prepared = safeParagraphContext(model, input.nodeIndex, true);
   if (!prepared.ok) {
     return prepared;
   }
@@ -1097,15 +1101,14 @@ export function createParagraphComment(
     return { ok: false, reason: "stale" };
   }
 
-  const next = cloneDocModel(model);
-  const paragraph = next.nodes[input.nodeIndex];
-  if (!paragraph || paragraph.type !== "paragraph") {
-    return { ok: false, reason: "stale" };
-  }
-  paragraph.sourceXml = replaceRanges(context.sourceXml, replacements);
-  paragraph.sourceTextPatch = undefined;
-  paragraph.children = nextChildren;
-  paragraph.sourceRunProvenance = sourceRunProvenanceForChildren(nextChildren);
+  const nodes = model.nodes.slice();
+  nodes[input.nodeIndex] = {
+    ...context.paragraph,
+    sourceXml: replaceRanges(context.sourceXml, replacements),
+    sourceTextPatch: undefined,
+    children: nextChildren,
+    sourceRunProvenance: sourceRunProvenanceForChildren(nextChildren),
+  };
   const definition: DocumentCommentDefinition = {
     id: commentId,
     author: input.author,
@@ -1118,6 +1121,6 @@ export function createParagraphComment(
     resolutionDirty: false,
     isNew: true,
   };
-  next.metadata.comments = [...(next.metadata.comments ?? []), definition];
-  return { ok: true, model: next, commentId };
+  const metadata = { ...model.metadata, comments: [...comments, definition] };
+  return { ok: true, model: { ...model, nodes, metadata }, commentId };
 }

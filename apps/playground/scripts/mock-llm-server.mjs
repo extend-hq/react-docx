@@ -976,6 +976,12 @@ function decide(conversation) {
   const since = conversation.slice(lastUser + 1);
   const results = since.filter((message) => message.role === "tool");
 
+  const read = /^read (reference|comments)$/i.exec(instruction);
+  if (read) {
+    if (!results.length) return { text: "", calls: [{ name: "docx_read", input: { [read[1].toLowerCase()]: true } }] };
+    return { text: results.at(-1).text, calls: [] };
+  }
+
   const find = /^find "([^"]+)"$/i.exec(instruction);
   if (find) {
     if (!results.length) return { text: "", calls: [{ name: "docx_find", input: { query: find[1] } }] };
@@ -1134,7 +1140,7 @@ function blocksFrom(results) {
         }
         continue;
       }
-      const shown = /^(?:r\d+c\d+ )?\[([^\s\]]+)(?: [^\]]*)?\](?: (.*))?$/.exec(line);
+      const shown = /^(?:\s*r\d+c\d+ )?\[([^\s\]]+)(?: [^\]]*)?\](?: (.*))?$/.exec(line);
       if (!shown) {
         continue;
       }
@@ -1215,6 +1221,8 @@ function parseInstruction(instruction) {
 
 function parseEdit(text) {
   let match;
+  if ((match = /^comment "([^"]+)" on "([^"]+)"$/i.exec(text)))
+    return { kind: "comment", text: match[1], anchor: match[2] };
   if ((match = /^bold\s+"([^"]+)"$/i.exec(text))) return { kind: "bold", anchor: match[1] };
   if ((match = /^clear highlights in\s+"([^"]+)"$/i.exec(text))) return { kind: "clearHighlights", anchor: match[1] };
   if ((match = /^table\s+after\s+"([^"]+)"$/i.exec(text))) return { kind: "table", anchor: match[1] };
@@ -1270,6 +1278,8 @@ function opFor(edit, blocks) {
     return wanted;
   }
   switch (edit.kind) {
+    case "comment":
+      return { op: "addComment", block: block.id, find: edit.anchor, text: edit.text };
     case "bold":
       return { op: "formatText", block: block.id, find: edit.anchor, style: { bold: true } };
     case "clearHighlights":
@@ -1295,6 +1305,8 @@ function describeStep(step) {
   }
   return step.calls.flat().map((edit) => {
     switch (edit.kind) {
+      case "comment":
+        return `commented on "${edit.anchor}"`;
       case "bold":
         return `made "${edit.anchor}" bold`;
       case "clearHighlights":

@@ -278,6 +278,36 @@ describe("applyDocxOps", () => {
     expect(afterHeading.type === "paragraph" && afterHeading.style?.headingLevel).toBeFalsy();
   });
 
+  it("previews inherited heading typography and spacing while keeping direct formatting", async () => {
+    const styles = STYLES.parts["word/styles.xml"]
+      .replace("<w:style ", '<w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="140" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style ')
+      .replace('<w:outlineLvl w:val="0"/>', '<w:keepNext/><w:spacing w:before="200" w:after="0"/><w:outlineLvl w:val="0"/>');
+    const { model, pkg } = await loadDocx(
+      p("") + '<w:p><w:pPr><w:spacing w:after="80"/></w:pPr><w:r><w:rPr><w:sz w:val="44"/></w:rPr><w:t>Custom</w:t></w:r></w:p>',
+      { ...STYLES, parts: { "word/styles.xml": styles } }
+    );
+    const { model: edited } = success(applyDocxOps(model, [
+      { op: "setText", block: "body/0", text: "Report" },
+      { op: "setParagraphStyle", block: "body/0", heading: 1, align: "center" },
+      { op: "setParagraphStyle", block: "body/1", heading: 1 },
+      { op: "insertParagraphs", after: "body/0", paragraphs: [{ text: "Introduction" }, { text: "Scope", heading: 1 }] },
+      { op: "replaceText", block: "body/0", find: "Report", replace: "Final report" },
+    ]));
+    for (const node of [edited.nodes[0], edited.nodes[2]]) {
+      expect(node).toMatchObject({
+        style: { headingLevel: 1, keepNext: true, spacing: { beforeTwips: 200, afterTwips: 0, lineTwips: 264 } },
+        children: [{ style: { bold: true, fontSizePt: 16 } }],
+      });
+    }
+    expect(edited.nodes[1]).toMatchObject({ style: { spacing: { afterTwips: 140, lineTwips: 264 } } });
+    expect(edited.nodes[3]).toMatchObject({
+      style: { spacing: { afterTwips: 80 } }, children: [{ style: { fontSizePt: 22 } }],
+    });
+    const body = await savedBody(edited, pkg);
+    expect(body).toContain("Final report");
+    expect(body).toContain('<w:sz w:val="44"/>');
+  });
+
   it("adds a heading in the document's own heading style", async () => {
     const { model, pkg } = await loadDocx(p("Body text"), STYLES);
     const result = success(
@@ -371,7 +401,7 @@ describe("applyDocxOps", () => {
     const heading = body.slice(0, body.indexOf("</w:p>"));
     expect(heading).toContain('<w:pStyle w:val="Heading2"/>');
     expect(heading).toContain('<w:jc w:val="center"/>');
-    expect(styled.rewritten).toEqual([idAt(model, 0)]);
+    expect(styled.rewritten).toEqual([]);
 
     const back = success(
       applyDocxOps(styled.model, [

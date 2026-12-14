@@ -150,7 +150,7 @@ const HIGHLIGHT_TO_CSS: Record<string, string> = {
   cyan: "#a5f3fc",
   magenta: "#f5d0fe",
   blue: "#bfdbfe",
-  red: "#fecaca",
+  red: "#ff0000",
   black: "#111827",
   white: "#ffffff",
   darkgray: "#9ca3af",
@@ -1272,3 +1272,4 @@ export { resolveDocxCommentLinks, type DocxCommentLink } from "./editor";
 export type { DocxDocumentStore } from "./editor-store";
 
 export { DocxProposalReview, type DocxProposalReviewProps, type DocxProposalReviewRenderProps } from "./proposal-review";
+export { groupTrackedChanges } from "./review-presentation";

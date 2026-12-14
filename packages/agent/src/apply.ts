@@ -13,6 +13,9 @@ import {
 } from "@extend-ai/react-docx-doc-model";
 import {
   createParagraphComment,
+  pendingTextInsertions,
+  provenanceOf,
+  replaceTableCellParagraph,
   splitParagraphChildrenAtTextOffsets,
   updateParagraphText,
   updateTableCellParagraphTextRecursive,
@@ -31,10 +34,13 @@ import {
   openRangeKinds,
   protectedKindsInParagraph,
   protectedKindsInTableFrame,
+  protectedTableContents,
   withoutAllowed,
 } from "./protect";
 import { changeLayout, formatRuns, paragraphLayout, textStyle } from "./format";
+import { formatSource } from "./source-format";
 import { splitParagraphSource } from "./split-paragraph";
+import { replaceNestedTable, shadeTable } from "./table-shading";
 import { anchoredChildren, locateQuote, paragraphText } from "./text";
 import type {
   DocxBlockId,
@@ -79,7 +85,7 @@ class OpFailure extends Error {
   constructor(
     readonly code: DocxOpErrorCode,
     message: string,
-    readonly detail: { block?: DocxBlockId; protected?: DocxProtectedKind[] } = {}
+    readonly detail: Pick<DocxOpError, "block" | "protected" | "insertions" | "replacement"> = {}
   ) {
     super(message);
   }
@@ -101,6 +107,7 @@ export const OP_NAMES = [
   "formatText",
   "insertTable",
   "editTable",
+  "formatTableCells",
   "addComment",
   "splitParagraph",
   "joinParagraphs",
@@ -279,6 +286,15 @@ function parseOp(value: unknown): DocxOp {
         text,
         ...(value.author === undefined ? {} : { author: documentText(value, "author") }),
       };
+    }
+    case "formatTableCells": {
+      const { range, backgroundColor } = value;
+      if (typeof range !== "string" || !range)
+        throw invalid('Specify a cell range or "all" for the whole table.');
+      if (typeof backgroundColor !== "string" ||
+          (backgroundColor !== "none" && !/^#[\da-f]{6}$/i.test(backgroundColor)))
+        throw invalid('Use a #RRGGBB backgroundColor or "none" to clear cell shading.');
+      return { op: value.op, block: blockId(value, "block", true), range, backgroundColor };
     }
     case "insertTable":
     case "editTable": {
@@ -468,7 +484,8 @@ function editText(
   op: "replaceText" | "setText" | "insertAtOffset",
   nextText: string,
   range: { start: number; end: number } | undefined,
-  options: DocxApplyOpsOptions
+  options: DocxApplyOpsOptions,
+  preserveTextRevisions = true
 ): Step {
   const paragraph = entry.node;
   const name = shortDocxBlockId(index, entry.id);
@@ -500,6 +517,7 @@ function editText(
     }
   }
 
+  const textOptions = { preserveTextRevisions, inheritReplacedRun: true };
   const next = entry.cellPath
     ? updateTableCellParagraphTextRecursive(
         model,
@@ -507,9 +525,10 @@ function editText(
         entry.cellPath.rowIndex,
         entry.cellPath.cellIndex,
         entry.cellPath.paragraphIndex,
-        nextText
+        nextText,
+        textOptions
       )
-    : updateParagraphText(model, entry.bodyIndex, nextText);
+    : updateParagraphText(model, entry.bodyIndex, nextText, textOptions);
   if (next === model) {
     // The edit functions hand back the same model when they refuse to touch a
     // paragraph whose text Word computes. No setting overrides that.
@@ -540,6 +559,28 @@ function editText(
 
   const lost: DocxProtectedKind[] = [];
   const rewritten: DocxBlockId[] = [];
+  if (preserveTextRevisions && edited.sourceXml && paragraph.sourceXml?.includes("<w:ins")) {
+    const all = pendingTextInsertions(paragraph);
+    const affected = all.filter(item => !edited.sourceXml!.includes(item.xml));
+    if (affected.length) {
+      if (!withoutAllowed(["trackedChange"], options.allowLoss).length) {
+        return editText(model, index, entry, op, nextText, range, options, false);
+      }
+      const insertions = affected.flatMap(({ id, author, text }) =>
+        id && all.filter(item => item.id === id).length === 1 ? [{ id, author, text }] : []
+      );
+      throw new OpFailure(
+        "protected_content",
+        `Changing ${name} would remove tracked changes from the document. This edit overlaps a pending insertion. Leave the original block intact and tell the user which edit needs review.`,
+        {
+          block: entry.id,
+          protected: ["trackedChange"],
+          insertions: insertions.length === affected.length ? insertions : undefined,
+          replacement: { before: paragraphText(paragraph), after: nextText },
+        }
+      );
+    }
+  }
   if (paragraph.sourceXml && !edited.sourceXml) {
     lost.push(...protectedKindsInParagraph(paragraph));
     rewritten.push(entry.id);
@@ -568,9 +609,9 @@ function editText(
 
 function quoteTarget(
   model: DocModel,
-  op: { block: string; find?: string; occurrence?: number }
+  op: { block: string; find?: string; occurrence?: number },
+  index = indexDocxBlocks(model)
 ) {
-  const index = indexDocxBlocks(model);
   const entry = requireParagraph(index, op.block);
   const name = shortDocxBlockId(index, entry.id);
   const text = paragraphText(entry.node);
@@ -607,9 +648,10 @@ function quoteTarget(
 function replaceText(
   model: DocModel,
   op: Extract<DocxOp, { op: "replaceText" }>,
-  options: DocxApplyOpsOptions
+  options: DocxApplyOpsOptions,
+  blocks: DocxBlockIndex
 ): Step {
-  const { index, entry, text, located } = quoteTarget(model, op);
+  const { index, entry, text, located } = quoteTarget(model, op, blocks);
   return editText(
     model,
     index,
@@ -624,11 +666,37 @@ function replaceText(
 function setText(
   model: DocModel,
   op: Extract<DocxOp, { op: "setText" }>,
-  options: DocxApplyOpsOptions
+  options: DocxApplyOpsOptions,
+  index: DocxBlockIndex
 ): Step {
-  const index = indexDocxBlocks(model);
   const entry = requireParagraph(index, op.block);
   return editText(model, index, entry, "setText", op.text, undefined, options);
+}
+
+/** Host-only decision on a specific, unchanged insertion. Never a model tool. */
+export function acceptDocxTextInsertion(
+  model: DocModel,
+  block: DocxBlockId,
+  expected: { id: string; author?: string; text: string }
+): DocModel | undefined {
+  const entry = findDocxBlock(indexDocxBlocks(model), block);
+  if (entry?.node.type !== "paragraph" || !entry.node.sourceXml) return;
+  const paragraph = entry.node;
+  const matches = pendingTextInsertions(paragraph).filter(item => item.id === expected.id);
+  const match = matches[0];
+  if (!match || matches.length !== 1 || match.author !== expected.author || match.text !== expected.text) return;
+  const xml = paragraph.sourceXml!;
+  const { start, openEnd, closeStart, end } = match.element;
+  const updated = { ...paragraph, sourceXml: xml.slice(0, start) + xml.slice(openEnd, closeStart) + xml.slice(end) };
+  if (entry.cellPath) {
+    const { rowIndex, cellIndex } = entry.cellPath;
+    const next = replaceTableCellParagraph(model, entry.bodyIndex, rowIndex, cellIndex, paragraph, updated);
+    if (next === model || !next.nodes[entry.bodyIndex]?.sourceXml) return;
+    return next;
+  }
+  const nodes = model.nodes.slice();
+  nodes[entry.bodyIndex] = updated;
+  return { ...model, nodes };
 }
 
 function clonePlain<T>(value: T): T {
@@ -676,23 +744,46 @@ function styleDefinition(model: DocModel, styleId: string | undefined) {
     : model.metadata.paragraphStyles.find((style) => style.id === styleId);
 }
 
-/** The style fields the editor's own heading command sets. */
+/** Imported paragraph styles can omit spacing inherited from document defaults. */
+function bodySpacing(model: DocModel) {
+  const id = model.metadata.defaultParagraphStyleId;
+  const plain = model.nodes.find(node => node.type === "paragraph" &&
+    node.style?.styleId === id && node.style?.spacing && !node.style.numbering &&
+    node.sourceXml && !/<w:spacing\b/.test(node.sourceXml));
+  return plain?.type === "paragraph" ? plain.style?.spacing : styleDefinition(model, id)?.spacing;
+}
+
 function headingStyle(
   model: DocModel,
-  current: ParagraphStyle | undefined,
-  heading: HeadingLevel | undefined
+  paragraph: ParagraphNode | undefined,
+  heading: HeadingLevel | undefined,
+  spacing: ParagraphStyle["spacing"]
 ): ParagraphStyle {
+  const current = paragraph?.style;
   const styleId = heading
     ? `Heading${heading}`
     : model.metadata.defaultParagraphStyleId;
-  return {
+  const definition = styleDefinition(model, styleId);
+  const style: ParagraphStyle = {
     ...(current ?? {}),
     headingLevel: heading,
     styleId,
     styleName:
-      styleDefinition(model, styleId)?.name ??
+      definition?.name ??
       (heading ? `Heading ${heading}` : current?.styleName),
   };
+  if (definition) {
+    const xml = paragraph?.sourceXml;
+    if ((spacing || definition.spacing) && !xml?.includes("<w:spacing")) {
+      style.spacing = { ...spacing, ...definition.spacing };
+    }
+    for (const key of ["keepNext", "keepLines", "widowControl", "pageBreakBefore"] as const) {
+      if (!xml?.includes("<w:" + key) && (definition[key] !== undefined || current?.[key] !== undefined)) {
+        style[key] = definition[key];
+      }
+    }
+  }
+  return style;
 }
 
 /** How most of the body's text is set: what a heading stands out from. */
@@ -877,12 +968,13 @@ function newParagraph(
   model: DocModel,
   look: NewParagraphLook,
   spec: DocxNewParagraph,
-  id: DocxBlockId
+  id: DocxBlockId,
+  spacing: ParagraphStyle["spacing"]
 ): ParagraphNode {
   let style: ParagraphStyle | undefined;
   let runStyle: TextStyle | undefined;
   if (spec.heading) {
-    style = headingStyle(model, undefined, spec.heading);
+    style = headingStyle(model, undefined, spec.heading, spacing);
     runStyle = styleDefinition(model, style.styleId)?.runStyle;
   } else if ("paragraph" in look) {
     style = look.paragraph.style ? clonePlain(look.paragraph.style) : undefined;
@@ -898,6 +990,9 @@ function newParagraph(
         styleId: look.styleId,
         ...(definition ? { styleName: definition.name } : {}),
       };
+    }
+    if (spacing || definition?.spacing) {
+      style = { ...style, spacing: { ...spacing, ...definition?.spacing } };
     }
     runStyle = definition?.runStyle;
   }
@@ -968,7 +1063,8 @@ function requireBodyBlock(
 
 function insertParagraphs(
   model: DocModel,
-  op: Extract<DocxOp, { op: "insertParagraphs" }>
+  op: Extract<DocxOp, { op: "insertParagraphs" }>,
+  spacing = bodySpacing(model)
 ): Step {
   const index = indexDocxBlocks(model);
   const anchorRef = op.after ?? op.before;
@@ -1011,7 +1107,7 @@ function insertParagraphs(
     return id;
   };
   const created = op.paragraphs.map((spec, at) =>
-    newParagraph(model, look, spec, op.ids?.[at] ?? freshId())
+    newParagraph(model, look, spec, op.ids?.[at] ?? freshId(), spacing)
   );
 
   const nodes = [
@@ -1123,6 +1219,11 @@ function deleteBlock(
   // a side effect somewhere else: sections merging, or a range that reaches
   // into another paragraph being left with one end.
   const sideEffects = openRangeKinds(entry.node.sourceXml);
+  if (entry.node.type === "table") {
+    sideEffects.push(...protectedTableContents(entry.node));
+  } else if (protectedKindsInParagraph(entry.node).includes("trackedChange")) {
+    sideEffects.push("trackedChange");
+  }
   if (
     entry.node.type === "paragraph" &&
     /<w:sectPr\b/.test(entry.node.sourceXml ?? "")
@@ -1213,46 +1314,52 @@ function joinParagraphs(
 
 function updateFormatting(
   model: DocModel,
-  op: "setParagraphStyle" | "formatText",
+  op: Extract<DocxOp, { op: "setParagraphStyle" | "formatText" }>,
   index: DocxBlockIndex,
   entry: DocxBlockEntry & { node: ParagraphNode },
-  updates: Pick<Partial<ParagraphNode>, "style" | "children">,
-  options: DocxApplyOpsOptions
+  updates: Pick<Partial<ParagraphNode>, "style" | "children" | "sourceRunProvenance">,
+  options: DocxApplyOpsOptions,
+  range?: { start: number; end: number }
 ): Step {
   const rewritten: string[] = [];
-  function replace(node: DocNode): DocNode {
-    if (node === entry.node) {
-      refuseLoss(protectedKindsInParagraph(entry.node), options, index, entry);
-      if (node.sourceXml) rewritten.push(entry.id);
-      return {
-        ...entry.node,
-        ...updates,
-        sourceXml: undefined,
-        sourceTextPatch: undefined,
-        sourceRunProvenance: undefined,
-      };
-    }
-    if (node.type !== "table") return node;
-    let changed = false;
-    const rows = node.rows.map((row) => {
-      const cells = row.cells.map((cell) => {
-        const nodes = cell.nodes.map(replace);
-        return nodes.some((n, i) => n !== cell.nodes[i]) ? { ...cell, nodes } : cell;
-      });
-      if (!cells.some((c, i) => c !== row.cells[i])) return row;
-      changed = true;
-      return { ...row, cells };
-    });
-    if (!changed) return node;
-    refuseLoss(protectedKindsInTableFrame(node), options, index, entry);
-    if (node.sourceXml && node.blockId) rewritten.push(node.blockId);
-    return { ...node, rows, sourceXml: undefined, sourceTextPatches: undefined };
+  const source = entry.node;
+  const updated = { ...source, ...updates };
+  let paragraph = formatSource(source, updated, op, range);
+  if (!paragraph) {
+    refuseLoss(protectedKindsInParagraph(source), options, index, entry);
+    if (source.sourceXml) rewritten.push(entry.id);
+    paragraph = {
+      ...updated,
+      sourceXml: undefined,
+      sourceTextPatch: undefined,
+      sourceRunProvenance: undefined,
+    };
+  } else if (op.op === "formatText" && op.style.link) {
+    const links = new Set(model.metadata.revisionLinks);
+    links.add(op.style.link);
+    model = { ...model, metadata: { ...model.metadata, revisionLinks: [...links] } };
   }
-  const nodes = model.nodes.slice();
-  nodes[entry.bodyIndex] = replace(nodes[entry.bodyIndex]!);
+  if (entry.cellPath) {
+    const { rowIndex, cellIndex } = entry.cellPath;
+    const next = replaceTableCellParagraph(
+      model, entry.bodyIndex, rowIndex, cellIndex, source, paragraph,
+      { matchByPosition: true, onDiscardSource: (table) => {
+        const lost = protectedKindsInTableFrame(table);
+        if (table.reviewRows?.length) lost.push("trackedChange");
+        refuseLoss(lost, options, index, entry);
+        if (table.sourceXml && table.blockId) rewritten.push(table.blockId);
+      } }
+    );
+    if (next === model) throw new OpFailure("unsupported_target", "Cannot locate the cell paragraph.");
+    model = next;
+  } else {
+    const nodes = model.nodes.slice();
+    nodes[entry.bodyIndex] = paragraph;
+    model = { ...model, nodes };
+  }
   return {
-    model: { ...model, nodes },
-    result: { op, changed: [entry.id], created: [], removed: [] },
+    model,
+    result: { op: op.op, changed: [entry.id], created: [], removed: [] },
     rewritten,
   };
 }
@@ -1280,7 +1387,7 @@ function formatText(
     throw new OpFailure("unsupported_target", "Add text before formatting it.");
   const children = formatRuns(p, located.start, located.end, op.style);
   if (children === p.children) return unchanged(op.op, model);
-  return updateFormatting(model, op.op, index, entry, { children }, options);
+  return updateFormatting(model, op, index, entry, { children }, options, located);
 }
 
 function addComment(model: DocModel, op: Extract<DocxOp, { op: "addComment" }>): Step {
@@ -1465,16 +1572,25 @@ function tableEdit(
 function setParagraphStyle(
   model: DocModel,
   op: Extract<DocxOp, { op: "setParagraphStyle" }>,
-  options: DocxApplyOpsOptions
+  options: DocxApplyOpsOptions,
+  spacing: ParagraphStyle["spacing"]
 ): Step {
   const index = indexDocxBlocks(model);
   const entry = requireParagraph(index, op.block);
   const paragraph = entry.node;
   let style = paragraph.style;
+  let inheritedRuns: TextRunNode[] | undefined;
   if (op.heading !== undefined) {
     const heading = op.heading ?? undefined;
     if (style?.headingLevel !== heading) {
-      style = headingStyle(model, style, heading);
+      style = headingStyle(model, paragraph, heading, spacing);
+      const definition = styleDefinition(model, style.styleId);
+      if (definition && paragraph.sourceXml && !/<w:rPr\b/.test(paragraph.sourceXml) &&
+          paragraph.children.every((child): child is TextRunNode =>
+            child.type === "text" && !child.link && !child.noteReference)) {
+        const inherited = { ...paragraph.sourceParagraphMarkFormatting?.defaultStyle, ...definition.runStyle };
+        inheritedRuns = paragraph.children.map(child => ({ ...child, style: clonePlain(inherited) }));
+      }
     }
   }
   if (op.align !== undefined) {
@@ -1486,11 +1602,49 @@ function setParagraphStyle(
   if (op.layout) ({ model, style } = changeLayout(model, style ?? {}, op.layout));
   if (style === paragraph.style || JSON.stringify(style) === JSON.stringify(paragraph.style))
     return unchanged(op.op, model);
-  return updateFormatting(model, op.op, index, entry, { style }, options);
+  return updateFormatting(model, op, index, entry, {
+    style,
+    ...(inheritedRuns && { children: inheritedRuns, sourceRunProvenance: provenanceOf(inheritedRuns) }),
+  }, options);
 }
 
-function runOp(model: DocModel, op: DocxOp, options: DocxApplyOpsOptions): Step {
+function runOp(
+  model: DocModel,
+  op: DocxOp,
+  options: DocxApplyOpsOptions,
+  batch: { spacing?: ParagraphStyle["spacing"]; textIndex?: DocxBlockIndex }
+): Step {
+  if (op.op === "replaceText" || op.op === "setText") {
+    // Text edits keep body positions stable. A cell edit may replace a whole
+    // table and invalidate the entries for its other paragraphs.
+    const index = batch.textIndex ??= indexDocxBlocks(model);
+    const step = op.op === "replaceText"
+      ? replaceText(model, op, options, index)
+      : setText(model, op, options, index);
+    if (step.model !== model) {
+      const entry = findDocxBlock(index, op.block);
+      if (entry?.depth === 0) entry.node = step.model.nodes[entry.bodyIndex]!;
+      else batch.textIndex = undefined;
+    }
+    return step;
+  }
+  batch.textIndex = undefined;
   switch (op.op) {
+    case "formatTableCells": {
+      const index = indexDocxBlocks(model);
+      const entry = requireBlock(index, op.block);
+      const unsupported = (message: string) =>
+        new OpFailure("unsupported_target", message, { block: entry.id });
+      if (entry.node.type !== "table") throw unsupported("Use the table id for cell shading.");
+      const table = shadeTable(entry.node, op, invalid, unsupported);
+      if (table === entry.node) return unchanged(op.op, model);
+      const nodes = model.nodes.slice();
+      nodes[entry.bodyIndex] = replaceNestedTable(index, entry, table, unsupported);
+      return {
+        model: { ...model, nodes },
+        result: { op: op.op, changed: [entry.id], created: [], removed: [] },
+      };
+    }
     case "formatText":
       return formatText(model, op, options);
     case "splitParagraph":
@@ -1504,16 +1658,12 @@ function runOp(model: DocModel, op: DocxOp, options: DocxApplyOpsOptions): Step 
       return tableEdit(model, op, options);
     case "insertAtOffset":
       return insertAtOffset(model, op, options);
-    case "replaceText":
-      return replaceText(model, op, options);
-    case "setText":
-      return setText(model, op, options);
     case "insertParagraphs":
-      return insertParagraphs(model, op);
+      return insertParagraphs(model, op, batch.spacing);
     case "deleteBlock":
       return deleteBlock(model, op, options);
     case "setParagraphStyle":
-      return setParagraphStyle(model, op, options);
+      return setParagraphStyle(model, op, options, batch.spacing);
   }
 }
 
@@ -1548,15 +1698,41 @@ export function applyDocxOpsWithSteps(
   }
 
   let current = model;
+  const needsSpacing = ops.some(op => isRecord(op) &&
+    (op.op === "insertParagraphs" || (op.op === "setParagraphStyle" && op.heading !== undefined)));
+  const batch = { spacing: needsSpacing ? bodySpacing(model) : undefined };
   const results: DocxOpResult[] = [];
   const touched = new Set<DocxBlockId>();
   const rewritten = new Set<DocxBlockId>();
   const bodyEdits: DocxBodyEdit[] = [];
   const refused: DocxOpError[] = [];
+  // A skipped deletion must not leave a second table beside the protected one.
+  const replacements = new Map<number, string>();
+  let initial: DocxBlockIndex | undefined;
+  if (options.onRefusal === "skip" && ops.some(op => isRecord(op) && op.op === "insertTable")) {
+    initial = indexDocxBlocks(model);
+    for (const op of ops) {
+      if (!isRecord(op) || op.op !== "deleteBlock" || typeof op.block !== "string") continue;
+      const entry = findDocxBlock(initial, op.block);
+      if (entry?.node.type === "table" && withoutAllowed(protectedTableContents(entry.node), options.allowLoss).length) {
+        replacements.set(entry.bodyIndex, entry.id);
+        replacements.set(entry.bodyIndex + 1, entry.id);
+      }
+    }
+  }
   for (let at = 0; at < ops.length; at += 1) {
     try {
       const op = parseOp(ops[at]);
-      const step = runOp(current, op, options);
+      if (op.op === "insertTable" && initial && replacements.size) {
+        const ref = op.before ?? op.after;
+        const anchor = ref ? findDocxBlock(initial, ref) : undefined;
+        const position = anchor ? anchor.bodyIndex + (op.after ? 1 : 0) : model.nodes.length;
+        const block = (!ref || anchor) && replacements.get(position);
+        if (block) {
+          throw new OpFailure("protected_content", "Cannot replace a protected table. Edit the text in its existing cells.", { block });
+        }
+      }
+      const step = runOp(current, op, options, batch);
       onStep?.(op, current);
       current = step.model;
       results.push({ index: at, ...step.result });

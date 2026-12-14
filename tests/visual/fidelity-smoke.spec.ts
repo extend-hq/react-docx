@@ -455,11 +455,12 @@ test("plays original Clippy sprites in the empty state and during agent activity
   }
 });
 
-test("shows an imported insertion in the revision margin", async ({ page }) => {
+test("shows an imported insertion and its break once without repeating them in the margin", async ({ page }) => {
   const added = "New first-page text";
   const xml = DOCUMENT_XML.replace(
     '<w:r><w:t>Fidelity smoke page one</w:t></w:r>',
-    `<w:ins w:id="1" w:author="Editor"><w:r><w:t>${added}</w:t></w:r></w:ins>`
+    `<w:pPr><w:rPr><w:ins w:id="2" w:author="Editor"/></w:rPr></w:pPr>
+     <w:ins w:id="1" w:author="Editor"><w:r><w:t>${added}</w:t></w:r></w:ins>`
   );
   await page.goto("/");
   await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
@@ -471,8 +472,9 @@ test("shows an imported insertion in the revision margin", async ({ page }) => {
   await page.getByRole("tab", { name: "Review", exact: true }).click();
   await page.getByRole("switch", { name: /Show tracked changes/ }).click();
   const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
-  await expect(balloons).toHaveCount(1);
-  await expect(balloons).toContainText(`Inserted: ${added}`);
+  await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: added }).first()).toBeVisible();
+  await expect(page.getByRole("switch", { name: /Show tracked changes/ })).toHaveAccessibleName(/Show tracked changes\s*1$/);
+  await expect(balloons).toHaveCount(0);
 });
 
 for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
@@ -580,7 +582,8 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       const showRevisions = page.getByRole("switch", { name: /Show tracked changes/ });
       const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
       await showRevisions.click();
-      await expect(balloons.filter({ hasText: "Inserted: first page" })).toBeVisible();
+      await expect(proposedInsertion).toBeVisible();
+      await expect(balloons.filter({ hasText: "Inserted:" })).toHaveCount(0);
       await expect(balloons.filter({ hasText: "Deleted: page one" })).toBeVisible();
       await showRevisions.click();
       await expect(balloons).toHaveCount(0);
@@ -668,7 +671,8 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await expect(canvas.locator("[data-docx-revision-bar]:visible")).toHaveCount(0);
       await expect(review).toHaveCount(0);
       await showRevisions.click();
-      await expect(balloons.filter({ hasText: `Inserted: ${replacement}` })).toBeVisible();
+      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: replacement }).first()).toBeVisible();
+      await expect(balloons.filter({ hasText: "Inserted:" })).toHaveCount(0);
       await expect(balloons.filter({ hasText: "Deleted: first page" })).toBeVisible();
       await showRevisions.click();
       await expect(balloons).toHaveCount(0);

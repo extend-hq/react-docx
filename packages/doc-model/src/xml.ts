@@ -267,7 +267,7 @@ export function xmlAttribute(
 export function setXmlAttribute(
   openTag: string,
   name: string,
-  value: string
+  value: string | undefined
 ): string {
   let cursor = 1;
   while (cursor < openTag.length) {
@@ -310,6 +310,9 @@ export function setXmlAttribute(
       return openTag;
     }
     if (attributeName === name) {
+      if (value === undefined) {
+        return openTag.slice(0, nameStart).trimEnd() + openTag.slice(valueEnd + 1);
+      }
       return `${openTag.slice(0, valueStart)}${value}${openTag.slice(
         valueEnd
       )}`;
@@ -317,6 +320,7 @@ export function setXmlAttribute(
     cursor = valueEnd + 1;
   }
 
+  if (value === undefined) return openTag;
   let insertAt = openTag.length - 1;
   while (insertAt > 0 && /\s/.test(openTag[insertAt - 1] ?? "")) {
     insertAt -= 1;

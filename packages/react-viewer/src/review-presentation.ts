@@ -1,4 +1,35 @@
 import type { DocumentRevision, WordProperty } from "@extend-ai/react-docx-doc-model";
+import type { DocxTrackedChange } from "./editor";
+
+/** Pair each changed paragraph break with its text for display, keeping the original handles. */
+export function groupTrackedChanges(changes: readonly DocxTrackedChange[]): DocxTrackedChange[][] {
+  const groups = changes.map(change => [change]);
+  const text = new Map<number, DocxTrackedChange[] | null>();
+  for (const group of groups) {
+    const change = group[0]!;
+    if (change.location.kind === "paragraph" && change.revision?.scope === "text" &&
+        (change.kind === "insertion" || change.kind === "deletion")) {
+      // A replacement or several local edits cannot identify one changed paragraph.
+      text.set(change.nodeIndex, text.has(change.nodeIndex) ? null : group);
+    }
+  }
+  return groups.filter(group => {
+    const change = group[0]!;
+    if (change.location.kind !== "paragraph" || change.revision?.scope !== "paragraph_mark") return true;
+    // At the end of a run of paragraphs the preceding paragraph can own the break.
+    for (const index of [change.nodeIndex, change.nodeIndex + 1]) {
+      const related = text.get(index);
+      const first = related?.[0];
+      if (related && first && first.kind === change.kind &&
+          first.author === change.author && first.date === change.date) {
+        related.push(change);
+        text.delete(index);
+        return false;
+      }
+    }
+    return true;
+  });
+}
 
 const revisionColors = new WeakMap<DocumentRevision, string>();
 const palette = ["#7030a0", "#8064a2", "#c0509c", "#0070c0", "#c00000", "#9c6500", "#008080"];
@@ -78,7 +109,7 @@ export function reviewFormattingDescription(revision: DocumentRevision): string 
       for (const side of ["before", "after"] as const) if (attrs[`w:${side}`] !== previous?.attributes?.[`w:${side}`]) changes.push(`Space ${title(side)}: ${number(attrs[`w:${side}`] ?? "0", 20)} pt`);
       if (attrs["w:line"] !== previous?.attributes?.["w:line"]) changes.push(`Line spacing: ${number(attrs["w:line"] ?? "240", attrs["w:lineRule"] === "exact" ? 20 : 240)}${attrs["w:lineRule"] === "exact" ? " pt" : " lines"}`);
     } else if (name === "w:pStyle" || name === "w:rStyle") changes.push(`Style: ${val ?? "Default"}`);
-    else if (name === "w:shd") changes.push(`Shading: ${attrs["w:fill"] ? `#${attrs["w:fill"]}` : "None"}`);
+    else if (name === "w:shd") changes.push(`Shading: ${val !== "nil" && attrs["w:fill"] && attrs["w:fill"] !== "auto" ? `#${attrs["w:fill"]}` : "None"}`);
     else if (name === "w:trHeight") changes.push(`Row height: ${val ? `${number(val, 20)} pt` : "Automatic"}`);
     else if (name === "w:tblW" || name === "w:tcW") changes.push(`Width: ${attrs["w:w"] && attrs["w:type"] !== "auto" ? `${number(attrs["w:w"], attrs["w:type"] === "pct" ? 50 : 1440)}${attrs["w:type"] === "pct" ? "%" : '"'}` : "Automatic"}`);
     else if (name === "w:pgSz") changes.push(`Page size: ${attrs["w:w"] && attrs["w:h"] ? `${number(attrs["w:w"], 1440)}" × ${number(attrs["w:h"], 1440)}"` : "Default"}`);

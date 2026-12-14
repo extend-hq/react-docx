@@ -9,7 +9,7 @@ import type {
   TableNode,
   TextStyle
 } from "@extend-ai/react-docx-doc-model";
-import { resolveFormFieldSourcePreview } from "@extend-ai/react-docx-doc-model";
+import { resolveFormFieldSourcePreview, tableCellBackgroundColor } from "@extend-ai/react-docx-doc-model";
 
 export * from "./line-metrics";
 export * from "./paragraph-breaks";
@@ -382,7 +382,7 @@ function tableToLayout(
       return {
         id: `${idPrefix}-r${rowIndex}-c${cellIndex}`,
         colSpan,
-        backgroundColor: cell.style?.backgroundColor ?? row.style?.backgroundColor,
+        backgroundColor: tableCellBackgroundColor(cell, row),
         paragraphs: paragraphBlocks
       };
     });

@@ -37,7 +37,7 @@ function blockImage(block: DocumentBlock, images?: BlockImages): ImageRunNode | 
 
 const highlights: Record<string, string> = {
   yellow: "#fff59d", green: "#bbf7d0", cyan: "#a5f3fc", magenta: "#f5d0fe",
-  red: "#fecaca", blue: "#bfdbfe", black: "#111827", white: "#ffffff",
+  red: "#ff0000", blue: "#bfdbfe", black: "#111827", white: "#ffffff",
 };
 
 function color(value?: string): string | undefined {

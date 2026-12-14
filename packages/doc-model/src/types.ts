@@ -539,6 +539,8 @@ export type TableAlignment = "left" | "center" | "right";
 
 export interface TableCellStyle {
   backgroundColor?: string;
+  /** A direct no-fill setting suppresses inherited shading. */
+  noShading?: boolean;
   gridSpan?: number;
   rowSpan?: number;
   vMergeContinuation?: boolean;

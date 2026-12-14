@@ -378,13 +378,13 @@ describe("rich document operations", () => {
     expect(agent.getProposal()!.accept({ matchReview: true }).ok).toBe(false);
     expect(bodyTexts(doc.getModel())).toEqual(["Keep", "<table>"]);
     const { model } = await loadDocx(
-      '<w:p><w:bookmarkStart w:id="1" w:name="mark"/><w:r><w:t>Fixed</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>' +
+      '<w:p><w:bookmarkStart w:id="1" w:name="mark"/><w:r><w:rPr><w:rPrChange w:id="4" w:author="Editor"><w:rPr/></w:rPrChange></w:rPr><w:t>Fixed</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>' +
         p("Editable")
     );
     const result = applyDocxOps(
       model,
       [
-        { op: "formatText", block: "body/0", style: { bold: true } },
+        { op: "formatText", block: "body/0", find: "ix", style: { bold: true } },
         { op: "formatText", block: "body/1", style: { italic: true } },
       ],
       { onRefusal: "skip" }

@@ -36,11 +36,65 @@ export function xmlTree(xml: string) {
     inner: (el: Element) => xml.slice(el.openEnd, el.closeStart),
   };
 }
-type Tree = ReturnType<typeof xmlTree>;
+export type Tree = ReturnType<typeof xmlTree>;
 const open = (el: Element) => el.openTag.replace(/\s*\/>$/, ">");
-const inside = (el: Element, content: string) =>
+export const inside = (el: Element, content: string) =>
   open(el) + content + `</${el.tagName}>`;
 const attr = (s: string) => escapeXmlText(s).replace(/"/g, "&quot;");
+
+const runContainers = new Set([
+  "w:ins", "w:moveTo", "w:hyperlink", "w:smartTag", "w:customXml",
+  "w:dir", "w:bdo", "w:sdt", "w:sdtContent",
+]);
+const characters = new Map([
+  ["w:tab", "\t"], ["w:br", "\n"], ["w:cr", "\n"],
+  ["w:noBreakHyphen", "\u2011"], ["w:softHyphen", "\u00ad"],
+]);
+
+/** Only current run content contributes to the offsets used by the editor. */
+export function visibleRuns(tree: Tree) {
+  let text = "";
+  const anchors: string[] = [];
+  const anchor = (xml: string) => anchors.push(text.length + ":" + xml);
+  const runs: {
+    el: Element;
+    properties?: Element;
+    link?: Element;
+    start: number;
+    end: number;
+    parts: { el: Element; text: string }[];
+  }[] = [];
+  function visit(parent: Element, link?: Element) {
+    for (const el of tree.children(parent)) {
+      if (runContainers.has(el.tagName)) {
+        if (el.tagName !== "w:hyperlink") anchor(el.openTag);
+        visit(el, el.tagName === "w:hyperlink" ? el : link);
+        if (el.tagName !== "w:hyperlink") anchor(el.tagName);
+      } else if (el.tagName === "w:r") {
+        const start = text.length;
+        let properties: Element | undefined;
+        const parts = [];
+        for (const child of tree.children(el)) {
+          if (child.tagName === "w:rPr") {
+            properties = child;
+            continue;
+          }
+          const value = child.tagName === "w:t"
+            ? decodeXmlText(tree.inner(child))
+            : characters.get(child.tagName) ?? "";
+          if (child.tagName !== "w:t") anchor(tree.raw(child));
+          parts.push({ el: child, text: value });
+          text += value;
+        }
+        if (text.length > start) runs.push({ el, properties, link, start, end: text.length, parts });
+      } else if (el.tagName !== "w:pPr") {
+        anchor(tree.raw(el));
+      }
+    }
+  }
+  visit(tree.root);
+  return { text, runs, anchors };
+}
 
 export function revisionWriter(
   parts: Iterable<string>,
@@ -125,6 +179,10 @@ function pieces(tree: Tree): Piece[] {
   return result;
 }
 
+function commentMarker(piece: Piece): boolean {
+  return /^<w:comment(?:RangeStart|RangeEnd|Reference)\b/.test(piece.xml);
+}
+
 function writePieces(
   items: Piece[],
   mark: Mark | undefined,
@@ -141,6 +199,13 @@ function writePieces(
     };
     do {
       const piece = items[i]!;
+      // A new annotation must survive independently of the inserted text.
+      if (mark === "ins" && commentMarker(piece)) {
+        flush();
+        group += piece.run ? inside(piece.run, piece.props + piece.xml) : piece.xml;
+        i++;
+        continue;
+      }
       if (!piece.run) {
         if (
           mark &&
@@ -176,7 +241,8 @@ function writePieces(
                   .replace(/<\/w:instrText>$/, "</w:delInstrText>")
               : unit.xml;
         }
-      } while (i < items.length && items[i]!.run === piece.run);
+      } while (i < items.length && items[i]!.run === piece.run &&
+        !(mark === "ins" && commentMarker(items[i]!)));
       flushText();
       runs += inside(piece.run, piece.props + body);
     } while (i < items.length && items[i]!.wrapper === wrapper);
@@ -189,6 +255,45 @@ function writePieces(
 function paragraphProperties(tree: Tree) {
   const el = tree.children(tree.root).find((x) => x.tagName === "w:pPr");
   return el ? tree.raw(el) : "";
+}
+
+/** A range edit can split a run, but never moves existing revision boundaries. */
+function trackSourceFormatting(from: Tree, to: Tree, props: string, writer: Writer) {
+  const before = visibleRuns(from);
+  const after = visibleRuns(to);
+  if (before.text !== after.text || before.anchors.length !== after.anchors.length ||
+      before.anchors.some((anchor, i) => anchor !== after.anchors[i])) return;
+  const updates: { start: number; end: number; current: string; previous: string }[] = [];
+  let index = 0;
+  for (const run of after.runs) {
+    while (before.runs[index] && before.runs[index]!.end <= run.start) index++;
+    const old = before.runs[index];
+    if (!old || old.end < run.end) return;
+    if (old.link?.openTag !== run.link?.openTag && !before.anchors.length) return;
+    const previous = old.properties ? from.raw(old.properties) : "";
+    const current = run.properties ? to.raw(run.properties) : "";
+    if (current === previous) continue;
+    // Word has a single prior state per set of properties.
+    if (current.includes("<w:rPrChange")) continue;
+    if (previous.includes("<w:rPrChange")) return;
+    updates.push({
+      start: run.properties?.start ?? run.el.openEnd,
+      end: run.properties?.end ?? run.el.openEnd,
+      current, previous,
+    });
+  }
+  const properties = to.children(to.root).find(el => el.tagName === "w:pPr");
+  let cursor = properties?.end ?? to.root.openEnd;
+  const xml = to.raw(to.root);
+  let body = (properties ? xml.slice(to.root.openEnd, properties.start) : "") + props;
+  for (const { start, end, current, previous } of updates) {
+    const tree = xmlTree(current || "<w:rPr/>");
+    body += xml.slice(cursor, start) + inside(tree.root,
+      tree.inner(tree.root) + writer("rPrChange", previous || "<w:rPr/>")
+    );
+    cursor = end;
+  }
+  return inside(to.root, body + xml.slice(cursor, to.root.closeStart));
 }
 
 function trackFormatting(from: Piece[], to: Piece[], writer: Writer): string | undefined {
@@ -247,6 +352,27 @@ function trackFormatting(from: Piece[], to: Piece[], writer: Writer): string | u
   return xml;
 }
 
+/** Only coarsen plain text. Bookmarks, links and earlier revisions must stay in place. */
+function paragraphRewritten(
+  parts: { added?: boolean; removed?: boolean; value: Piece[] }[]
+): boolean {
+  let kept = 0;
+  let removed = 0;
+  let added = 0;
+  for (const part of parts) {
+    for (const piece of part.value) {
+      if (part.added && commentMarker(piece)) continue;
+      if (piece.text === undefined || piece.wrapper || piece.props.includes("<w:rPrChange")) return false;
+      if (!/^[\p{L}\p{M}\p{N}_]/u.test(piece.text)) continue;
+      if (part.removed) removed++;
+      else if (part.added) added++;
+      else kept++;
+    }
+  }
+  // Require a majority of both versions to change. Keep short local edits precise.
+  return removed > kept && added > kept && Math.max(removed, added) >= 3;
+}
+
 export function revisedParagraph(
   before: string,
   after: string,
@@ -257,7 +383,7 @@ export function revisedParagraph(
     to = xmlTree(after);
   let props = paragraphProperties(to);
   const original = paragraphProperties(from);
-  if (original !== props) {
+  if (original !== props && !props.includes("<w:pPrChange")) {
     const old = xmlTree(original || "<w:pPr/>");
     const previous = inside(
       old.root,
@@ -278,6 +404,8 @@ export function revisedParagraph(
       current.inner(current.root) + writer("pPrChange", previous)
     );
   }
+  const formatted = trackSourceFormatting(from, to, props, writer);
+  if (formatted !== undefined) return formatted;
   const oldPieces = pieces(from);
   const newPieces = pieces(to);
   if (
@@ -291,6 +419,14 @@ export function revisedParagraph(
   const parts = diffArrays(oldPieces, newPieces, {
     comparator: (a, b) => a.key === b.key,
   });
+  if (paragraphRewritten(parts)) {
+    return inside(
+      to.root,
+      props +
+        writePieces(oldPieces, "del", writer) +
+        writePieces(newPieces, "ins", writer)
+    );
+  }
   let content = "";
   let oldIndex = 0,
     newIndex = 0;
@@ -457,7 +593,7 @@ export function reviseTable(
     table.rows.map((row) => row.cells.map((c) => c.nodes[0]?.blockId ?? ""));
   const a = keys(original),
     b = keys(current);
-  if (JSON.stringify(a) === JSON.stringify(b)) return reviseParagraphs(before, after, writer);
+  if (JSON.stringify(a) === JSON.stringify(b)) return reviseCellContents(before, after, writer);
   const existing = new Set(a.flat()),
     remaining = new Set(b.flat());
   const rowKeys = (rows: string[][], other: Set<string>) =>
@@ -473,7 +609,7 @@ export function reviseTable(
     writer,
     (left, right, i, j) =>
       trackMembers(xmlTree(left), xmlTree(right), "tc", a[i]!, b[j]!, writer, (l, r) =>
-        reviseParagraphs(l, r, writer)
+        reviseCellContents(l, r, writer)
       )
   );
   const grid = (tree: Tree) =>
@@ -510,16 +646,17 @@ export function reviseTable(
   return result;
 }
 
-function reviseParagraphs(
+function reviseCellContents(
   before: string,
   after: string,
   writer: Writer
 ): string {
   const old = xmlTree(before),
     next = xmlTree(after);
-  function paragraphs(tree: Tree) {
+  function members(tree: Tree) {
     const found: Element[] = [];
     function visit(parent: Element) {
+      if (parent.tagName === "w:tc") found.push(parent);
       for (const child of tree.children(parent)) {
         if (child.tagName === "w:p") found.push(child);
         else if (
@@ -533,15 +670,36 @@ function reviseParagraphs(
     visit(tree.root);
     return found;
   }
-  const a = paragraphs(old),
-    b = paragraphs(next);
-  if (a.length !== b.length)
+  const a = members(old),
+    b = members(next);
+  if (a.length !== b.length || b.some((el, i) => el.tagName !== a[i]!.tagName))
     throw new Error("Cannot track a structural change inside a table cell.");
-  let result = after;
-  for (let i = b.length - 1; i >= 0; i--) {
-    const el = b[i]!;
-    const tracked = revisedParagraph(old.raw(a[i]!), next.raw(el), writer);
-    result = result.slice(0, el.start) + tracked + result.slice(el.end);
+  function cellProperties(tree: Tree, cell: Element) {
+    const props = tree.children(cell).find(el => el.tagName === "w:tcPr");
+    const children = props ? tree.children(props) : [];
+    const shading = children.find(el => el.tagName === "w:shd");
+    return { props, children, shading: shading && tree.raw(shading) };
   }
-  return result;
+  let result = "", cursor = 0;
+  for (const [i, el] of b.entries()) {
+    const prior = a[i]!;
+    if (el.tagName === "w:p") {
+      const previous = old.raw(prior), current = next.raw(el);
+      if (previous === current) continue;
+      result += after.slice(cursor, el.start) + revisedParagraph(previous, current, writer);
+      cursor = el.end;
+      continue;
+    }
+    const from = cellProperties(old, prior), to = cellProperties(next, el);
+    if (from.shading === to.shading || to.children.some(c => c.tagName === "w:tcPrChange")) continue;
+    const previous = from.children
+      .filter(c => !["w:cellIns", "w:cellDel", "w:cellMerge", "w:tcPrChange"].includes(c.tagName))
+      .map(old.raw).join("");
+    const change = writer("tcPrChange", "<w:tcPr>" + previous + "</w:tcPr>");
+    const props = to.props;
+    result += after.slice(cursor, props?.start ?? el.openEnd) +
+      (props ? inside(props, next.inner(props) + change) : "<w:tcPr>" + change + "</w:tcPr>");
+    cursor = props?.end ?? el.openEnd;
+  }
+  return result + after.slice(cursor);
 }

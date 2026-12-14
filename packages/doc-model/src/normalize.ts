@@ -5,8 +5,11 @@ import type {
   ImageRunNode,
   ParagraphChildNode,
   ParagraphNode,
-  TableCellContentNode
+  TableCellContentNode,
+  TextStyle
 } from "./types";
+import { decodeXmlText } from "./xml";
+import { normalizeCellShading } from "./table-shading";
 import { invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
 import { imageDataSource, isOpenDocumentModel } from "./opendocument";
 import { extractDocumentReviewSync } from "./review";
@@ -81,6 +84,31 @@ function normalizeTableCellContent(node: TableCellContentNode, context: Normaliz
   return normalizeDocNode(node, context) as TableCellContentNode;
 }
 
+function normalizeFontNames(paragraph: ParagraphNode): void {
+  const xml = paragraph.sourceXml;
+  if (!xml?.includes("&") || !/<w:rFonts\b[^>]*&/.test(xml)) return;
+  function normalize<T extends { style?: TextStyle }>(run: T): T {
+    if (!run.style) return run;
+    let style = run.style;
+    for (const key of [
+      "fontFamily", "sourceFontFamily",
+      "fontFamilyAscii", "fontFamilyHAnsi", "fontFamilyEastAsia", "fontFamilyCs",
+      "resolvedFontFamilyAscii", "resolvedFontFamilyHAnsi", "resolvedFontFamilyEastAsia", "resolvedFontFamilyCs",
+    ] as const) {
+      const value = style[key];
+      if (!value?.includes("&") || !xml!.includes(value)) continue;
+      const decoded = decodeXmlText(value);
+      if (decoded === value) continue;
+      if (style === run.style) style = { ...style };
+      style[key] = decoded;
+    }
+    return style === run.style ? run : { ...run, style };
+  }
+  paragraph.children = paragraph.children.map(child => child.type === "text" ? normalize(child) : child);
+  if (paragraph.sourceRunProvenance)
+    paragraph.sourceRunProvenance = { runs: paragraph.sourceRunProvenance.runs.map(normalize) };
+}
+
 function normalizeTrackedHighlights(paragraph: ParagraphNode): void {
   const xml = paragraph.sourceXml;
   if (!xml?.includes("<w:rPrChange") || !xml.includes("<w:highlight")) return;
@@ -127,6 +155,7 @@ function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
       ...(stateChanged ? { sourceXml: undefined, sourceTextPatch: undefined } : {}),
       children
     };
+    normalizeFontNames(normalized);
     normalizeTrackedHighlights(normalized);
     if (stateChanged) invalidated.add(normalized);
     return normalized;
@@ -149,6 +178,7 @@ function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
     ...(stateChanged ? { sourceXml: undefined, sourceTextPatches: undefined } : {}),
     rows
   };
+  normalizeCellShading(normalized);
   if (stateChanged) invalidated.add(normalized);
   return normalized;
 }

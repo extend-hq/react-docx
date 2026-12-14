@@ -47,6 +47,98 @@ async function call(turn: AgentTurnRequest, id: string, name: string, input: unk
 }
 
 describe("playground agent chat", () => {
+  it("offers one reference to the next turn without exposing its name or changing either document", async () => {
+    const { store, chat, respond } = await open();
+    const { model } = await loadDocx(p("Earlier text"));
+    const current = store.getModel();
+    await chat.attachReference({ name: "prior.docx", load: async () => model });
+    expect(chat.getState().reference?.status).toBe("ready");
+    await chat.send("Compare", CONFIG, { ...APPLY, readOnly: true });
+    const turn = respond.mock.calls[0]![0];
+    expect(turn.tools.map(tool => tool.name)).toEqual(["docx_read", "docx_find"]);
+    expect([turn.system, turn.prompt, turn.context].join(" ")).not.toContain("prior.docx");
+    expect(chat.getState().messages[0]).toMatchObject({ referenceName: "prior.docx" });
+    expect(chat.getState().reference).toBeUndefined();
+    const read = turn.tools.find(tool => tool.name === "docx_read")!;
+    expect((await read.execute({ reference: true })).content[0]?.text).toContain("Earlier text");
+    expect((await read.execute({})).content[0]?.text).toContain("Alpha");
+    await chat.send("Summarize", CONFIG, APPLY);
+    const second = respond.mock.calls[1]![0].tools.find(tool => tool.name === "docx_read")!;
+    expect((await second.execute({ reference: true })).isError).toBe(true);
+    expect(store.getModel()).toBe(current);
+    expect(bodyTexts(model)).toEqual(["Earlier text"]);
+  });
+
+  it.each(["remove", "replace", "reset", "load", "dispose"])("ignores a late reference parse after %s", async action => {
+    const { store, chat, respond } = await open();
+    const model = store.getModel();
+    let finish!: (value: typeof model) => void;
+    let signal!: AbortSignal;
+    const loading = chat.attachReference({ name: "slow.docx", load: controller => {
+      signal = controller;
+      return new Promise(resolve => { finish = resolve; });
+    } });
+    await chat.send("Compare", CONFIG, APPLY);
+    expect(respond).not.toHaveBeenCalled();
+    if (action === "load") store.load((await loadDocx(p("Replacement"))).model);
+    if (action === "reset") chat.reset();
+    if (action === "dispose") chat.dispose();
+    if (action === "remove") await chat.attachReference();
+    if (action === "replace") await chat.attachReference({ name: "new.docx", load: async () => model });
+    expect(signal.aborted).toBe(true);
+    finish(model);
+    await loading;
+    if (action === "replace") expect(chat.getState().reference).toEqual({ name: "new.docx", status: "ready" });
+    else if (action !== "dispose") expect(chat.getState().reference).toBeUndefined();
+  });
+
+  it("blocks a failed attachment until it is replaced or removed", async () => {
+    const { chat, respond } = await open();
+    await chat.attachReference({ name: "broken.docx", load: async () => { throw new Error(); } });
+    expect(chat.getState().reference?.status).toBe("failed");
+    await chat.send("Compare", CONFIG, APPLY);
+    expect(respond).not.toHaveBeenCalled();
+    await chat.attachReference();
+    await chat.send("Summarize", CONFIG, APPLY);
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["keep", "apply", "propose", "stale"])("handles an insertion decision without recreating the paragraph (%s)", async mode => {
+    const { model } = await loadDocx('<w:p><w:ins w:id="4" w:author="A"><w:r><w:t>Tuesday</w:t></w:r></w:ins><w:r><w:t> meeting</w:t></w:r></w:p>');
+    const store = createDocxMemoryStore(model);
+    const { chat, respond, replies } = chatOver(store);
+    const block = idAt(store.getModel(), 0);
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "edit", "docx_edit", { ops: [{ op: "replaceText", block, find: "Tuesday", replace: "Friday" }] });
+    });
+    await chat.send("Move the meeting to Friday", CONFIG, { ...APPLY, proposeEdits: mode === "propose" });
+    const conflict = replies()[0].conflicts![0];
+    expect(conflict.insertions).toEqual([{ id: "4", author: "A", text: "Tuesday" }]);
+    expect(store.getModel()).toBe(model);
+    if (mode === "stale") {
+      const changed = await loadDocx(p("New meeting"));
+      store.commit(() => changed.model);
+    }
+    const before = store.getModel();
+    conflict.decide(mode !== "keep");
+    if (mode === "apply") {
+      expect(bodyTexts(store.getModel())).toEqual(["Friday meeting"]);
+      expect(chat.revert(replies()[0].id)).toBe(true);
+      expect(store.getModel().nodes[0].sourceXml).toContain('w:id="4"');
+    } else if (mode === "propose") {
+      expect(bodyTexts(store.getModel())).toEqual(["Tuesday meeting"]);
+      expect(store.getModel().nodes[0].sourceXml).not.toContain('w:id="4"');
+      expect(bodyTexts(replies()[0].proposal!.preview)).toEqual(["Friday meeting"]);
+      replies()[0].proposal!.discard();
+      expect(bodyTexts(store.getModel())).toEqual(["Tuesday meeting"]);
+    } else {
+      expect(store.getModel()).toBe(before);
+    }
+    const after = store.getModel();
+    conflict.decide(true);
+    expect(store.getModel()).toBe(after);
+  });
+
   it("assembles streamed events, usage and document changes into one reply", async () => {
     const { store, chat, respond, replies } = await open();
     const block = idAt(store.getModel(), 1);
@@ -144,6 +236,31 @@ describe("playground agent chat", () => {
     expect(store.undo()).toBe(true);
     expect(bodyTexts(store.getModel())).toEqual(["Original"]);
     expect(store.canUndo()).toBe(false);
+  });
+
+  it("restores the original marked paragraphs when undoing a streamed append", async () => {
+    const { chat, store, respond, replies } = await open();
+    const tracked = { ...APPLY, streamEdits: true, trackChanges: true };
+    const append = async (...texts: string[]) => {
+      respond.mockImplementationOnce(async turn => {
+        await call(turn, "edit", "docx_edit", { ops: [
+          { op: "insertParagraphs", paragraphs: texts.map(text => ({ text })) },
+        ] });
+      });
+      await chat.send("Append", CONFIG, tracked);
+    };
+    await append("First ending");
+    const before = store.getModel();
+    await append("Next ending", "Last ending");
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Bravo", "First ending", "Next ending", "Last ending"]);
+    expect(chat.revert(replies()[1]!.id)).toBe(true);
+    expect(store.getModel().nodes).toEqual(before.nodes);
+    await append("Revised ending");
+    expect(chat.revert(replies()[0]!.id)).toBe(true);
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Bravo", "Revised ending"]);
+    const xml = store.getModel().nodes.map(node => node.sourceXml).join("");
+    expect(xml.match(/<w:ins\b/g)).toHaveLength(2);
+    expect(xml).not.toContain("First ending");
   });
 
   it("reports net changes across calls and reverts only the chosen turn", async () => {

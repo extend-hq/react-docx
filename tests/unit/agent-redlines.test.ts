@@ -19,6 +19,51 @@ async function documentXml(bytes: ArrayBuffer) {
 }
 
 describe("native agent revisions", () => {
+  it.each(["apply", "propose"] as const)(
+    "keeps a paragraph rewrite together through a second %s turn",
+    async (edits) => {
+      const original = "Click the text to edit it, or use Open to load a document.";
+      const replacement = "To extend is to reach beyond a boundary and make something larger, more capable, or more adaptable.";
+      const doc = await open(p(original));
+      const start = () => createDocxAgent(doc, { edits, trackChanges: true });
+      const rewrite = await start().callTool("docx_edit", {
+        ops: [{ op: "setText", block: "body/0", text: replacement }],
+      });
+      expect(rewrite.isError, rewrite.content[0]?.text).not.toBe(true);
+      const paragraphs = [{ text: "New first paragraph." }, { text: "New second paragraph." }];
+      const append = await start().callTool("docx_edit", {
+        ops: [{ op: "insertParagraphs", paragraphs }],
+      });
+      expect(append.isError, append.content[0]?.text).not.toBe(true);
+      const reopened = await openDocxAgentDocument(await doc.getDocxBytes());
+      const { revisions } = await extractDocumentReview(reopened.getModel());
+      expect(revisions.filter(r => r.scope === "text").map(r => [r.kind, r.text])).toEqual([
+        ["deletion", original],
+        ["insertion", replacement],
+        ...paragraphs.map(({ text }) => ["insertion", text]),
+      ]);
+      expect(revisions.filter(r => r.scope === "paragraph_mark").map(r => r.kind)).toEqual([
+        "insertion", "insertion",
+      ]);
+      expect(bodyTexts(reopened.getModel())).toEqual([replacement, ...paragraphs.map(p => p.text)]);
+    }
+  );
+
+  it("keeps small edits to a paragraph precise when given the whole text", async () => {
+    const doc = await open(p("Draft the initial plan for the meeting on Tuesday."));
+    const agent = createDocxAgent(doc, { trackChanges: true });
+    const result = await agent.callTool("docx_edit", {
+      ops: [{ op: "setText", block: "body/0", text: "Draft the final plan for the meeting on Friday." }],
+    });
+    expect(result.isError).not.toBe(true);
+    const reopened = await openDocxAgentDocument(await doc.getDocxBytes());
+    const { revisions } = await extractDocumentReview(reopened.getModel());
+    expect(revisions.map(r => [r.kind, r.text])).toEqual([
+      ["deletion", "initial"], ["insertion", "final"],
+      ["deletion", "Tuesday"], ["insertion", "Friday"],
+    ]);
+  });
+
   it("continues a pending replacement across turns and exports only the final wording", async () => {
     const doc = await open(p("Meet on Tuesday") + p("Notes"));
     const start = () => createDocxAgent(doc, { edits: "propose", trackChanges: { author: "Team" } });

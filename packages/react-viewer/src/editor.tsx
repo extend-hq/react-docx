@@ -1,6 +1,6 @@
 import { inlineDrawingEffectExtent, inlineDrawingEffectMargins } from "./inline-drawing-layout";
 import { textEffectCss, textEffectSvgAttributes } from "./text-effects";
-import { assignProposalColors, reviewRevisionColor } from "./review-presentation";
+import { assignProposalColors, groupTrackedChanges, reviewRevisionColor } from "./review-presentation";
 import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed } from "./review-model";
 import { safeHyperlink } from "./safe-hyperlink";
 import {
@@ -74,6 +74,7 @@ import {
   collectDuplicateDocModelBlockIds,
   ensureDocModelBlockIds,
   tableGridColumnBound,
+  tableCellBackgroundColor,
   resolveTableGridSkipCount,
   tableRowGridSkipCount,
   type DocModel,
@@ -277,7 +278,7 @@ const HIGHLIGHT_TO_CSS: Record<string, string> = {
   green: "#bbf7d0",
   cyan: "#a5f3fc",
   magenta: "#f5d0fe",
-  red: "#fecaca",
+  red: "#ff0000",
   blue: "#bfdbfe",
   black: "#111827",
   white: "#ffffff",
@@ -5553,6 +5554,8 @@ export interface DocxEditorViewerProps {
   revisionDisplay?: "balloons" | "inline";
   /** Includes text and block insertions in the margin when using balloons. */
   showInsertionBalloons?: boolean;
+  /** Show a changed paragraph break and its text as a single balloon. */
+  groupParagraphMarks?: boolean;
   /**
    * Custom renderer for tracked-change cards in the page gutter.
    */
@@ -37485,7 +37488,7 @@ function buildDocxThumbnailTableElement(params: {
         widthPx: Math.max(1, widthPx),
         heightPx: rowHeightPx,
         backgroundColor: normalizeDocxThumbnailColor(
-          cell.style?.backgroundColor ?? row.style?.backgroundColor
+          tableCellBackgroundColor(cell, row)
         ),
         runs: docxThumbnailCellTextRuns(cell, documentTheme),
       });
@@ -39931,9 +39934,7 @@ function renderHeaderNode(
                             : undefined
                         ),
                         verticalAlign: (cell.style?.verticalAlign === "center" ? "middle" : cell.style?.verticalAlign) ?? "top",
-                        backgroundColor:
-                          cell.style?.backgroundColor ??
-                          row.style?.backgroundColor,
+                        backgroundColor: tableCellBackgroundColor(cell, row),
                         minWidth: cellWidthPx ? `${cellWidthPx}px` : 0,
                         width:
                           cellWidthPx && columnSpan === 1
@@ -40337,6 +40338,7 @@ export function DocxEditorViewer({
   showTrackedChanges,
   revisionDisplay: requestedRevisionDisplay,
   showInsertionBalloons = false,
+  groupParagraphMarks = false,
   renderTrackedChangeCard,
   showComments,
   renderCommentCard,
@@ -40370,9 +40372,14 @@ export function DocxEditorViewer({
     assignProposalColors(documentReview(preview.model).revisions, documentReview(liveEditor.model).revisions);
     return collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce);
   }, [preview.model, liveEditor.model, liveEditor.documentLoadNonce]);
+  const previewComments = React.useMemo(() =>
+    previewChanges && preview.model.metadata.comments?.length
+      ? collectCommentsFromModel(preview.model, liveEditor.documentLoadNonce)
+      : liveEditor.comments,
+    [previewChanges, preview.model, liveEditor.documentLoadNonce, liveEditor.comments]);
   const sourceEditor = React.useMemo(() => previewChanges
-    ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges }
-    : liveEditor, [previewChanges, preview.model, liveEditor]);
+    ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges, comments: previewComments }
+    : liveEditor, [previewChanges, previewComments, preview.model, liveEditor]);
   if (previewChanges) showTrackedChanges = true;
   const revisionDisplay = requestedRevisionDisplay ?? (previewChanges ? "inline" : "balloons");
   const featureCanonicalTableIdsRef = React.useRef(new Set<string>());
@@ -44119,8 +44126,12 @@ export function DocxEditorViewer({
     };
 
     if (trackedChangesEnabled && revisionDisplay === "balloons") {
-      editor.trackedChanges.forEach((change) => {
-        if (!showInsertionBalloons && !trackedChangeUsesGutterBalloon(change)) {
+      const changes = groupParagraphMarks
+        ? groupTrackedChanges(editor.trackedChanges).map(group => group[0]!)
+        : editor.trackedChanges;
+      changes.forEach((change) => {
+        const structural = groupParagraphMarks && change.revision && change.revision.scope !== "text";
+        if (!showInsertionBalloons && !structural && !trackedChangeUsesGutterBalloon(change)) {
           return;
         }
 
@@ -44162,6 +44173,7 @@ export function DocxEditorViewer({
     editor.trackedChanges,
     pageNodeSegmentsByPage,
     showInsertionBalloons,
+    groupParagraphMarks,
     trackedChangesEnabled,
     revisionDisplay,
   ]);
@@ -63317,9 +63329,7 @@ export function DocxEditorViewer({
                           const cellWidthPx = node.style?.layout === "fixed" ? spannedWidthPx : tableCellPreferredWidthPx(cell, resolvedTableWidthPx);
 
                           const cellBackgroundColor =
-                            cell.style?.backgroundColor ??
-                            mergeSourceCell.style?.backgroundColor ??
-                            row.style?.backgroundColor;
+                            tableCellBackgroundColor(cell, row, mergeSourceCell);
                           const hasCustomCellRowHeight =
                             hasCustomRowHeight || hasResolvedRowHeight;
                           const mergedCellMarginTwips = mergeTableSpacing(
@@ -68773,6 +68783,8 @@ export function DocxEditorViewer({
                 {pageTrackedChanges.map((entry) => {
                   const trackedChange = entry.annotation.trackedChange;
                   const comment = entry.annotation.comment;
+                  const liveComment = comment && liveEditor.comments.find(item =>
+                    item.commentId === comment.commentId && item.blockId === comment.blockId);
                   const accentColor = trackedChange
                     ? trackedChangeAccentColor(
                         trackedChange.kind,
@@ -68971,16 +68983,13 @@ export function DocxEditorViewer({
                             </button>
                           ))}
                         </div>
-                      ) : comment ? (
+                      ) : comment && liveComment ? (
                         <button
                           type="button"
                           onClick={(event) => {
                             event.preventDefault();
                             event.stopPropagation();
-                            sourceEditor.setCommentResolved(
-                              sourceEditor.comments.find(entry => entry.id === comment.id) ?? comment,
-                              !comment.resolved
-                            );
+                            liveEditor.setCommentResolved(liveComment, !comment.resolved);
                           }}
                           style={{
                             marginTop: 4,
@@ -69026,8 +69035,9 @@ export function DocxEditorViewer({
                         documentTheme: editor.documentTheme,
                         pageIndex,
                         style: cardStyle,
-                        setResolved: (resolved) =>
-                          sourceEditor.setCommentResolved(sourceEditor.comments.find(entry => entry.id === comment.id) ?? comment, resolved),
+                        setResolved: (resolved) => liveComment
+                          ? liveEditor.setCommentResolved(liveComment, resolved)
+                          : { ok: false, reason: "stale" },
                       })
                     : defaultCard;
                   return (
@@ -69046,7 +69056,7 @@ export function DocxEditorViewer({
                       data-docx-gutter-connector-lane={entry.connectorLane}
                       data-docx-revision-kind={trackedChange?.revision?.kind}
                       data-docx-revision-scope={trackedChange?.revision?.scope}
-                      title={labelOnly ? trackedChange?.text : undefined}
+                      title={labelOnly ? trackedChange?.text : comment?.text}
                       ref={(element) => {
                         const elementKey = `${pageIndex}:${entry.annotation.id}`;
                         if (element) {

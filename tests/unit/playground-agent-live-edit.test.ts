@@ -596,6 +596,28 @@ describe("createLiveEdits", () => {
     expect(opened.texts()[0]).toBe("Fresh one");
   });
 
+  it("catches up to a buffered draft in a bounded number of whole-word previews", async () => {
+    const opened = await open();
+    const text = Array.from({ length: 800 }, (_, i) => `word${i}`).join(" ");
+    const input = { ops: [{ op: "insertParagraphs", paragraphs: [{ text }] }] };
+    const pending = callAgentTool(opened.live.tools, "docx_edit", input, { turnId: "draft" });
+    let frames = 0;
+    while (opened.waiting.length) {
+      opened.waiting.shift()!();
+      frames++;
+      expect(frames).toBeLessThanOrEqual(16);
+      const shown = opened.texts().at(-1)!;
+      expect(text.startsWith(shown)).toBe(true);
+      if (shown !== text) expect(shown.endsWith(" ")).toBe(true);
+    }
+    expect(frames).toBeGreaterThan(1);
+    expect((await pending).isError).toBeFalsy();
+    expect(opened.texts()).toEqual([...ORIGINAL, text]);
+    expect(opened.store.undo()).toBe(true);
+    expect(opened.texts()).toEqual(ORIGINAL);
+    expect(opened.store.canUndo()).toBe(false);
+  });
+
   it("shows nothing in a document that cannot be changed", async () => {
     const opened = await open(BODY, { readOnly: true });
     const input = {

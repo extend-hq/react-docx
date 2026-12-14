@@ -1,6 +1,7 @@
 import { Glass } from "@/skins/glass";
 import { AgentSymbol } from "@/skins/agent-symbol";
 import * as React from "react";
+import { parseDocxForViewer } from "@extend-ai/react-docx";
 import type {
   DocxBlockId,
   DocxDocumentStore,
@@ -10,6 +11,7 @@ import {
   ArrowLeft02Icon,
   ArrowRight01Icon,
   ArrowUp02Icon,
+  Attachment02Icon,
   BrainIcon,
   Cancel01Icon,
   Edit02Icon,
@@ -144,6 +146,12 @@ const UserRow = React.memo(function UserRow({
     <Message align="end">
       <MessageContent>
         <Bubble align="end" className="max-w-[88%]" variant="tinted">
+          {message.referenceName && (
+            <div className="flex min-w-0 items-center gap-1 text-xs">
+              <HugeiconsIcon icon={Attachment02Icon} aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="truncate">{message.referenceName}</span>
+            </div>
+          )}
           <BubbleContent className="whitespace-pre-wrap text-[13px]">
             {message.text}
           </BubbleContent>
@@ -218,6 +226,8 @@ function summarizeTool(part: ChatToolPart, writing: boolean): ToolSummary {
             ? "Could not read the document"
             : part.state === "abandoned"
               ? "Did not read the document"
+              : input.reference === true ? "Read the reference document"
+              : input.comments === true ? "Read reviewer comments"
               : typeof input.page === "number" ? `Read page ${input.page}`
               : input.outline === true
                 ? "Read the outline"
@@ -603,6 +613,30 @@ const AssistantRow = React.memo(function AssistantRow({
           </Marker>
         ) : null}
 
+        {!message.detached && !message.reverted && message.status === "done" && message.conflicts?.map(conflict =>
+          conflict.decision ? (
+            <p key={conflict.block} className="text-xs text-muted-foreground" role="status">{conflict.decision}</p>
+          ) : (
+            <section key={conflict.block} aria-label="Overlapping edit" className="space-y-2 rounded-lg border p-3 text-xs">
+              <button type="button" onClick={() => onReveal(conflict.block)} className="font-medium hover:underline">
+                {conflict.insertions.length === 1 ? "Earlier insertion" : "Earlier insertions"}
+              </button>
+              {conflict.insertions.map(item => (
+                <p key={item.id} className="whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+                  {item.author && <strong className="font-medium">{item.author} </strong>}“{item.text}”
+                </p>
+              ))}
+              <p className="font-medium">After this edit</p>
+              <p className="whitespace-pre-wrap wrap-anywhere">{conflict.replacement.after || "Remove the text"}</p>
+              <div className="flex flex-wrap gap-1">
+                <Button size="xs" disabled={readOnly} onClick={() => conflict.decide(true)}>
+                  {conflict.propose ? "Accept and propose edit" : "Accept and apply edit"}
+                </Button>
+                <Button size="xs" variant="ghost" onClick={() => conflict.decide(false)}>Keep original</Button>
+              </div>
+            </section>
+          )
+        )}
         {message.proposal && !message.detached && <ProposalCard proposal={message.proposal} readOnly={readOnly} />}
         {message.proposalDecision && <p className="text-xs text-muted-foreground" role="status">{message.proposalDecision}</p>}
         <ChangesCard message={message} onReveal={onReveal} onRevert={onRevert} />
@@ -803,6 +837,7 @@ function useDocumentSelection(chat: AgentChat): string | undefined {
 
 function Composer({
   chat,
+  reference,
   running,
   ready,
   readOnly,
@@ -814,6 +849,7 @@ function Composer({
   onOpenSettings,
 }: {
   chat: AgentChat;
+  reference: AgentChatState["reference"];
   running: boolean;
   ready: boolean;
   readOnly: boolean;
@@ -826,6 +862,8 @@ function Composer({
 }): React.ReactElement {
   const [draft, setDraft] = React.useState("");
   const inputRef = React.useRef<HTMLTextAreaElement>(null);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+  const waiting = !!reference && reference.status !== "ready";
   const selection = useDocumentSelection(chat);
 
   React.useEffect(() => {
@@ -833,7 +871,7 @@ function Composer({
   }, []);
 
   const submit = (): void => {
-    if (running || !draft.trim()) {
+    if (running || waiting || !draft.trim()) {
       return;
     }
     if (onSend(draft)) {
@@ -856,6 +894,19 @@ function Composer({
         </p>
       ) : null}
       <InputGroup className="rounded-xl **:[textarea]:min-h-10 **:[textarea]:max-sm:min-h-10">
+        {reference && (
+          <InputGroupAddon align="block-start" className="min-w-0 gap-1.5">
+            <HugeiconsIcon icon={File01Icon} aria-hidden="true" className="size-4 shrink-0" />
+            <span className="min-w-0 truncate text-xs" title={reference.name} role="status">
+              {reference.status === "loading" ? "Reading…" : reference.status === "failed"
+                ? "Could not read document" : reference.name}
+            </span>
+            <Button type="button" size="icon-xs" variant="ghost" aria-label="Remove reference"
+              onClick={() => void chat.attachReference()}>
+              <HugeiconsIcon icon={Cancel01Icon} aria-hidden="true" />
+            </Button>
+          </InputGroupAddon>
+        )}
         <InputGroupTextarea
           aria-label="Message the assistant"
           className="max-h-44 overflow-y-auto text-[13px] leading-relaxed [scrollbar-width:thin]"
@@ -880,6 +931,32 @@ function Composer({
           value={draft}
         />
         <InputGroupAddon align="block-end" className="gap-1.5 pt-0.5">
+          <input
+            type="file"
+            hidden
+            accept=".docx"
+            aria-label="Attach reference document"
+            ref={fileRef}
+            onChange={event => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = "";
+              if (!file) return;
+              void chat.attachReference({
+                name: file.name,
+                async load(signal) {
+                  const parsed = await parseDocxForViewer(file, { signal, loadEmbeddedFonts: false });
+                  parsed.dispose();
+                  return parsed.model;
+                },
+              });
+              inputRef.current?.focus({ preventScroll: true });
+            }}
+          />
+          <Button type="button" size="icon-xs" variant="ghost" aria-label="Attach reference"
+            title="Attach a read-only Word document for this message"
+            onClick={() => fileRef.current?.click()}>
+            <HugeiconsIcon icon={Attachment02Icon} aria-hidden="true" className="size-4!" />
+          </Button>
           <button
             className={cn(
               "flex h-6 min-w-0 max-w-[46%] items-center gap-1 rounded-md px-1.5 text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
@@ -932,7 +1009,7 @@ function Composer({
               <Button
                 aria-label="Send"
                 className={cn("rounded-full", BRAND_BUTTON)}
-                disabled={!draft.trim()}
+                disabled={waiting || !draft.trim()}
                 size="icon-sm"
                 type="submit"
               >
@@ -1027,6 +1104,7 @@ export const AgentPanel = React.memo(function AgentPanel({
   );
 
   const send = (prompt: string): boolean => {
+    if (state.reference && state.reference.status !== "ready") return false;
     if (!ready) {
       setView("settings");
       return false;
@@ -1143,6 +1221,7 @@ export const AgentPanel = React.memo(function AgentPanel({
           )}
           <Composer
             chat={chat}
+            reference={state.reference}
             modelName={modelName}
             onOpenSettings={openSettings}
             onSend={send}

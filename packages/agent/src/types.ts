@@ -59,6 +59,14 @@ export type DocxOp =
   | ({ op: "splitParagraph"; ids?: DocxBlockId[] } & DocxTextTarget)
   | { op: "joinParagraphs"; block: DocxBlockId; next: DocxBlockId; text?: string }
   | ({ op: "formatText"; style: DocxTextStyle } & DocxBlockTarget)
+  | {
+      op: "formatTableCells";
+      block: DocxBlockId;
+      /** One-based cell, row, column, inclusive range, or "all". */
+      range: string;
+      /** RGB hex color or "none" to clear shading. */
+      backgroundColor: string;
+    }
   | ({ op: "addComment"; text: string; author?: string } & DocxBlockTarget)
   | {
       op: "insertTable";
@@ -169,6 +177,9 @@ export interface DocxOpError {
   block?: DocxBlockId;
   /** With `protected_content`: what the edit would have dropped. */
   protected?: DocxProtectedKind[];
+  /** Earlier insertions the edit would overwrite. Only the host can resolve them. */
+  insertions?: { id: string; author?: string; text: string }[];
+  replacement?: { before: string; after: string };
 }
 
 export interface DocxOpResult {

@@ -1,18 +1,21 @@
 import { withLists } from "./numbering";
+import { bodyRanges } from "./body-ranges";
 import { withRevisionLinks, retainSourceDrawingXml, type DocModel, type ImageRunNode } from "@extend-ai/react-docx-doc-model";
-import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
+import { packageToArrayBuffer, parseDocx, type OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import { initWasm, wasmCanPreserveImagePaintSource, mapsToWasmPackage, wasmModelToDocumentXml, wasmSerializeDocx } from "@extend-ai/react-docx-wasm";
 import { prepareModelForSerialization } from "./prepare-model";
+export { prepareModelForSerialization };
 
 export async function modelToDocumentXml(
   model: DocModel,
   basePackage?: OoxmlPackage
 ): Promise<string> {
   await initWasm();
-  return wasmModelToDocumentXml(
+  const xml = await wasmModelToDocumentXml(
     prepareModelForSerialization(retainSourceDrawingXml(model, basePackage)),
     basePackage ? mapsToWasmPackage(basePackage) : undefined
   );
+  return bodyRanges(model, basePackage)?.restore(xml) ?? xml;
 }
 
 export async function serializeDocModel(
@@ -21,7 +24,6 @@ export async function serializeDocModel(
 ): Promise<OoxmlPackage> {
   await initWasm();
   const bytes = await serializeDocx(model, basePackage);
-  const { parseDocx } = await import("@extend-ai/react-docx-ooxml-core");
   return parseDocx(bytes);
 }
 
@@ -32,7 +34,16 @@ export async function serializeDocx(
   await initWasm();
   basePackage = withRevisionLinks(basePackage,model.metadata.sourcePartNames?.document,model.metadata.revisionLinks);
   basePackage = withLists(model, basePackage);
-  return wasmSerializeDocx(prepareModelForSerialization(retainSourceDrawingXml(model, basePackage)), basePackage ? mapsToWasmPackage(basePackage) : undefined);
+  const bytes = await wasmSerializeDocx(prepareModelForSerialization(retainSourceDrawingXml(model, basePackage)), basePackage ? mapsToWasmPackage(basePackage) : undefined);
+  const ranges = bodyRanges(model, basePackage);
+  if (!ranges) return bytes;
+  const pkg = await parseDocx(bytes);
+  const part = pkg.parts.get(ranges.name);
+  if (!part) return bytes;
+  const content = ranges.restore(part.content);
+  if (content === part.content) return bytes;
+  pkg.parts.set(ranges.name, { ...part, content });
+  return packageToArrayBuffer(pkg);
 }
 
 export async function canPreserveImagePaintSource(

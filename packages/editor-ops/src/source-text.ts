@@ -10,7 +10,7 @@ import {
   setXmlAttribute,
   xmlAttribute,
   type XmlElementRange,
-} from "./xml";
+} from "@extend-ai/react-docx-doc-model";
 
 /**
  * Markup whose text is not changed by rewriting a `w:t` where it stands:
@@ -243,6 +243,26 @@ function readMarkup(xml: string): Markup | undefined {
   };
 }
 
+/** Only expose text insertions whose visible runs still match the source. */
+export function pendingTextInsertions(paragraph: ParagraphNode) {
+  const xml = paragraph.sourceXml;
+  if (!xml?.includes("<w:ins") || paragraph.sourceTextPatch || !isPlainText(paragraph.children)) return [];
+  const markup = readMarkup(xml);
+  if (!markup || !spells(markup.pieces, paragraph.children)) return [];
+  const text = new Map<XmlElementRange, string>();
+  for (const piece of markup.pieces) {
+    const parent = markup.insertions.get(piece.element.start);
+    if (parent) text.set(parent, (text.get(parent) ?? "") + piece.text);
+  }
+  return Array.from(text, ([element, value]) => ({
+    element,
+    id: xmlAttribute(element.openTag, "w:id"),
+    author: xmlAttribute(element.openTag, "w:author"),
+    text: value,
+    xml: xml.slice(element.start, element.end),
+  }));
+}
+
 function isPlainText(
   children: ParagraphNode["children"]
 ): children is TextRunNode[] {
@@ -430,14 +450,14 @@ function runsFor(tokens: Token[], from: TextRunNode): TextRunNode[] {
   });
 }
 
-function provenanceOf(
+export function provenanceOf(
   runs: TextRunNode[]
 ): NonNullable<ParagraphNode["sourceRunProvenance"]> {
   return {
     runs: runs.map((run) => ({
       style: cloneStyle(run.style),
       link: run.link,
-      noteReference: undefined,
+      noteReference: run.noteReference,
     })),
   };
 }
@@ -661,6 +681,13 @@ function withPatchedText(
   };
 }
 
+/** Materialize any deferred text before changing the properties of its runs. */
+export function currentParagraphXml(source: ParagraphNode): string | undefined {
+  if (!source.sourceTextPatch || !source.sourceXml) return source.sourceXml;
+  if (!isPlainText(source.children)) return;
+  return withPatchedText(source.sourceXml, source.children)?.xml;
+}
+
 /**
  * Changes a paragraph's text by rewriting the text elements of its original
  * markup and nothing else, so that everything around them is saved exactly as
@@ -686,7 +713,8 @@ export function editParagraphSourceText(
   target: ParagraphNode["children"],
   text: string,
   insertedStyle: TextStyle | undefined,
-  preserveTextRevisions = false
+  preserveTextRevisions = false,
+  inheritReplacedRun = false
 ): ParagraphNode | undefined {
   styleKeys = new WeakMap();
   if (
@@ -844,17 +872,25 @@ export function editParagraphSourceText(
       first >= 0 ? { index: first, where: "in" } : { index: 0, where: "instead" }
     );
   } else {
-    // The run the new text can join: the one before it, one whose text it
-    // replaces, or the one after it. The first that gives the formatting the
-    // editor shows is used, and a run that already holds text comes before
-    // the run of a tab or a break, which would need a new text element.
+    // Prefer the affected run for replacements so annotations still enclose
+    // the new text even when the preceding run has identical formatting.
     const receivers: Array<{ index: number; where: Where }> = [];
     const consider = (index: number, where: Where): void => {
+      // A replacement just after another author's insertion belongs to
+      // the adjacent plain run, even when the two share their formatting.
+      if (markup.insertions.has(pieces[index]!.element.start) &&
+          offsets[index]! + pieces[index]!.text.length <= start) return;
       if (!receivers.some((r) => r.index === index && r.where === where)) {
         receivers.push({ index, where });
       }
     };
     for (const kind of ["text", "character"] as const) {
+      if (inheritReplacedRun && start < end) {
+        const affected = pieces.findIndex((piece, i) =>
+          piece.kind === kind && offsets[i]! <= start && start < offsets[i]! + piece.text.length
+        );
+        if (affected >= 0) consider(affected, kind === "text" ? "in" : "instead");
+      }
       pieces.forEach((piece, index) => {
         const from = offsets[index]!;
         if (piece.kind === kind && from < start && start <= from + piece.text.length) {

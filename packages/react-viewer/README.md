@@ -122,7 +122,7 @@ Create a fresh agent each turn on the same store. Choose `edits: "propose"` for 
 
 ### Editing operations
 
-The same `docx_edit({ ops })` call runs all eleven operations. Use block IDs from `docx_read` or `docx_find`. To inspect styling, pass `formatting: true` to `docx_read`. The additional tags count toward the read limit. A property marked `mixed` varies within the paragraph.
+Batch operations in one `docx_edit({ ops })` call. Use block IDs from `docx_read` or `docx_find`. To inspect styling, pass `formatting: true` to `docx_read`. The additional tags count toward the read limit. A property marked `mixed` varies within the paragraph. Formatting-only calls report status and refusals without repeating unchanged text. The host still receives per-operation results and touched IDs in `structuredContent`.
 
 | Operation | What it changes |
 | --- | --- |
@@ -133,13 +133,14 @@ The same `docx_edit({ ops })` call runs all eleven operations. Use block IDs fro
 | `setParagraphStyle` | Set `heading`, `align` or `layout`. Layout covers spacing, indents, background, lists, page breaks before a paragraph, and keeping lines or paragraphs together. |
 | `insertTable` | Insert rectangular `rows` of text cells before or after a body block. Omit both anchors to append. |
 | `editTable` | Use the table ID with `insertRow`, `deleteRow`, `insertColumn` or `deleteColumn`. The one-based `index` selects the position. Insert at count plus one to append. Optional `values` supplies one string per new cell. |
+| `formatTableCells` | Shade full cells with the table ID, `range` and `backgroundColor` (`#RRGGBB` or `"none"` to clear). This preserves text highlights and paragraph backgrounds. Formatted reads show cell shading as `cellFill`. |
 | `addComment` | Anchor a Word comment to a quote or an entire simple body paragraph. The host controls the author through `commentAuthor`, which defaults to `trackChanges.author` or `Assistant`. |
 
 ```ts
 const agent = createDocxAgent(store, {
   edits: "propose",
   trackChanges: { author: "Editorial assistant" },
-  operations: ["formatText", "setParagraphStyle"],
+  operations: ["formatText", "setParagraphStyle", "formatTableCells"],
 });
 
 await agent.callTool("docx_edit", {
@@ -150,13 +151,25 @@ await agent.callTool("docx_edit", {
 });
 ```
 
-Omit `operations` to expose every operation. An empty array disables writing. Restricted calls are checked before execution, including streaming previews. Page insertion requires `insertParagraphs`. A batch containing a disabled operation is refused as a whole. Within an allowed batch, check `structuredContent.refused` for individual errors.
+Use one operation per contiguous fill. Ranges use the one-based positions shown in reads. Use `"all"` for a whole table, `"r1"` for a row, `"c2"` for a column, or `"r1c2"` for a cell. Two endpoints form an inclusive range such as `"r2:r5"`, `"c1:c3"` or `"r2c1:r5c3"`. A cell with an existing pending property revision requires review before its shading can change.
+
+```ts
+await agent.callTool("docx_edit", {
+  ops: [{ op: "formatTableCells", block: tableId, range: "r1", backgroundColor: "#C6EFCE" }],
+});
+```
+
+Omit `operations` to expose every operation. An empty array disables writing. Restricting operations also removes unused schema fields and descriptions. Restricted calls are checked before execution, including streaming previews. Page insertion requires `insertParagraphs`. A batch containing a disabled operation is refused as a whole. Within an allowed batch, check `structuredContent.refused` for individual errors.
 
 Use `occurrence` to disambiguate repeated quotes. Style keys you omit keep their current values. Clear emphasis with `false`, a highlight with `"none"`, a raised or lowered baseline with `"baseline"`, and a link with `""`. Use `layout.list` with `"bullet"`, `"decimal"` or `"none"`. List levels start at zero. A negative `firstLinePt` creates a hanging indent.
+
+`formatText` and `setParagraphStyle` can format bookmarked paragraphs and visible tracked insertions in place, including paragraphs inside tables. Deleted content stays untouched. A text replacement lock still permits formatting when the editor can preserve the original markup. For a page-wide highlight, target each visible body paragraph and cell paragraph returned by the page read. Use the visible quote for a paragraph that spans pages.
 
 The operations target the document body. Resizing requires a rectangular table without merged cells, nested tables or pending structural revisions. Comment creation requires an unannotated source paragraph with simple runs. The tools refuse edits that would discard protected markup under the default loss policy. New structural or formatting edits appear when the tool call completes.
 
 ### Reading and streaming
+
+Use `docx_read({ tables: true })` to locate tables by ID, dimensions and a short first-row preview. Pass `limit` to bound the number of blocks in a read or the number of matches in a search. For a single block, use `docx_read({ from: block, limit: 1 })`. Send only the result's text `content` to the model and keep `structuredContent` for the app.
 
 For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block id with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` to continue from the same character boundary. Your harness controls how much conversation history to retain across calls.
 
@@ -195,6 +208,10 @@ Use `onStreamText` for transient visual feedback. Each callback identifies the b
 With a live editor, `agent.getContext()` provides the current selection and visible blocks.
 
 ### Reviewing proposed edits
+
+For a table translation, edit each visible cell paragraph in place. The read and find tools return `continues` and `continuedBy` when adjacent tables have matching columns and a repeated header marked deleted. These hints leave both tables intact.
+
+Text beside an earlier Word revision is editable. If a replacement would overwrite a pending insertion, the tool returns a refusal with `block`, `insertions` and `replacement`. Show the earlier wording, author and requested replacement to the reviewer. Only after their explicit decision, call `resolveDocxInsertionConflict(store, conflict, options)` from the host. Pass the same `edits` and `trackChanges` settings as the turn. The call returns `undefined` if the change no longer fits. In proposal mode it accepts the earlier insertion immediately and returns the new edit in `proposal` for separate review. Keeping the original requires no call.
 
 Each proposal turn reads and edits the pending wording. `agent.getProposal()` returns the same open review while the store, author metadata, comment author, allowed operations and loss policy match. A follow-up can revise an earlier suggestion. Word receives the changes from the original to the final wording. Accepting the review takes one undo step. Accepting or discarding closes it.
 
@@ -236,6 +253,8 @@ const editor = createDocxAgent(store, { edits: "apply", trackChanges });
 ```
 
 Direct edits write ordinary content by default. Pass `trackChanges: true` to use the default author. You can also supply an ISO timestamp as `trackChanges.date`. To display tracked direct edits inline, set `showTrackedChanges` and `revisionDisplay="inline"` on `DocxEditorViewer`. Native redlines appear when an edit tool call completes. The same options work with any harness using the document tools.
+
+For substantial plain-text rewrites, the agent records the old and new paragraph text as one deletion and one insertion. Smaller edits retain word-level revisions. Word stores changed paragraph breaks separately. In balloon view, pass `groupParagraphMarks` to display a break with its related text. Use `groupTrackedChanges(editor.trackedChanges).length` for the matching review count. Text insertions remain visible inline. Set `showInsertionBalloons` to repeat them in the margin.
 
 In edit mode, clicking into the document returns you to the underlying text while a proposal is pending. The preview returns when you leave the document. Both the editor download and `getDocxBytes()` on a document opened with `openDocxAgentDocument` include pending revisions. If your typing conflicts with a proposal, resolve it in the review controls before downloading.
 

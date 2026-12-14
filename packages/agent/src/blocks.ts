@@ -4,7 +4,7 @@ import type {
   TableCellContentNode,
   TableNode,
 } from "@extend-ai/react-docx-doc-model";
-import { xmlTree } from "./revision-xml";
+import { sourceTableCells } from "@extend-ai/react-docx-doc-model";
 import type { DocxBlockId } from "./types";
 
 export interface DocxBlockEntry {
@@ -48,38 +48,9 @@ const TAGGED = /^[0-9a-f]{3}\//;
 
 export function deletedTableCells(table: TableNode) {
   if (!table.sourceXml?.includes("<w:cellDel")) return;
-  const tree = xmlTree(table.sourceXml);
-  const rows = tree
-    .children(tree.root)
-    .filter(
-      (r) =>
-        r.tagName === "w:tr" &&
-        !tree
-          .children(r)
-          .some(
-            (p) =>
-              p.tagName === "w:trPr" &&
-              tree.children(p).some((change) => change.tagName === "w:del")
-          )
-    );
-  if (rows.length !== table.rows.length) return;
-  return rows.map((r, i) => {
-    const cells = tree.children(r).filter((c) => c.tagName === "w:tc");
-    if (cells.length !== table.rows[i]!.cells.length) return new Set<number>();
-    return new Set(
-      cells.flatMap((c, j) =>
-        tree
-          .children(c)
-          .some(
-            (p) =>
-              p.tagName === "w:tcPr" &&
-              tree.children(p).some((change) => change.tagName === "w:cellDel")
-          )
-          ? [j]
-          : []
-      )
-    );
-  });
+  return sourceTableCells(table)?.map(row => new Set(
+    row.flatMap(({ children }, i) => children.some(el => el.tagName === "w:cellDel") ? [i] : [])
+  ));
 }
 
 export function indexDocxBlocks(model: DocModel): DocxBlockIndex {

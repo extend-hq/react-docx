@@ -1,6 +1,10 @@
 import { initWasm } from "@extend-ai/react-docx-wasm";
 import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type LiveEdits } from "./live-edit";
-import type { DocxProposal } from "./proposal";
+import { createDocxProposal, type DocxProposal } from "./proposal";
+import { acceptDocxTextInsertion, applyDocxOps } from "./apply";
+import { findDocxBlock, indexDocxBlocks } from "./blocks";
+import { paragraphText } from "./text";
+import type { DocxOpError } from "./types";
 import { createDocxSession, type DocxSessionOptions } from "./session";
 import type { DocxDocumentStore } from "./store";
 import { createToolTurn, type AgentToolSet } from "@extend-ai/agent-core";
@@ -56,6 +60,61 @@ function rememberReview(store: DocxDocumentStore, key: string, proposal: DocxPro
   });
 }
 
+/** A host decision, deliberately unavailable through the model's tool schema. */
+export function resolveDocxInsertionConflict(
+  store: DocxDocumentStore,
+  conflict: Required<Pick<DocxOpError, "block" | "insertions" | "replacement">>,
+  options: Pick<DocxAgentOptions, "trackChanges" | "edits" | "turnId"> = {}
+): { proposal?: DocxProposal } | undefined {
+  if (store.getReadOnlyReason() || options.edits === "off") return;
+  const { block, insertions, replacement } = conflict;
+  if (!insertions.length || replacement.before === replacement.after) return;
+  const current = store.getModel();
+  const entry = findDocxBlock(indexDocxBlocks(current), block);
+  if (entry?.node.type !== "paragraph" || paragraphText(entry.node) !== replacement.before) return;
+  const op = { op: "setText", block: entry.id, text: replacement.after } as const;
+  const retry = applyDocxOps(current, [op]);
+  if (retry.ok || !retry.error.insertions || retry.error.insertions.length !== insertions.length ||
+      !retry.error.insertions.every((item, i) => item.id === insertions[i]?.id &&
+        item.author === insertions[i]?.author && item.text === insertions[i]?.text)) return;
+  let resolved = current;
+  for (const insertion of insertions) {
+    const next = acceptDocxTextInsertion(resolved, block, insertion);
+    if (!next) return;
+    resolved = next;
+  }
+  const propose = options.edits === "propose";
+  const key = reviewKey(options);
+  const open = propose ? reviews.get(store)?.get(key) : undefined;
+  if (open && (open.touched.includes(entry.id) || !open.refresh().ok)) return;
+  const checked = applyDocxOps(resolved, [...(open?.ops ?? []), op]);
+  if (!checked.ok || checked.model === resolved) return;
+  const author = typeof options.trackChanges === "object" ? options.trackChanges : undefined;
+  let output = propose ? resolved : checked.model;
+  if (!propose && options.trackChanges) {
+    if (!store.agentRevisions) return;
+    try {
+      output = store.agentRevisions.record(resolved, checked.model, author ?? {});
+    } catch {
+      return;
+    }
+  }
+  if (!store.commit(model => model === current ? output : undefined, {
+    origin: "user", group: propose ? undefined : options.turnId,
+    label: propose ? "Accept earlier insertion" : "Accept earlier insertion and edit",
+  })) return;
+  if (!propose) return {};
+  const proposal = open ?? createDocxProposal(createDocxSession(store));
+  const added = proposal.add([op]);
+  if (!added.ok) {
+    if (store.getModel() === resolved) store.undo();
+    return;
+  }
+  rememberReview(store, key, proposal);
+  store.agentRevisions?.stage(proposal, author);
+  return { proposal };
+}
+
 /**
  * Creates tools for one model turn. Proposal turns on the same store with
  * matching authors and edit permissions continue the open review.
@@ -100,6 +159,9 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
   return {
     ...kit,
     ...bound,
+    instructions: kit.instructions + (edits !== "apply" ? "" : options.trackChanges
+      ? "\nDirect edits are recorded as Word revisions."
+      : "\nDirect edits are untracked. If asked for redlines or tracked changes, ask the user to enable proposals or change tracking before editing."),
     ...(live ? {
       stream: {
         handle(event: DocxToolStreamEvent) {

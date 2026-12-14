@@ -229,6 +229,9 @@ importers:
       '@extend-ai/react-docx-ooxml-core':
         specifier: workspace:*
         version: link:../ooxml-core
+      '@extend-ai/react-docx-serializer':
+        specifier: workspace:*
+        version: link:../serializer
       '@extend-ai/react-docx-wasm':
         specifier: workspace:*
         version: link:../wasm

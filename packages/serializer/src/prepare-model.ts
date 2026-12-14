@@ -45,7 +45,16 @@ function prepareTable(source: TableNode): TableNode {
     throw new Error(`Invalid collapsed table grid: ${projected.reason}`);
   }
   const table = projected.table;
-  const rows = mapUnchanged(table.rows, (row) => {
+  // Source property patches address physical rows, including pending deletions.
+  // Restore their positions only in the serialization snapshot.
+  let physicalRows = table.rows;
+  if (table.sourceXml && table.reviewRows?.length) {
+    physicalRows = table.rows.slice();
+    for (const { sourceIndex, row } of [...table.reviewRows].sort((a, b) => a.sourceIndex - b.sourceIndex)) {
+      physicalRows.splice(sourceIndex, 0, row);
+    }
+  }
+  const rows = mapUnchanged(physicalRows, (row) => {
     const cells = mapUnchanged(row.cells, (cell) => {
       const nodes = prepareNodes(cell.nodes);
       return nodes === cell.nodes ? cell : { ...cell, nodes };
@@ -57,7 +66,7 @@ function prepareTable(source: TableNode): TableNode {
     return paragraph === patch.paragraph ? patch : { ...patch, paragraph };
   });
   return rows === table.rows && sourceTextPatches === table.sourceTextPatches
-    ? table : { ...table, rows, sourceTextPatches };
+    ? table : { ...table, rows, sourceTextPatches, reviewRows: physicalRows === table.rows ? table.reviewRows : undefined };
 }
 
 function prepareNodes(nodes: DocNode[]): DocNode[] {

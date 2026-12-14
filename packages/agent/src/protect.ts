@@ -106,6 +106,20 @@ export function protectedKindsInTableFrame(
   );
 }
 
+export function protectedTableContents(table: TableNode): DocxProtectedKind[] {
+  const kinds = new Set(protectedKindsInTableFrame(table));
+  if (table.reviewRows?.length) kinds.add("trackedChange");
+  for (const row of table.rows) {
+    for (const cell of row.cells) {
+      for (const node of cell.nodes) {
+        const nested = node.type === "table" ? protectedTableContents(node) : protectedKindsInParagraph(node);
+        for (const kind of nested) kinds.add(kind);
+      }
+    }
+  }
+  return [...kinds];
+}
+
 /** Ranges with one end in this markup and the other end somewhere else. */
 export function openRangeKinds(xml: string | undefined): DocxProtectedKind[] {
   if (!xml) {

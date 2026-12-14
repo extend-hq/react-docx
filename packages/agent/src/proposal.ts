@@ -2,6 +2,7 @@ import { proposalSelection, type ProposalAcceptOptions, type ProposalSnapshot } 
 import { formattingSummary, layoutSummary } from "./format";
 import { findDocxBlock, indexDocxBlocks } from "./blocks";
 import { locateQuote, paragraphText } from "./text";
+import { cellBackground, shadingCells } from "./table-shading";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
 import {
   applyDocxOpsWithSteps,
@@ -47,8 +48,12 @@ export interface DocxProposalEdit {
 
 export interface DocxProposalSnapshot extends ProposalSnapshot<DocxProposalEdit> {}
 
+// Different sets of cells can have the same display summary and mixed colors.
+const shadingReview = new WeakMap<DocxProposalEdit, string>();
+
 export function matchesReview(edit: DocxProposalEdit, reviewed: DocxProposalEdit) {
-  return edit.before === reviewed.before && edit.context === reviewed.context;
+  return edit.before === reviewed.before && edit.context === reviewed.context &&
+    shadingReview.get(edit) === shadingReview.get(reviewed);
 }
 
 export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
@@ -136,6 +141,25 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
       before: properties(styles) || undefined,
       after: properties(op.style),
     };
+  }
+  if (op.op === "formatTableCells") {
+    if (node?.type !== "table") throw new Error("Missing table for shading review.");
+    const cells = shadingCells(node, op.range, message => new Error(message));
+    const fills = cells.map(({ row, column }) => cellBackground(node, row, column) ?? "none");
+    const first = cells[0]!.cell.nodes[0];
+    const sample = first?.type === "paragraph" ? paragraphText(first).trim().slice(0, 64) : "";
+    const scope = op.range === "all" ? "Whole table" : op.range.toUpperCase();
+    const edit = {
+      operation: op,
+      label: "Change cell shading",
+      context: [scope, cells.length + (cells.length === 1 ? " cell" : " cells"), sample].filter(Boolean).join(" · "),
+      before: new Set(fills).size === 1 ? fills[0] : "Mixed",
+      after: op.backgroundColor,
+    };
+    shadingReview.set(edit, JSON.stringify(cells.map(({ cell, row, column }, i) =>
+      [row, column, cell.nodes[0]?.blockId, fills[i]]
+    )));
+    return edit;
   }
   if (op.op === "editTable") {
     const label = {

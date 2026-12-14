@@ -70,7 +70,7 @@ const ALIGNMENTS = ["left", "center", "right", "justify"] as const;
 const MIN_INTERVAL_MS = 28;
 const MAX_INTERVAL_MS = 96;
 const INTERVAL_PER_COST = 3;
-const CATCH_UP_FRAMES = 64;
+const CATCH_UP_MS = 420;
 
 type Anchor = { after: DocxBlockId } | { before: DocxBlockId } | { end: true };
 
@@ -97,6 +97,7 @@ interface FollowedCall {
   behind: boolean;
   input?: PartialJson;
   wordsPerFrame: number;
+  finishBy?: number;
   drained?: () => void;
   execution?: Promise<AgentToolResult>;
   abandoned?: boolean;
@@ -471,6 +472,9 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     return count;
   };
 
+  const frameInterval = () =>
+    Math.min(MAX_INTERVAL_MS, Math.max(MIN_INTERVAL_MS, lastCostMs * INTERVAL_PER_COST));
+
   const show = (call: FollowedCall, immediate: boolean): boolean => {
     checkPreview(call);
     if (call.conflicts.size || call.detached || call.abandoned) return false;
@@ -479,7 +483,8 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     const ops = partialField(call.input, "ops");
     if (ops?.type !== "array") return false;
     if (fresh && !immediate) {
-      call.wordsPerFrame = Math.max(1, Math.ceil(pendingWordCount(call, ops.items) / CATCH_UP_FRAMES));
+      const frames = Math.floor(CATCH_UP_MS / frameInterval());
+      call.wordsPerFrame = Math.max(1, Math.ceil(pendingWordCount(call, ops.items) / frames));
     }
     const frame: WordFrame = { words: immediate ? Infinity : call.wordsPerFrame, pending: false };
     for (const [index, op] of ops.items.entries()) {
@@ -506,7 +511,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       if (!call.behind) {
         continue;
       }
-      call.behind = show(call, immediate);
+      call.behind = show(call, immediate || (call.finishBy !== undefined && started >= call.finishBy));
       if (!call.behind) call.drained?.();
       shown = true;
     }
@@ -522,11 +527,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     if (cancelScheduled) {
       return;
     }
-    const interval = Math.min(
-      MAX_INTERVAL_MS,
-      Math.max(MIN_INTERVAL_MS, lastCostMs * INTERVAL_PER_COST)
-    );
-    const wait = Math.max(0, lastShownAt + interval - now());
+    const wait = Math.max(0, lastShownAt + frameInterval() - now());
     cancelScheduled = schedule(() => {
       cancelScheduled = undefined;
       flush(false);
@@ -610,6 +611,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
   ): Promise<AgentToolResult> => {
     receiveInput(call, input);
     if (call.behind && !call.detached) {
+      call.finishBy = now() + CATCH_UP_MS;
       await new Promise<void>(resolve => {
         call.drained = resolve;
         flushSoon();

@@ -1,5 +1,5 @@
 import { editParagraphSourceText } from "./source-text";
-import { decodeXmlText, directChildElements, escapeXmlText, scanBalancedXml, setXmlAttribute } from "./xml";
+import { decodeXmlText, directChildElements, escapeXmlText, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
 import type {
   DocModel,
   FormFieldRunNode,
@@ -62,8 +62,12 @@ export interface InsertParagraphOptions {
 
 export interface UpdateTextOptions {
   preserveTextRevisions?: boolean;
+  /** A replacement inherits the affected run even at a formatting boundary. */
+  inheritReplacedRun?: boolean;
   insertedStyle?: TextStyle;
 }
+
+export { currentParagraphXml, pendingTextInsertions, provenanceOf } from "./source-text";
 
 function paragraphFromText(
   text: string,
@@ -489,7 +493,8 @@ function updatedParagraphNodeText(
       paragraph.children,
       text,
       options?.insertedStyle,
-      options?.preserveTextRevisions
+      options?.preserveTextRevisions,
+      options?.inheritReplacedRun
     );
     if (kept) return kept;
     paragraph.sourceXml = undefined;
@@ -796,6 +801,7 @@ function distributeTextAcrossRuns(
 
   const insertedRuns: TextRunNode[] = [];
   if (insertedText.length > 0) {
+    const replaced = options?.inheritReplacedRun ? splitAfter.left[0] : undefined;
     const previousRun = leftRuns[leftRuns.length - 1];
     const nextRun = rightRuns[0];
     const inferredLink =
@@ -807,9 +813,9 @@ function distributeTextAcrossRuns(
       type: "text",
       text: insertedText,
       style: cloneTextStyle(
-        options?.insertedStyle ?? previousRun?.style ?? nextRun?.style
+        options?.insertedStyle ?? (replaced ? replaced.style : previousRun?.style ?? nextRun?.style)
       ),
-      link: inferredLink,
+      link: replaced ? replaced.link : inferredLink,
     });
   }
 
@@ -1570,8 +1576,59 @@ export function updateTableCellParagraphTextRecursive(
     text,
     options
   );
-  const retainSource = (table: TableNode): void => {
-    if (!retainTableSource(table, sourceParagraph, updatedParagraph)) {
+  return replaceTableCellParagraph(model, tableIndex, rowIndex, cellIndex, sourceParagraph, updatedParagraph);
+}
+
+/** Disambiguate equal cell contents only when all physical paragraphs match. */
+function retainTableParagraphByPosition(
+  source: TableNode,
+  target: TableNode,
+  before: ParagraphNode,
+  after: ParagraphNode
+): boolean {
+  const xml = source.sourceXml;
+  if (!xml || !before.sourceXml || !after.sourceXml || after.sourceTextPatch) return false;
+  if (source.sourceTextPatches?.some(patch => patch.sourceParagraphXml === after.sourceXml)) return false;
+  const paragraphs: ParagraphNode[] = [];
+  function collect(table: TableNode) {
+    const rows = table.rows.slice();
+    for (const { sourceIndex, row } of [...(table.reviewRows ?? [])].sort((a, b) => a.sourceIndex - b.sourceIndex))
+      rows.splice(sourceIndex, 0, row);
+    for (const row of rows) for (const cell of row.cells) for (const node of cell.nodes) {
+      if (node.type === "table") collect(node);
+      else paragraphs.push(node);
+    }
+  }
+  collect(source);
+  const scan = scanBalancedXml(xml);
+  const elements = scan.elements.filter(el => el.tagName === "w:p");
+  if (scan.malformed || paragraphs.length !== elements.length ||
+    elements.some((el, i) => xml.slice(el.start, el.end) !== paragraphs[i]?.sourceXml)) return false;
+  const match = elements[paragraphs.indexOf(before)];
+  if (!match) return false;
+  target.sourceXml = xml.slice(0, match.start) + after.sourceXml + xml.slice(match.end);
+  const patches = source.sourceTextPatches?.filter(patch => patch.sourceParagraphXml !== before.sourceXml);
+  target.sourceTextPatches = patches?.length ? patches : undefined;
+  return true;
+}
+
+export function replaceTableCellParagraph(
+  model: DocModel,
+  tableIndex: number,
+  rowIndex: number,
+  cellIndex: number,
+  sourceParagraph: ParagraphNode,
+  updatedParagraph: ParagraphNode,
+  options?: { matchByPosition?: boolean; onDiscardSource?: (table: TableNode) => void }
+): DocModel {
+  const sourceTable = model.nodes[tableIndex];
+  if (sourceTable?.type !== "table") return model;
+  const sourceCell = sourceTable.rows[rowIndex]?.cells[cellIndex];
+  if (!sourceCell) return model;
+  const retainSource = (source: TableNode, table: TableNode): void => {
+    if (!retainTableSource(table, sourceParagraph, updatedParagraph) &&
+        !(options?.matchByPosition && retainTableParagraphByPosition(source, table, sourceParagraph, updatedParagraph))) {
+      options?.onDiscardSource?.(source);
       discardTableSourceXml(table);
     }
   };
@@ -1593,7 +1650,7 @@ export function updateTableCellParagraphTextRecursive(
           if (!updatedNodes) continue;
           const table = copyTableForCellTextEdit(node, rowIndex, cellIndex);
           table.rows[rowIndex].cells[cellIndex].nodes = updatedNodes;
-          retainSource(table);
+          retainSource(node, table);
           const nextNodes = [...nodes];
           nextNodes[nodeIndex] = table;
           return nextNodes;
@@ -1607,7 +1664,7 @@ export function updateTableCellParagraphTextRecursive(
   if (!updatedNodes) return model;
   const tableNode = copyTableForCellTextEdit(sourceTable, rowIndex, cellIndex);
   tableNode.rows[rowIndex].cells[cellIndex].nodes = updatedNodes;
-  retainSource(tableNode);
+  retainSource(sourceTable, tableNode);
   const nextNodes = [...model.nodes];
   nextNodes[tableIndex] = tableNode;
   return { ...model, nodes: nextNodes };
@@ -2085,4 +2142,4 @@ export function parseParagraphsFromClipboard(
   }
 }
 
-export { scanBalancedXml, decodeXmlText, escapeXmlText, type XmlElementRange } from "./xml";
+export { scanBalancedXml, decodeXmlText, escapeXmlText, setXmlAttribute, type XmlElementRange } from "@extend-ai/react-docx-doc-model";

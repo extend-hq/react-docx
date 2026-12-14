@@ -1,4 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
+import { startMockLlmServer } from "../../apps/playground/scripts/mock-llm-server.mjs";
 
 import { createZip } from "../unit/helpers/zip";
 
@@ -64,12 +67,12 @@ type AnnotationSummary = {
   canRedo: boolean;
 };
 
-function annotationDocx(): Buffer {
+function annotationDocx(documentXml = DOCUMENT_XML): Buffer {
   return Buffer.from(
     createZip([
       { name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
       { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
-      { name: "word/document.xml", content: DOCUMENT_XML },
+      { name: "word/document.xml", content: documentXml },
       {
         name: "word/_rels/document.xml.rels",
         content: DOCUMENT_RELATIONSHIPS_XML,
@@ -101,6 +104,81 @@ async function waitForSummary(
   await expect.poll(async () => predicate(await summary(page))).toBe(true);
   return summary(page);
 }
+
+test("reads comments and an attached reference, then exports only the reviewed body text", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "google", baseURLs: { google: url + "/v1beta" },
+      }));
+    }, server.url);
+    await page.goto("/");
+    const mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "current.docx", mimeType,
+      buffer: annotationDocx(DOCUMENT_XML.replace("<w:sectPr>", "<w:p><w:r><w:t>Next steps</w:t></w:r></w:p><w:sectPr>")),
+    });
+    const before = await waitForSummary(page, value => value.fileName === "current.docx" && value.commentCount === 1);
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    await button("Open agent").click();
+    const panel = page.getByRole("complementary", { name: "Assistant" });
+    const send = async (prompt: string, result: string) => {
+      await page.getByRole("textbox", { name: "Message the assistant" }).fill(prompt);
+      await button("Send").click();
+      await expect(panel).toContainText(result);
+    };
+    await send("read comments", "Please review this phrase.");
+    const chooser = page.waitForEvent("filechooser");
+    await button("Attach reference").click();
+    await (await chooser).setFiles({
+      name: "reference.docx", mimeType, buffer: annotationDocx(DOCUMENT_XML.replace("Before ", "Earlier body ")),
+    });
+    await expect(panel.getByText("reference.docx", { exact: true })).toBeVisible();
+    await send("read reference", "Earlier body");
+    await expect(button("Remove reference")).toHaveCount(0);
+    await expect(button("Send")).toBeVisible();
+    await page.getByRole("tab", { name: "Review", exact: true }).click();
+    await button("Export text copy").click();
+    const preview = page.getByRole("dialog").locator("pre");
+    await expect(preview).toHaveText("Before new and commented after. Next steps");
+    const download = page.waitForEvent("download");
+    await button("Save copy").click();
+    const saved = await download;
+    const parts = await parseDocx(await readFile((await saved.path())!));
+    expect(parts.parts.size).toBe(4);
+    expect(parts.parts.get("word/document.xml")?.content).toContain("Before new and commented after.");
+    expect([...parts.parts.values()].map(part => part.content).join("")).not.toMatch(/Earlier body|Please review|w:ins|w:comment/);
+    expect(await summary(page)).toEqual(before);
+
+    await button("Propose edits").click();
+    await page.getByRole("switch", { name: /Show comments/ }).setChecked(true);
+    const cards = page.locator('[data-docx-gutter-annotation="comment"]');
+    await expect(cards).toHaveCount(1);
+    await send('comment "Check timing." on "Next steps"', "ready for review");
+    await expect(cards.filter({ hasText: "Check timing." })).toBeVisible();
+    await expect.poll(async () => {
+      const left = (await panel.boundingBox())!.x;
+      return cards.evaluateAll((elements, edge) =>
+        elements.every(card => card.getBoundingClientRect().right <= edge), left);
+    }).toBe(true);
+    expect((await summary(page)).commentCount).toBe(1);
+    await button("Export text copy").click();
+    await expect(page.getByRole("dialog")).toContainText("Accept or reject");
+    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    await review.getByRole("button", { name: "Reject", exact: true }).click();
+    await expect(cards).toHaveCount(1);
+    expect(await summary(page)).toEqual(before);
+    await send('comment "Verify the date." on "Next steps"', "Verify the date.");
+    await expect(cards.filter({ hasText: "Verify the date." })).toBeVisible();
+    await review.getByRole("button", { name: "Accept", exact: true }).click();
+    await expect(cards).toHaveCount(2);
+    await waitForSummary(page, value => value.commentCount === 2 && value.canUndo);
+  } finally {
+    await server.close();
+  }
+});
 
 test("accepts and resolves annotations through export and fresh reopen", async ({
   context,
