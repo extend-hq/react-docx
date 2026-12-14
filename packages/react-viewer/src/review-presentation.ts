@@ -1,6 +1,6 @@
 import type { DocumentRevision, WordProperty } from "@extend-ai/react-docx-doc-model";
 
-const authorColors = new WeakMap<DocumentRevision, string>();
+const revisionColors = new WeakMap<DocumentRevision, string>();
 const palette = ["#7030a0", "#8064a2", "#c0509c", "#0070c0", "#c00000", "#9c6500", "#008080"];
 
 export function assignReviewAuthorColors(revisions: DocumentRevision[]): void {
@@ -8,13 +8,25 @@ export function assignReviewAuthorColors(revisions: DocumentRevision[]): void {
   for (const revision of revisions) {
     const author = revision.author ?? "";
     if (!authors.has(author)) authors.set(author, palette[authors.size % palette.length]);
-    authorColors.set(revision, authors.get(author)!);
+    revisionColors.set(revision, authors.get(author)!);
+  }
+}
+
+export function assignProposalColors(preview: DocumentRevision[], live: DocumentRevision[]): void {
+  // Proposed revisions have fresh Word IDs, even when the author also made earlier edits.
+  const existing = new Map(live.map(revision => [revision.sourceId, revision]));
+  for (const revision of preview) {
+    if (revision.sourceId === undefined) continue;
+    const original = existing.get(revision.sourceId);
+    if (original) copyReviewRevisionColor(original, revision);
+    else if (revision.kind === "insertion") revisionColors.set(revision, "#15803d");
+    else if (revision.kind === "deletion") revisionColors.set(revision, "#b91c1c");
   }
 }
 
 export function copyReviewRevisionColor(source: DocumentRevision, target: DocumentRevision): void {
-  const color = authorColors.get(source);
-  if (color) authorColors.set(target, color);
+  const color = revisionColors.get(source);
+  if (color) revisionColors.set(target, color);
 }
 
 export function reviewRevisionColor(revision?: DocumentRevision): string {
@@ -24,7 +36,7 @@ export function reviewRevisionColor(revision?: DocumentRevision): string {
     if (revision.kind === "deletion") return "#d97abc";
     if (revision.kind === "cell_merge") return "#c9a227";
   }
-  return (revision && authorColors.get(revision)) || palette[0];
+  return (revision && revisionColors.get(revision)) || palette[0];
 }
 
 export function reviewCellFill(revision: DocumentRevision): string | undefined {

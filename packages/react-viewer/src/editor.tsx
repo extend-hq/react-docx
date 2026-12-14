@@ -1,6 +1,6 @@
 import { inlineDrawingEffectExtent, inlineDrawingEffectMargins } from "./inline-drawing-layout";
 import { textEffectCss, textEffectSvgAttributes } from "./text-effects";
-import { reviewRevisionColor } from "./review-presentation";
+import { assignProposalColors, reviewRevisionColor } from "./review-presentation";
 import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed } from "./review-model";
 import { safeHyperlink } from "./safe-hyperlink";
 import {
@@ -40365,10 +40365,11 @@ export function DocxEditorViewer({
       return { model: liveEditor.model, error: error instanceof Error ? error.message : String(error) };
     }
   }, [revisions, revisionVersion, liveEditor.model, hidePreview]);
-  const previewChanges = React.useMemo(() => preview.model === liveEditor.model
-    ? undefined
-    : collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce),
-    [preview.model, liveEditor.model, liveEditor.documentLoadNonce]);
+  const previewChanges = React.useMemo(() => {
+    if (preview.model === liveEditor.model) return undefined;
+    assignProposalColors(documentReview(preview.model).revisions, documentReview(liveEditor.model).revisions);
+    return collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce);
+  }, [preview.model, liveEditor.model, liveEditor.documentLoadNonce]);
   const sourceEditor = React.useMemo(() => previewChanges
     ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges }
     : liveEditor, [previewChanges, preview.model, liveEditor]);

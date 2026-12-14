@@ -225,7 +225,7 @@ Use `renderReview` to provide your own design-system components. The callback re
 />
 ```
 
-Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. The viewer shows open proposals as inline redlines. The checkboxes control which edits **Accept selected** applies. Downloads include all pending changes until the review closes. Comments are saved as Word comments and can be managed separately from tracked changes.
+Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. By default, the viewer shows proposed text inline with green underlines for insertions and red strikethroughs for deletions. The checkboxes control which edits **Accept selected** applies. Downloads include all pending changes until the review closes. Comments are saved as Word comments and can be managed separately from tracked changes.
 
 Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
 

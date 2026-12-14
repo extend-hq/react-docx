@@ -568,8 +568,14 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       await expect(review).toHaveCount(1);
       await expect(review.locator("ins")).toHaveText(["early version", "first page", "second page"]);
       const canvas = page.getByTestId("docx-editor-viewer");
-      await expect(canvas.locator('[data-docx-tracked-change="deletion"]').first()).toBeVisible();
-      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').first()).toBeVisible();
+      const deletion = canvas.locator('[data-docx-tracked-change="deletion"]').filter({ hasText: "page one" }).first();
+      const proposedInsertion = canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: "first page" }).first();
+      await expect(deletion).toBeVisible();
+      await expect(deletion).toHaveCSS("text-decoration-line", "line-through");
+      await expect(deletion).toHaveCSS("color", "rgb(185, 28, 28)");
+      await expect(proposedInsertion).toBeVisible();
+      await expect(proposedInsertion).toHaveCSS("text-decoration-line", "underline");
+      await expect(proposedInsertion).toHaveCSS("color", "rgb(21, 128, 61)");
       await page.getByRole("tab", { name: "Review", exact: true }).click();
       const showRevisions = page.getByRole("switch", { name: /Show tracked changes/ });
       const balloons = canvas.locator('[data-docx-gutter-annotation="tracked-change"]');
@@ -685,6 +691,50 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
     }
   });
 }
+
+test("distinguishes a proposal from earlier revisions and applies the next direct edit immediately", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+    }, server.url);
+    await page.goto("/");
+    const xml = DOCUMENT_XML.replace(
+      "<w:r><w:t>Fidelity smoke page two</w:t></w:r>",
+      '<w:ins w:id="7" w:author="Assistant"><w:r><w:t>Earlier insertion</w:t></w:r></w:ins>'
+    );
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "revisions.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(xml),
+    });
+    const viewer = page.getByTestId("docx-editor-viewer");
+    const first = viewer.locator("[data-docx-paragraph-host]").first();
+    await expect(first).toHaveText("Fidelity smoke page one");
+    await page.getByRole("button", { name: "Open agent" }).click();
+    const mode = page.getByRole("button", { name: "Propose edits" });
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    const replace = async (text: string) => {
+      await page.getByRole("textbox", { name: "Message the assistant" }).fill(`replace "page one" with "${text}"`);
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+    };
+    await mode.click();
+    await replace("pending text");
+    const insertions = viewer.locator('[data-docx-tracked-change="insertion"]');
+    await expect(insertions.filter({ hasText: "pending text" })).toHaveCSS("color", "rgb(21, 128, 61)");
+    await expect(insertions.filter({ hasText: "Earlier insertion" })).toHaveCSS("color", "rgb(112, 48, 160)");
+    await review.getByRole("button", { name: "Reject", exact: true }).click();
+    await mode.click();
+    await expect(mode).toHaveAttribute("aria-pressed", "false");
+    await replace("direct text");
+    await expect(first).toHaveText("Fidelity smoke direct text");
+    await expect(viewer.locator("[data-docx-tracked-change]")).toHaveCount(0);
+    await expect(review).toHaveCount(0);
+  } finally {
+    await server.close();
+  }
+});
 
 test("edits unchanged text between two inline proposals at the clicked position", async ({ page }) => {
   const server = await startMockLlmServer({ chunkDelayMs: 0 });
