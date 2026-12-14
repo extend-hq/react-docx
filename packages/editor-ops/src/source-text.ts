@@ -126,16 +126,36 @@ function readMarkup(xml: string): Markup | undefined {
   let root: XmlElementRange | undefined;
   const visible: XmlElementRange[] = [];
   const insertions = new Map<number, XmlElementRange>();
-  let deletionEnd = -1;
+  const propertyRevisions = new Map<number, XmlElementRange[]>();
+  const inheritedProperties = (element: XmlElementRange): string => {
+    let value = xml.slice(element.start, element.end);
+    for (const revision of propertyRevisions.get(element.start) ?? []) {
+      value = value.slice(0, revision.start - element.start) + value.slice(revision.end - element.start);
+    }
+    return value;
+  };
+  let skippedEnd = -1;
   for (const element of scan.elements) {
-    if (element.start < deletionEnd) continue;
+    if (element.start < skippedEnd) continue;
     const parent = element.parentStart === undefined ? undefined : byStart.get(element.parentStart);
     const textRevision = parent?.tagName === "w:p" || parent?.tagName === "w:hyperlink";
-    if (textRevision && element.tagName === "w:del") {
-      deletionEnd = element.end;
+    // Preserve revisions in the source without copying them into newly typed runs.
+    if (parent?.tagName === "w:rPr" && (element.tagName === "w:rPrChange" ||
+        (parent.parentStart !== undefined && byStart.get(parent.parentStart)?.tagName === "w:pPr" &&
+          (element.tagName === "w:del" || element.tagName === "w:ins")))) {
+      const changes = propertyRevisions.get(parent.start) ?? [];
+      changes.unshift(element);
+      propertyRevisions.set(parent.start, changes);
+      skippedEnd = element.end;
       continue;
     }
-    const insertion = textRevision && element.tagName === "w:ins"
+    if ((textRevision && (element.tagName === "w:del" || element.tagName === "w:moveFrom")) ||
+        (parent?.tagName === "w:pPr" && element.tagName === "w:pPrChange") ||
+        (textRevision && /^w:move(?:From|To)Range(?:Start|End)$/.test(element.tagName))) {
+      skippedEnd = element.end;
+      continue;
+    }
+    const insertion = textRevision && (element.tagName === "w:ins" || element.tagName === "w:moveTo")
       ? element : parent && insertions.get(parent.start);
     if (insertion) insertions.set(element.start, insertion);
     visible.push(element);
@@ -205,12 +225,12 @@ function readMarkup(xml: string): Markup | undefined {
           paragraphProperties = element;
         }
       } else if (parent === paragraphProperties && element.tagName === "w:rPr") {
-        markProperties = xml.slice(element.start, element.end);
+        markProperties = inheritedProperties(element);
       }
       continue;
     }
     if (element.tagName === "w:rPr") {
-      runProperties.set(parent.start, xml.slice(element.start, element.end));
+      runProperties.set(parent.start, inheritedProperties(element));
       continue;
     }
     if (element.tagName === "w:t") {
@@ -252,7 +272,7 @@ export function pendingTextInsertions(paragraph: ParagraphNode) {
   const text = new Map<XmlElementRange, string>();
   for (const piece of markup.pieces) {
     const parent = markup.insertions.get(piece.element.start);
-    if (parent) text.set(parent, (text.get(parent) ?? "") + piece.text);
+    if (parent?.tagName === "w:ins") text.set(parent, (text.get(parent) ?? "") + piece.text);
   }
   return Array.from(text, ([element, value]) => ({
     element,
@@ -719,9 +739,9 @@ export function editParagraphSourceText(
   styleKeys = new WeakMap();
   if (
     !source.sourceXml ||
-    (!preserveTextRevisions && (source.reviewContent?.length || /<w:(?:ins|del)\b/.test(source.sourceXml))) ||
+    (!preserveTextRevisions && (source.reviewContent?.length || /<w:(?:ins|del|moveFrom|moveTo|rPrChange|pPrChange)\b/.test(source.sourceXml))) ||
     // Only deleted runs may be left out of the visible text.
-    source.reviewContent?.some(fragment => !/^<w:del\b/.test(fragment.sourceXml)) ||
+    source.reviewContent?.some(fragment => !/^<w:(?:del|moveFrom)\b/.test(fragment.sourceXml)) ||
     source.commentRanges?.length ||
     !isPlainText(source.children) ||
     !isPlainText(target)

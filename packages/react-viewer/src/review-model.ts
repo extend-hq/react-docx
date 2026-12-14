@@ -136,14 +136,22 @@ export function reviewChangeText(revision: DocumentRevision): string | undefined
   return reviewFormattingDescription(revision);
 }
 
-interface ReviewDisplay { model: DocModel; rowIndexes: Map<number, number[]>; paragraphIndexes: Map<number, number> }
+interface ReviewDisplay {
+  model: DocModel;
+  rowIndexes: Map<number, number[]>;
+  paragraphIndexes: Map<number, number>;
+  removedRows?: Map<number, Map<number, TableNode["rows"]>>;
+}
 const displayDocuments = new WeakMap<DocModel, Map<string, ReviewDisplay>>();
 const collapsedParagraphs = new WeakSet<ParagraphNode>();
+const removedParagraphs = new WeakSet<ParagraphNode>();
+export const reviewParagraphRemoved = (paragraph: ParagraphNode): boolean => removedParagraphs.has(paragraph);
 export const reviewParagraphCollapsed = (paragraph: ParagraphNode): boolean => collapsedParagraphs.has(paragraph);
 
-export function reviewDisplayModel(model: DocModel, display: "balloons" | "inline" = "inline"): ReviewDisplay {
+export function reviewDisplayModel(model: DocModel, display: "balloons" | "inline" = "inline", editable = false): ReviewDisplay {
   if (!wasmReviewReady() && typeof window !== "undefined") return { model, rowIndexes: new Map(), paragraphIndexes: new Map() };
-  const cached = displayDocuments.get(model)?.get(display);
+  const key = editable ? `edit-${display}` : display;
+  const cached = displayDocuments.get(model)?.get(key);
   if (cached) return cached;
   const review = documentReview(model);
   const removed = new Map<string, DocumentRevision[]>();
@@ -160,6 +168,7 @@ export function reviewDisplayModel(model: DocModel, display: "balloons" | "inlin
     copyReviewRevisionColor(revision, shifted);
     return shifted;
   };
+  const removedRows = new Map<number, Map<number, TableNode["rows"]>>();
   const rowIndexes = new Map<number, number[]>();
   const paragraphIndexes = new Map<number, number>();
   const cellFills = new Map<string, string>();
@@ -177,6 +186,7 @@ export function reviewDisplayModel(model: DocModel, display: "balloons" | "inlin
         }),
       };
       const data: ParagraphReview = { revisions: [], comments: [], containerRevision: revision };
+      if (editable) removedParagraphs.add(paragraph);
       paragraphs.set(paragraph, data);
       paragraphSources.set(paragraphKey(paragraph), data);
       return paragraph;
@@ -196,14 +206,25 @@ export function reviewDisplayModel(model: DocModel, display: "balloons" | "inlin
       return { ...cell, nodes, style: fill ? { ...cell.style, backgroundColor: fill } : cell.style };
     }) }));
     const indexes = rows.map((_, index) => index);
+    let deletedCount = 0;
     for (const revision of (display === "inline" ? removed.get(node.blockId ?? "") ?? [] : []).sort((a, b) => a.sourceIndex! - b.sourceIndex!)) {
       const table = revision.content?.find((n): n is TableNode => n.type === "table");
       const row = table?.rows[0];
       if (!row) continue;
-      const index = Math.min(revision.sourceIndex!, rows.length);
-      rows.splice(index, 0, { ...row, cells: row.cells.map((cell, ci) => ({ ...cell,
+      const removedRow = { ...row, cells: row.cells.map((cell, ci) => ({ ...cell,
         nodes: markRemoved(cell.nodes, revision, `${revision.id}/content/cell/${ci}`),
-      })) });
+      })) };
+      // Keep live row addresses stable. Removed rows have no editing target.
+      if (editable && topIndex !== undefined) {
+        const before = Math.max(0, Math.min(revision.sourceIndex! - deletedCount, rows.length));
+        const gaps = removedRows.get(topIndex) ?? new Map<number, TableNode["rows"]>();
+        gaps.set(before, [...(gaps.get(before) ?? []), removedRow]);
+        removedRows.set(topIndex, gaps);
+        deletedCount++;
+        continue;
+      }
+      const index = Math.min(revision.sourceIndex!, rows.length);
+      rows.splice(index, 0, removedRow);
       indexes.forEach((value, i) => { if (value >= index) indexes[i]++; });
       changed = true;
     }
@@ -212,7 +233,8 @@ export function reviewDisplayModel(model: DocModel, display: "balloons" | "inlin
     return { ...node, rows };
   };
   const nodes = model.nodes.map((node, index) => project(node, index));
-  if (display === "balloons") {
+  // A joined paragraph cannot serve as the editing host for two source paragraphs.
+  if (display === "balloons" && !editable) {
     let owner = -1;
     for (let index = 0; index < nodes.length; index++) {
       const current = nodes[index];
@@ -239,9 +261,9 @@ export function reviewDisplayModel(model: DocModel, display: "balloons" | "inlin
       paragraphIndexes.set(index, owner);
     }
   }
-  const result = { model: nodes.every((node, i) => node === model.nodes[i]) ? model : { ...model, nodes }, rowIndexes, paragraphIndexes };
+  const result = { removedRows, model: nodes.every((node, i) => node === model.nodes[i]) ? model : { ...model, nodes }, rowIndexes, paragraphIndexes };
   const variants = displayDocuments.get(model) ?? new Map();
-  variants.set(display, result);
+  variants.set(key, result);
   displayDocuments.set(model, variants);
   return result;
 }

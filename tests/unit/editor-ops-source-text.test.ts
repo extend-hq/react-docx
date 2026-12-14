@@ -647,6 +647,20 @@ describe("manual typing beside tracked text", () => {
   const deletion = '<w:del w:id="6" w:author="A"><w:r><w:delText>older</w:delText></w:r></w:del>';
   const insertion = '<w:ins w:id="7" w:author="A"><w:r><w:t>newer</w:t></w:r></w:ins>';
 
+  it("preserves moves, formatting changes and paragraph marks when editing nearby text", async () => {
+    const changes = [
+      '<w:pPr><w:rPr><w:ins w:id="1" w:author="A"/></w:rPr></w:pPr>',
+      '<w:moveFrom w:id="2" w:author="A"><w:r><w:delText>Moved</w:delText></w:r></w:moveFrom>',
+      '<w:moveTo w:id="3" w:author="A"><w:r><w:t>Moved</w:t></w:r></w:moveTo>',
+      '<w:r><w:rPr><w:b/><w:rPrChange w:id="4" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:t>bold</w:t></w:r>',
+    ];
+    const { model, pkg } = await loadDocx(`<w:p>${changes.join("")}<w:r><w:t>after</w:t></w:r></w:p>`);
+    const next = typeAt(model, textOf(paragraphAt(model)).length, "wards", { preserveTextRevisions: true });
+    const xml = await savedBody(next, pkg);
+    for (const change of changes) expect(xml).toContain(change);
+    expect(bodyTexts((await reopen(next, pkg)).model)[0]).toBe("Movedboldafterwards");
+  });
+
   it("retains both revisions across edits to ordinary text and at insertion boundaries", async () => {
     const { model, pkg } = await loadDocx('<w:p><w:r><w:t>Before</w:t></w:r>' + deletion + insertion + '</w:p>');
     const options = { preserveTextRevisions: true };

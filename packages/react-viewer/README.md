@@ -711,6 +711,11 @@ Notes:
   and resolve/reopen actions
 - `useDocxImageWrapMenu(editor)` for image wrapping controls
 
+In edit mode, `showTrackedChanges` keeps the document editable with either
+`revisionDisplay="inline"` or `revisionDisplay="balloons"`. Deleted content
+is display-only. Showing markup does not turn on tracking for manual edits.
+Use `mode="read-only"` to disable editing.
+
 Annotation mutations intentionally fail closed. Accept/reject currently
 supports a single top-level, text-only `w:ins` or `w:del`; comment creation
 supports one non-empty plain-text range in a top-level paragraph. Moves,

@@ -310,3 +310,112 @@ test("accepts and resolves annotations through export and fresh reopen", async (
   ).toContainText("Before new and commented after.");
   await reopenedPage.close();
 });
+
+for (const display of ["Balloons", "Inline"]) {
+  test(`edits live text with tracked changes visible in ${display}`, async ({ page }) => {
+    await page.goto("/");
+    const xml = DOCUMENT_XML.replace("<w:ins ", '<w:del w:id="16" w:author="Ada"><w:r><w:delText>old</w:delText></w:r></w:del><w:ins ');
+    const file = page.locator('input[type="file"][accept*=".doc"]');
+    const mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    await file.setInputFiles({ name: "markup.docx", mimeType, buffer: annotationDocx(xml) });
+    await waitForSummary(page, value => value.trackedChangeCount === 2);
+    const paragraph = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]').first();
+    await expect(paragraph).toHaveText("Before new and commented after.");
+    await page.getByRole("tab", { name: "Review", exact: true }).click();
+    const toggle = page.getByRole("switch", { name: /Show tracked changes/ });
+    await toggle.setChecked(true);
+    if (display === "Inline") {
+      await page.getByRole("combobox", { name: "Revision display" }).click();
+      await page.getByRole("option", { name: "Inline" }).click();
+    }
+    const removed = display === "Inline" ? "old" : "";
+    const insertion = paragraph.locator('[data-docx-tracked-change="insertion"]');
+    const deletion = display === "Inline"
+      ? paragraph.locator('[data-docx-tracked-change="deletion"]')
+      : page.locator('[data-docx-gutter-annotation="tracked-change"]').filter({ hasText: "old" });
+    await expect(deletion).toContainText("old");
+    await expect(insertion).toHaveText("new");
+    await expect(paragraph).toHaveAttribute("contenteditable", "true");
+    await paragraph.click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("wards.");
+    await expect(paragraph).toHaveText(`Before ${removed}new and commented afterwards.`);
+    await insertion.evaluate(element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      range.collapse(false);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    await page.keyboard.type(" text");
+    await expect(paragraph).toHaveText(`Before ${removed}new text and commented afterwards.`);
+    await page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.undo());
+    await expect(paragraph).toHaveText(`Before ${removed}new and commented afterwards.`);
+    await page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.redo());
+    await expect(paragraph).toHaveText(`Before ${removed}new text and commented afterwards.`);
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await expect(page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]')).toHaveCount(2);
+    await expect(insertion).toHaveText("new");
+    await expect(deletion).toContainText("old");
+    await toggle.setChecked(false);
+    await expect(paragraph).toHaveText("Before new text and commented afterwards.");
+    await toggle.setChecked(true);
+    await expect(deletion).toContainText("old");
+    await page.getByRole("switch", { name: "Read only" }).setChecked(true);
+    await expect(paragraph).toHaveAttribute("contenteditable", "false");
+    const download = page.waitForEvent("download");
+    await page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.exportDocx());
+    const buffer = await readFile((await (await download).path())!);
+    await file.setInputFiles({ name: "reopened.docx", mimeType, buffer });
+    await waitForSummary(page, value => value.fileName === "reopened.docx" &&
+      value.trackedChangeCount === 2 && value.commentCount === 1);
+    await toggle.setChecked(false);
+    await expect(paragraph).toHaveText("Before new text and commented afterwards.");
+  });
+}
+
+test("keeps live editing targets after deleted paragraph breaks and table rows", async ({ page }) => {
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, `
+    <w:p><w:pPr><w:rPr><w:del w:id="1" w:author="Ada"/></w:rPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Second</w:t></w:r></w:p>
+    <w:tbl><w:tblGrid><w:gridCol w:w="4800"/></w:tblGrid>
+      <w:tr><w:trPr><w:del w:id="2" w:author="Ada"/></w:trPr><w:tc><w:p><w:r><w:t>Removed</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Kept</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl><w:sectPr>`);
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "structure.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: annotationDocx(xml),
+  });
+  await waitForSummary(page, value => value.trackedChangeCount === 2);
+  await page.getByRole("tab", { name: "Review", exact: true }).click();
+  const toggle = page.getByRole("switch", { name: /Show tracked changes/ });
+  await toggle.setChecked(true);
+  const body = page.locator("[data-docx-page-surface]");
+  const first = body.locator('[data-docx-paragraph-kind="paragraph"]').first();
+  await first.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("!");
+  await expect(first).toHaveText("First!");
+  await expect(body.locator('[data-docx-paragraph-node-index="1"]')).toContainText("Second");
+  expect((await summary(page)).trackedChangeCount).toBe(2);
+  await page.getByRole("combobox", { name: "Revision display" }).click();
+  await page.getByRole("option", { name: "Inline" }).click();
+  const removed = body.locator("tr").filter({ hasText: "Removed" });
+  await expect(removed).toBeVisible();
+  await expect(removed.locator('[contenteditable="true"]')).toHaveCount(0);
+  const kept = body.locator("td").filter({ hasText: "Kept" });
+  await kept.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("!");
+  await expect(kept).toContainText("Kept!");
+  await expect(removed).toBeVisible();
+  await toggle.setChecked(false);
+  await expect(body.locator("tr")).toHaveCount(1);
+  await expect(kept).toContainText("Kept!");
+  expect((await summary(page)).trackedChangeCount).toBe(2);
+});

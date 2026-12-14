@@ -1,7 +1,7 @@
 import { inlineDrawingEffectExtent, inlineDrawingEffectMargins } from "./inline-drawing-layout";
 import { textEffectCss, textEffectSvgAttributes } from "./text-effects";
 import { assignProposalColors, groupTrackedChanges, reviewRevisionColor } from "./review-presentation";
-import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed } from "./review-model";
+import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed, reviewParagraphRemoved } from "./review-model";
 import { safeHyperlink } from "./safe-hyperlink";
 import {
   OPEN_DOCUMENT_VIEW_ONLY_REASON,
@@ -1537,6 +1537,14 @@ function placeCaretInsideElementDom(element: HTMLElement): void {
   selection.addRange(range);
 }
 
+// DOM ranges and caret restoration must count the same text as the live paragraph.
+const NON_EDITABLE_TEXT_SELECTOR = [
+  "[data-docx-numbering-label='true']",
+  "[data-docx-image-location]",
+  "[data-docx-note-reference]",
+  "[data-docx-tracked-change][contenteditable='false']",
+].join(",");
+
 function selectionOffsetsWithinElement(
   element: HTMLElement
 ): { start: number; end: number } | undefined {
@@ -1590,7 +1598,7 @@ function resolveDomPositionFromTextOffset(element: HTMLElement, offset: number):
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
       if (node instanceof Element) {
-        if (node.matches("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")) return NodeFilter.FILTER_REJECT;
+        if (node.matches(NON_EDITABLE_TEXT_SELECTOR)) return NodeFilter.FILTER_REJECT;
         return node.tagName === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
       }
       return NodeFilter.FILTER_ACCEPT;
@@ -4045,7 +4053,7 @@ function tableSelectionCoversWholeTable(
 function textLengthFromRange(range: Range): number {
   const fragment = range.cloneContents();
   fragment
-    .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")
+    .querySelectorAll(NON_EDITABLE_TEXT_SELECTOR)
     .forEach((label) => {
       label.remove();
     });
@@ -5544,7 +5552,7 @@ export interface DocxEditorViewerProps {
    */
   mode?: DocxEditorViewerMode;
   /**
-   * Overrides whether tracked changes are shown.
+   * Overrides whether tracked changes are shown without changing edit permissions.
    *
    * If omitted, the value from `useDocxTrackChanges(editor)` or
    * `editor.showTrackedChanges` is used.
@@ -6261,7 +6269,7 @@ function editableTextFromElement(element: HTMLElement): string {
   const clone = element.cloneNode(true) as HTMLElement;
   replaceTabLayoutMarkersWithTabText(clone);
   clone
-    .querySelectorAll("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")
+    .querySelectorAll(NON_EDITABLE_TEXT_SELECTOR)
     .forEach((label) => {
       label.remove();
     });
@@ -6421,7 +6429,7 @@ function tableCellParagraphsRecursively(
   const walk = (entries: TableCellContentNode[]): void => {
     for (const entry of entries) {
       if (isParagraphCellContentNode(entry)) {
-        paragraphs.push(entry);
+        if (!reviewParagraphRemoved(entry)) paragraphs.push(entry);
         continue;
       }
 
@@ -22647,6 +22655,7 @@ function formFieldPreviewPresentation(
 }
 
 interface ParagraphRunRenderOptions {
+  editable?: boolean;
   columnBreakRuns?: ReadonlySet<number>;
   paragraphContentWidthPx?: number;
   preserveUneditedVmlComposite?: boolean;
@@ -22790,7 +22799,7 @@ function renderParagraphRuns(
         return;
       }
       if (segment.image) {
-        target.push(<span key={`${keySeed}-deleted-image-${segmentIndex}`} {...annotationAttributes(segment.change)}>
+        target.push(<span key={`${keySeed}-deleted-image-${segmentIndex}`} {...annotationAttributes(segment.change)} contentEditable={options?.editable ? false : undefined}>
           {renderParagraphRuns({ type: "paragraph", children: [segment.image] }, `${keySeed}-deleted-image-${segmentIndex}`,
             documentTheme, undefined, onInternalLinkClick, floatingPageOriginPx, noteMarkerIndexes, pageNumber, totalPages,
             { ...options, showTrackedChanges: false, showCommentHighlights: false }, typography)}
@@ -22801,6 +22810,7 @@ function renderParagraphRuns(
         <span
           key={`${keySeed}-tracked-del-${trackedVisibleChildCursor}-${segmentIndex}`}
           {...annotationAttributes(segment.change)}
+          contentEditable={options?.editable ? false : undefined}
           style={trackedDeletedStyle(
             documentTheme,
             segment.style ?? fallbackStyle,
@@ -30044,7 +30054,7 @@ function isCollapsedSelectionAtElementStart(
     const offsetProbe = document.createRange();
     offsetProbe.selectNodeContents(element);
     offsetProbe.setEnd(range.startContainer, range.startOffset);
-    const textOffset = offsetProbe.toString().length;
+    const textOffset = textLengthFromRange(offsetProbe);
     if (textOffset !== 0) {
       return false;
     }
@@ -34578,6 +34588,12 @@ export function useDocxEditor(
           type: "text", text, style: cloneTextStyle(beforeInsertedStyle),
         });
         const originalEnding = paragraphMarkPropertiesFromTemplate(endParagraph, true);
+        // Enter at a boundary leaves the entire revised paragraph on one side.
+        const intactRevision = insertedLines === PARAGRAPH_BREAK && sameParagraph &&
+          safeStart === safeEnd && (safeStart === 0 || safeStart === endText.length) &&
+          paragraphNode.sourceXml && paragraphText(paragraphNode) === endText &&
+          paragraphReview(paragraphNode).revisions.length
+          ? { ...paragraphNode } : undefined;
         const keepDrawingParagraph = sameParagraph && !firstLine && safeStart === safeEnd &&
           normalizedDraftText === "" && paragraphNode.children.length > 0 &&
           paragraphNode.children.every(child => child.type === "image") &&
@@ -34600,7 +34616,7 @@ export function useDocxEditor(
           style: cloneParagraphStyle(splitParagraphStyle),
           children: [insertedRun(line)],
         }));
-        const suffix: ParagraphNode = {
+        let suffix: ParagraphNode = {
           ...(sameParagraph ? {} : endParagraph),
           type: "paragraph",
           blockId: sameParagraph ? allocateBlockId() : endParagraph.blockId ?? allocateBlockId(),
@@ -34613,6 +34629,15 @@ export function useDocxEditor(
             safeStart === endText.length &&
             afterChildren.every(child => child.type === "text" && !child.text && !child.noteReference)) {
           applyFollowingParagraphStyle(suffix, current.metadata);
+        }
+        if (intactRevision) {
+          if (safeStart === endText.length) {
+            containingNodes[targetParagraphIndex] = intactRevision;
+            Object.assign(suffix, paragraphMarkPropertiesFromTemplate(suffix));
+          } else {
+            containingNodes[targetParagraphIndex] = createEmptyParagraphFromTemplate(intactRevision);
+            suffix = intactRevision;
+          }
         }
         if (middle.length) {
           const tail = containingNodes.slice(endIndex + 1);
@@ -40356,8 +40381,7 @@ export function DocxEditorViewer({
     noReviewVersion
   );
   const [editingLiveDocument, setEditingLiveDocument] = React.useState(false);
-  const canEditDocument = mode !== "read-only" && !liveEditor.viewOnlyReason &&
-    !(showTrackedChanges ?? liveEditor.showTrackedChanges);
+  const canEditDocument = mode !== "read-only" && !liveEditor.viewOnlyReason;
   const hidePreview = editingLiveDocument && canEditDocument;
   const preview = React.useMemo(() => {
     if (hidePreview) return { model: liveEditor.model };
@@ -40380,6 +40404,7 @@ export function DocxEditorViewer({
   const sourceEditor = React.useMemo(() => previewChanges
     ? { ...liveEditor, model: preview.model, trackedChanges: previewChanges, comments: previewComments }
     : liveEditor, [previewChanges, previewComments, preview.model, liveEditor]);
+  const isReadOnly = !canEditDocument || Boolean(previewChanges);
   if (previewChanges) showTrackedChanges = true;
   const revisionDisplay = requestedRevisionDisplay ?? (previewChanges ? "inline" : "balloons");
   const featureCanonicalTableIdsRef = React.useRef(new Set<string>());
@@ -40392,11 +40417,11 @@ export function DocxEditorViewer({
   React.useEffect(() => () => tableResizeCleanupRef.current?.(), []);
   const sourceModelRef = React.useRef(sourceEditor.model);
   sourceModelRef.current = sourceEditor.model;
-  const reviewDisplay = React.useMemo(
+  const reviewDisplay = React.useMemo<ReturnType<typeof reviewDisplayModel>>(
     () => (showTrackedChanges ?? sourceEditor.showTrackedChanges)
-      ? reviewDisplayModel(sourceEditor.model, revisionDisplay)
+      ? reviewDisplayModel(sourceEditor.model, revisionDisplay, !isReadOnly)
       : { model: sourceEditor.model, rowIndexes: new Map<number, number[]>(), paragraphIndexes: new Map<number, number>() },
-    [sourceEditor.model, sourceEditor.showTrackedChanges, showTrackedChanges, sourceEditor.trackedChanges, revisionDisplay]
+    [sourceEditor.model, sourceEditor.showTrackedChanges, showTrackedChanges, sourceEditor.trackedChanges, revisionDisplay, isReadOnly]
   );
   const tabLayoutModel = React.useMemo(
     () => documentWithDefaultTabLayout(documentWithPhysicalTableGrids(reviewDisplay.model)),
@@ -40409,12 +40434,12 @@ export function DocxEditorViewer({
         ? { ...value, rowIndex: reviewDisplay.rowIndexes.get(value.tableIndex)?.[value.rowIndex] ?? value.rowIndex }
         : { ...value, nodeIndex: reviewDisplay.paragraphIndexes.get(value.nodeIndex) ?? value.nodeIndex };
       return { ...sourceEditor, model: tabLayoutModel,
-        trackedChanges: sourceEditor.trackedChanges.map(change => ({ ...change, location: revisionDisplay === "inline" && change.revision?.kind === "deletion" && change.revision.scope === "table_row" && change.revision.sourceIndex !== undefined && change.location.kind === "table-cell"
+        trackedChanges: sourceEditor.trackedChanges.map(change => ({ ...change, location: isReadOnly && revisionDisplay === "inline" && change.revision?.kind === "deletion" && change.revision.scope === "table_row" && change.revision.sourceIndex !== undefined && change.location.kind === "table-cell"
           ? { ...change.location, rowIndex: change.revision.sourceIndex } : location(change.location) })),
         comments: sourceEditor.comments.map(comment => ({ ...comment, location: location(comment.location) })),
       };
     },
-    [sourceEditor, tabLayoutModel, reviewDisplay, revisionDisplay]
+    [sourceEditor, tabLayoutModel, reviewDisplay, revisionDisplay, isReadOnly]
   );
   const fontMetricsRevision = React.useSyncExternalStore(
     subscribeFontMetrics,
@@ -40432,10 +40457,6 @@ export function DocxEditorViewer({
   // Comments share the tracked-change gutter: cards for both annotation kinds
   // stack in the same margin column.
   const showTrackedChangeGutter = (trackedChangesEnabled && revisionDisplay === "balloons") || commentsEnabled;
-  const isReadOnly =
-    mode === "read-only" ||
-    trackedChangesEnabled ||
-    Boolean(editor.viewOnlyReason);
   const isNightReaderMode = isReadOnly && editor.documentTheme === "dark";
   const documentContentTheme: DocxDocumentTheme = isNightReaderMode
     ? "light"
@@ -40458,6 +40479,7 @@ export function DocxEditorViewer({
   );
   const paragraphRunRenderOptions = React.useMemo<ParagraphRunRenderOptions>(
     () => ({
+      editable: !isReadOnly,
       showTrackedChanges: trackedChangesEnabled,
       revisionDisplay,
       showCommentHighlights: commentsEnabled,
@@ -40470,6 +40492,7 @@ export function DocxEditorViewer({
       documentContentFilter,
       editor.model.metadata.numberingDefinitions,
       tocLinkColorByLevel,
+      isReadOnly,
       trackedChangesEnabled,
       revisionDisplay,
     ]
@@ -46307,7 +46330,7 @@ export function DocxEditorViewer({
         while (node) {
           if (
             node instanceof Text &&
-            node.parentElement?.closest("[data-docx-numbering-label='true'],[data-docx-image-location],[data-docx-note-reference]")
+            node.parentElement?.closest(NON_EDITABLE_TEXT_SELECTOR)
           ) {
             node = walker.nextNode();
             continue;
@@ -57743,6 +57766,7 @@ export function DocxEditorViewer({
             ) : undefined,
             columnBreakRuns: options?.columnBreakRuns,
             preserveUneditedVmlComposite: isReadOnly,
+            editable: !isReadOnly,
             showTrackedChanges: trackedChangesEnabled,
             revisionDisplay,
             showCommentHighlights: commentsEnabled,
@@ -61897,6 +61921,8 @@ export function DocxEditorViewer({
             numberingLabel?.text,
             numberingLabel?.imageSrc,
             paragraphRenderTextWidthPx,
+            trackedChangesEnabled,
+            revisionDisplay,
             commentsEnabled,
             editor.model.metadata.comments,
             JSON.stringify(tocLinkColorByLevel),
@@ -62945,6 +62971,34 @@ export function DocxEditorViewer({
             node.rows.length,
             tableRowRange?.endRowIndex ?? node.rows.length
           );
+          const removedRows = reviewDisplay.removedRows?.get(nodeIndex);
+          const renderRemovedRows = (before: number) => removedRows?.get(before)?.map((row, index) => {
+            let column = tableRowSkippedGridCount(row, "before", node);
+            return (
+              <tr key={`removed-${before}-${index}`} contentEditable={false}>
+                {renderSkippedTableGridCells(row, "before", node)}
+                {row.cells.map((cell, ci) => {
+                  const start = column;
+                  column += cell.style?.gridSpan ?? 1;
+                  const width = columnWidthsPx.slice(start, column).reduce((sum, value) => sum + value, 0);
+                  const padding = resolveTableSpacingPaddingPx(mergeTableSpacing(tableCellMarginTwips, cell.style?.marginTwips));
+                  return (
+                    <td key={ci} colSpan={cell.style?.gridSpan} style={{
+                      padding: `${padding.top}px ${padding.right}px ${padding.bottom}px ${padding.left}px`,
+                      ...resolveTableCellBorderCss(tableBorders, cell.style?.borders, before, node.rows.length, start, column - 1, columnCount),
+                    }}>
+                      {cell.nodes.map((child, i) => renderHeaderNode(
+                        child, `removed-${before}-${index}-${ci}-${i}`, documentContentTheme,
+                        editor.model.metadata.numberingDefinitions, headingStyles, width,
+                        undefined, undefined, noteMarkerIndexes, tablePageNumber, tableTotalPages, tableRunRenderOptions
+                      ))}
+                    </td>
+                  );
+                })}
+                {renderSkippedTableGridCells(row, "after", node)}
+              </tr>
+            );
+          });
           const visibleRows = node.rows.slice(
             tableRowStartIndex,
             tableRowEndIndex
@@ -63147,7 +63201,7 @@ export function DocxEditorViewer({
                   ))}
                 </colgroup>
                 <tbody>
-                  {visibleRows.map((row, visibleRowIndex) => {
+                  {visibleRows.flatMap((row, visibleRowIndex) => {
                     const rowIndex = tableRowStartIndex + visibleRowIndex;
                     const isSlicedRow =
                       hasTableRowSlice &&
@@ -63178,7 +63232,7 @@ export function DocxEditorViewer({
                       : undefined;
                     let columnCursor = tableRowSkippedGridCount(row, "before", node);
 
-                    return (
+                    const liveRow = (
                       <tr
                         key={`row-${nodeIndex}-${rowIndex}`}
                         data-docx-source-id={node.blockId ? `${node.blockId}/row/${rowIndex}` : undefined}
@@ -65202,7 +65256,13 @@ export function DocxEditorViewer({
                         {renderSkippedTableGridCells(row, "after", node)}
                       </tr>
                     );
+                    const preceding = !isSlicedRow || !tableRowSliceOffsetPxForWrapper
+                      ? renderRemovedRows(rowIndex) : undefined;
+                    return preceding ? [...preceding, liveRow] : liveRow;
                   })}
+                  {tableRowEndIndex === node.rows.length &&
+                    (!tableRowSlice || tableRowSlice.startOffsetPx + tableRowSlice.sliceHeightPx >= tableRowSlice.totalRowHeightPx) &&
+                    renderRemovedRows(tableRowEndIndex)}
                 </tbody>
               </table>
               {showTableHandles && !isSplitTableSegment && columnCount > 1
