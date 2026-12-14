@@ -517,6 +517,7 @@ function ChangesCard({
       {changes.length > SHOWN_CHANGES ? (
         <button
           className="w-full border-t px-2.5 py-1 text-left text-muted-foreground text-xs outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent"
+          aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
           type="button"
         >
@@ -715,7 +716,7 @@ function Transcript({
 }): React.ReactElement {
   const lastId = messages[messages.length - 1]?.id;
   return (
-    <MessageScrollerProvider autoScroll>
+    <MessageScrollerProvider autoScroll={running}>
       <MessageScroller>
         <MessageScrollerViewport>
           <MessageScrollerContent aria-busy={running} className="gap-5 px-4 py-4">
@@ -1142,6 +1143,7 @@ export const AgentPanel = React.memo(function AgentPanel({
 
   return (
     <aside
+      id="document-agent"
       aria-label="Assistant"
       className="flex min-h-0 w-[400px] max-w-[45vw] shrink-0 flex-col overflow-hidden border-s bg-background max-sm:absolute max-sm:inset-y-0 max-sm:end-0 max-sm:z-20 max-sm:w-full max-sm:max-w-full"
     >

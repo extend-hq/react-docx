@@ -24,6 +24,7 @@ export const AgentToggle = React.memo(function AgentToggle({
     <Button
       glass="agent"
       aria-expanded={open}
+      aria-controls={open ? "document-agent" : undefined}
       className={cn(
         "ms-1 h-7 gap-1.5 rounded-md px-2 font-normal text-[13px] sm:h-7",
         open && "bg-brand/10 text-brand hover:bg-brand/15 dark:bg-brand/20"

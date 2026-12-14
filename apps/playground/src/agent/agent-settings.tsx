@@ -319,22 +319,28 @@ export function AgentSettingsView({
         <section className="flex flex-col gap-4">
           <h3 className="font-medium text-[13px]">Editing</h3>
           <SwitchRow
-            checked={settings.trackChanges}
-            label="Track direct edits in Word"
-            hint="Save direct edits as revisions you can accept or reject in Word."
-            onCheckedChange={checked => change({ trackChanges: checked })}
+            checked={settings.proposeEdits}
+            label="Propose edits"
+            hint="Review changes before applying them."
+            onCheckedChange={(checked) => change({ proposeEdits: checked })}
           />
           <SwitchRow
             checked={settings.streamEdits}
-            hint="New paragraphs and replacement text appear progressively in the document as edits arrive."
-            label="Show edits while they are written"
+            label="Stream edits"
+            hint="Show text in the document as the assistant writes."
             onCheckedChange={(checked) => change({ streamEdits: checked })}
           />
           <SwitchRow
             checked={settings.followEdits}
-            hint="Scrolls the document to each change as the assistant makes it. Off, the page stays where you left it."
             label="Follow the assistant"
+            hint="Scroll to each change in the document."
             onCheckedChange={(checked) => change({ followEdits: checked })}
+          />
+          <SwitchRow
+            checked={settings.trackChanges}
+            label="Track direct edits in Word"
+            hint="Save direct edits as revisions you can accept or reject in Word."
+            onCheckedChange={checked => change({ trackChanges: checked })}
           />
         </section>
 

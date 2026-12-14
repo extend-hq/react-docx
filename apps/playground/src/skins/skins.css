@@ -1012,6 +1012,10 @@ html[data-skin="aqua"] {
     text-shadow: 0 1px #e5f4ff;
     z-index: 1;
   }
+  & aside [role="group"][aria-label="Harness"] button[aria-pressed="true"] {
+    background: linear-gradient(#daefff, #b7dcfa 45%, #a3d2fe 50%, #d9f1ff);
+    --muted-foreground: #102e45;
+  }
   & :is(header, main > aside > div:first-child) button {
     height: 24px;
   }
@@ -1019,7 +1023,7 @@ html[data-skin="aqua"] {
     width: 24px;
     border-radius: 100%;
   }
-  & :is(header button, [data-slot="message-content"] section button) {
+  & :is(header button, [data-slot="message-content"] section [data-slot="button"]) {
     padding-inline: 16px;
     min-width: 69px;
   }
@@ -1148,6 +1152,9 @@ html[data-skin="terminal"] {
     background: var(--brand);
     color: var(--brand-foreground);
     border-color: var(--brand);
+  }
+  & aside [aria-label="Harness"] [aria-pressed="true"] {
+    --muted-foreground: var(--brand-foreground);
   }
   & [data-slot="tabs"] > :has(> [data-slot="tabs-content"]) {
     border-color: var(--border);
