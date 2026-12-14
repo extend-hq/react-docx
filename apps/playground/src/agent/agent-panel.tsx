@@ -968,7 +968,7 @@ function HeaderButton({
 }
 
 export interface AgentPanelProps {
-  onShowRedlines(stream: boolean): void;
+  onStartTrackedStream(): () => void;
   keys: AgentKeys;
   onKeyChange(provider: AgentProviderId, key: string): void;
   /** The editor's document, as the assistant's tools reach it. */
@@ -989,7 +989,7 @@ export const AgentPanel = React.memo(function AgentPanel({
   onKeyChange,
   store,
   viewerRootRef,
-  onShowRedlines,
+  onStartTrackedStream,
   readOnly,
   onClose,
 }: AgentPanelProps): React.ReactElement {
@@ -1031,13 +1031,14 @@ export const AgentPanel = React.memo(function AgentPanel({
       setView("settings");
       return false;
     }
-    if (!readOnly && !settings.proposeEdits && settings.trackChanges) onShowRedlines(settings.streamEdits);
+    const finishStream = !readOnly && !settings.proposeEdits && settings.trackChanges && settings.streamEdits
+      ? onStartTrackedStream() : undefined;
     void chat.send(prompt, config, {
       readOnly,
       streamEdits: settings.streamEdits,
       proposeEdits: settings.proposeEdits,
       trackChanges: settings.trackChanges,
-    });
+    }).finally(finishStream);
     return true;
   };
 

@@ -1,5 +1,4 @@
 import * as React from "react";
-import { flushSync } from "react-dom";
 import {
   type DocModel,
   type DocxBorderContext,
@@ -100,6 +99,7 @@ import { Glass } from "./skins/glass";
 import { ThemeMenu } from "./skins/theme-menu";
 
 import type { AgentKeys } from "@/agent/settings";
+import type { DocxStreamText } from "@extend-ai/react-docx/agent";
 import { AgentPanel } from "@/agent/agent-panel";
 import { agentChatFor } from "@/agent/use-agent-chat";
 import { createStreamPaint, revealTrackedInsertions } from "@/agent/stream-paint";
@@ -2020,26 +2020,24 @@ function PlaygroundApp(): React.JSX.Element {
     useDocxFormFields(editor);
   const [revisionDisplay, setRevisionDisplay] = React.useState<"balloons" | "inline">("balloons");
   const { showTrackedChanges, setShowTrackedChanges } = useDocxTrackChanges(editor);
-  const [agentRedlineDocument, setAgentRedlineDocument] = React.useState<number>();
-  const agentRedlines = !showTrackedChanges &&
-    agentRedlineDocument === editor.documentLoadNonce && editor.trackedChanges.length > 0;
-  const visibleRedlines = showTrackedChanges || agentRedlines;
-  const visibleRevisionDisplay = showTrackedChanges ? revisionDisplay : "inline";
-  const seenAgentInsertions = React.useRef<Set<string> | undefined>(undefined);
+  const trackedStream = React.useRef<{ document: number; seen: Set<string> } | undefined>(undefined);
   React.useLayoutEffect(() => {
-    const seen = seenAgentInsertions.current;
+    const stream = trackedStream.current;
     const root = blockViewerRootRef.current;
-    if (!agentRedlines || !seen || !root) return;
-    const added = new Set<string>();
-    for (const change of editor.trackedChanges) {
-      const id = change.inlineAnchorId;
-      if (change.kind === "insertion" && id && !seen.has(id)) {
-        seen.add(id);
-        added.add(id);
+    if (!stream || stream.document !== editor.documentLoadNonce || !root) return;
+    const added: DocxStreamText[] = [];
+    for (const { revision } of editor.trackedChanges) {
+      if (revision?.kind !== "insertion" || revision.scope !== "text" ||
+          !revision.text || stream.seen.has(revision.id)) continue;
+      stream.seen.add(revision.id);
+      for (const { nodeId, start, end } of revision.sourceRefs) {
+        if (start !== undefined && end === start + revision.text.length) {
+          added.push({ block: nodeId, start, text: revision.text });
+        }
       }
     }
-    if (added.size) return revealTrackedInsertions(root, added);
-  }, [agentRedlines, editor.trackedChanges]);
+    if (added.length && !showTrackedChanges) return revealTrackedInsertions(root, added);
+  }, [editor.documentLoadNonce, editor.trackedChanges, showTrackedChanges]);
   const { comments, showComments, setShowComments } = useDocxComments(editor);
   const [themeReady, setThemeReady] = React.useState(false);
 
@@ -3470,10 +3468,7 @@ function PlaygroundApp(): React.JSX.Element {
         <RibbonToggle
           label="Show tracked changes"
           checked={showTrackedChanges}
-          onCheckedChange={checked => {
-            setAgentRedlineDocument(undefined);
-            setShowTrackedChanges(checked);
-          }}
+          onCheckedChange={setShowTrackedChanges}
         >
           {editor.trackedChanges.length > 0 ? (
             <CountBadge count={editor.trackedChanges.length} />
@@ -3481,11 +3476,10 @@ function PlaygroundApp(): React.JSX.Element {
         </RibbonToggle>
         <Select
           items={REVISION_DISPLAY_ITEMS}
-          value={visibleRevisionDisplay}
+          value={revisionDisplay}
           disabled={!showTrackedChanges}
           onValueChange={(value: string | null) => {
             if (value === "balloons" || value === "inline") {
-              setAgentRedlineDocument(undefined);
               setShowTrackedChanges(true);
               setRevisionDisplay(value);
             }
@@ -3906,25 +3900,7 @@ function PlaygroundApp(): React.JSX.Element {
           className="relative min-h-0 min-w-0 flex-1 overflow-auto bg-canvas [scrollbar-gutter:stable]"
         >
           <div className="flex min-h-full min-w-full w-max justify-center px-6 py-5">
-            <div
-              ref={blockViewerRootRef}
-              className={agentRedlines ? "[&_[data-docx-revision-bar]]:hidden" : undefined}
-              onPointerDownCapture={event => {
-                if (!agentRedlines || isReadOnly || event.button !== 0) return;
-                const target = event.target;
-                if (target instanceof Element && target.closest("[data-docx-page-surface]") &&
-                    !target.closest("button, a, input, select, textarea, [role=button]")) {
-                  flushSync(() => setAgentRedlineDocument(undefined));
-                }
-              }}
-              tabIndex={agentRedlines && !isReadOnly ? 0 : undefined}
-              onFocus={event => {
-                if (!agentRedlines || isReadOnly || event.target !== event.currentTarget) return;
-                const surface = event.currentTarget;
-                flushSync(() => setAgentRedlineDocument(undefined));
-                surface.querySelector<HTMLElement>('[contenteditable="true"]')?.focus();
-              }}
-            >
+            <div ref={blockViewerRootRef}>
               <DocxEditorViewer
                 editor={editor}
                 zoom={zoomPercent}
@@ -3932,8 +3908,8 @@ function PlaygroundApp(): React.JSX.Element {
                 pageGapBackgroundColor={pageGapBackgroundColor}
                 pageVirtualization={{}}
                 mode={isReadOnly ? "read-only" : "edit"}
-                showTrackedChanges={visibleRedlines}
-                revisionDisplay={visibleRevisionDisplay}
+                showTrackedChanges={showTrackedChanges}
+                revisionDisplay={showTrackedChanges ? revisionDisplay : undefined}
                 showInsertionBalloons
                 renderTrackedChangeCard={renderTrackedChangeCard}
                 showComments={showComments}
@@ -3954,11 +3930,15 @@ function PlaygroundApp(): React.JSX.Element {
         ) : null}
         {showAgent ? (
           <AgentPanel
-            onShowRedlines={stream => {
-              seenAgentInsertions.current = stream
-                ? new Set(editor.trackedChanges.flatMap(change => change.inlineAnchorId ? [change.inlineAnchorId] : []))
-                : undefined;
-              setAgentRedlineDocument(editor.documentLoadNonce);
+            onStartTrackedStream={() => {
+              const stream = {
+                document: editor.documentLoadNonce,
+                seen: new Set(editor.trackedChanges.flatMap(({ revision }) => revision ? [revision.id] : [])),
+              };
+              trackedStream.current = stream;
+              return () => {
+                if (trackedStream.current === stream) trackedStream.current = undefined;
+              };
             }}
             keys={agentKeys}
             onKeyChange={changeAgentKey}

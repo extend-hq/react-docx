@@ -228,7 +228,7 @@ import {
   layoutTextWithPretextAroundExclusions,
   measurePretextPlainTextLineCount,
   measureFontNaturalLineHeightPx,
-  measurePretextFragmentBaselinePx,
+  measurePretextFragmentMetrics,
   resolveLineGridHeightPx,
   withFixedLineBaseline,
   type PretextCaretAffinity,
@@ -239,6 +239,7 @@ import {
   type PretextSelectionRect,
   type PretextVariableWidthLayout,
   resolveCaretRectAtOffset,
+  resolveCaretPaintRect,
   resolveCaretPositionAtPoint,
   resolveOffsetAtPoint,
   resolveSelectionRects,
@@ -55829,26 +55830,11 @@ export function DocxEditorViewer({
             : activeSession.selectionEnd,
           { affinity: activeSession.caretAffinity ?? "downstream" }
         )
-      : normalizedActiveRange &&
-        activeRangeOffsets &&
-        compareTextRangeBoundaries(
-          normalizedActiveRange.start,
-          normalizedActiveRange.end
-        ) === 0
-      ? resolveCaretRectAtOffset(layout, activeRangeOffsets[1], { affinity: "downstream" })
       : undefined;
     const caretRect =
-      activeSession &&
+      activeSession && inputAnchorRect &&
       activeSession.selectionStart === activeSession.selectionEnd
-        ? inputAnchorRect
-        : !activeSession &&
-          normalizedActiveRange &&
-          activeRangeOffsets &&
-          compareTextRangeBoundaries(
-            normalizedActiveRange.start,
-            normalizedActiveRange.end
-          ) === 0
-        ? inputAnchorRect
+        ? resolveCaretPaintRect(inputAnchorRect, fragmentPaintZoomScale)
         : undefined;
 
     const copyWrappedTextRunSelection = (
@@ -56192,11 +56178,11 @@ export function DocxEditorViewer({
             top:
               (layout.lines[lineIndex]?.y ?? 0) +
               (layout.lines[lineIndex]?.ascent ?? 0) -
-              (measurePretextFragmentBaselinePx(
+              (measurePretextFragmentMetrics(
                 fragment,
                 lineHeightPx,
                 fragmentPaintZoomScale
-              ) ??
+              )?.ascent ??
                 fragment.ascent ??
                 layout.lines[lineIndex]?.ascent ??
                 0),
@@ -56557,6 +56543,7 @@ export function DocxEditorViewer({
           )}
           {activeSession && caretRect ? (
             <span
+              data-docx-wrapped-caret="true"
               contentEditable={false}
               {...{ [DOCX_THUMBNAIL_EXCLUDE_ATTRIBUTE]: "true" }}
               style={{

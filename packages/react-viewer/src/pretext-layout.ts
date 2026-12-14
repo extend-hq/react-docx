@@ -353,7 +353,8 @@ function measureDomFontStrut(
   lineHeight: string,
   textFont?: string,
   verticalAlign?: "super" | "sub",
-  cssZoom = 1
+  cssZoom = 1,
+  box: "line" | "text" = "line"
 ): LineElementMetrics | undefined {
   if (
     typeof document === "undefined" ||
@@ -379,7 +380,8 @@ function measureDomFontStrut(
     lineHeight,
     zoom: String(zoom / bodyZoomScale()),
   });
-  if (textFont || verticalAlign) {
+  let measured = host;
+  if (textFont || verticalAlign || box === "text") {
     const text = document.createElement("span");
     Object.assign(text.style, {
       all: "initial",
@@ -389,6 +391,7 @@ function measureDomFontStrut(
     });
     text.textContent = "M";
     host.append(text);
+    if (box === "text") measured = text;
   } else {
     host.append(document.createTextNode("M"));
   }
@@ -405,7 +408,7 @@ function measureDomFontStrut(
   host.append(baseline);
   try {
     document.body.append(host);
-    const bounds = host.getBoundingClientRect();
+    const bounds = measured.getBoundingClientRect();
     const baselineY = baseline.getBoundingClientRect().top;
     if (bounds.height > 0) {
       return {
@@ -521,28 +524,30 @@ function itemLineMetrics(
   return metrics;
 }
 
-export function measurePretextFragmentBaselinePx(
+export function measurePretextFragmentMetrics(
   fragment: PretextLineFragment,
   fallbackLineHeightPx: number,
-  cssZoom = 1
-): number | undefined {
+  cssZoom = 1,
+  box: "line" | "text" = "line"
+): LineElementMetrics | undefined {
   if (fragment.hasCustomVerticalMetrics || !fragment.font) return undefined;
   const strutFont = fragment.strutFont ?? fragment.font;
   const lineHeightPx = fragment.lineHeightPx ?? fallbackLineHeightPx;
-  const key = `${fontMetricProfileKey()}\u0000paint\u0000${strutFont}\u0000${fragment.font}\u0000${lineHeightPx}\u0000${fragment.verticalAlign ?? ""}\u0000${cssZoom}`;
+  const key = `${fontMetricProfileKey()}\u0000paint\u0000${box}\u0000${strutFont}\u0000${fragment.font}\u0000${lineHeightPx}\u0000${fragment.verticalAlign ?? ""}\u0000${cssZoom}`;
   const cached = getCachedValue(fontLineMetricsByKey, key);
-  if (cached) return cached.ascent;
+  if (cached) return cached;
   const metrics = measureDomFontStrut(
     strutFont,
     `${lineHeightPx}px`,
     fragment.strutFont ? fragment.font : undefined,
     fragment.verticalAlign,
-    cssZoom
+    cssZoom,
+    box
   );
   if (!metrics) return undefined;
   fontLineMetricsByKey.set(key, metrics);
   trimCache(fontLineMetricsByKey, PREPARED_TEXT_CACHE_MAX_ENTRIES);
-  return metrics.ascent;
+  return metrics;
 }
 
 export function resolveLineGridHeightPx(
@@ -2017,11 +2022,33 @@ export function resolveCaretPositionAtPoint(
   };
 }
 
+interface PretextCaretRect extends PretextSelectionRect {
+  lineAscent?: number;
+  fragment: PretextLineFragment;
+}
+
+// Navigation and page slicing use the full line. Only the blinking caret
+// follows the active run's text box relative to the shared baseline.
+export function resolveCaretPaintRect(
+  anchor: PretextCaretRect,
+  cssZoom: number
+): PretextSelectionRect {
+  if (anchor.lineAscent === undefined) return anchor;
+  const metrics = measurePretextFragmentMetrics(anchor.fragment, anchor.height, cssZoom, "text");
+  if (!metrics) return anchor;
+  return {
+    left: anchor.left,
+    top: anchor.top + anchor.lineAscent - metrics.ascent,
+    width: anchor.width,
+    height: metrics.ascent + metrics.descent,
+  };
+}
+
 export function resolveCaretRectAtOffset(
   layout: PretextVariableWidthLayout,
   offset: number,
   options?: { affinity?: PretextCaretAffinity }
-): PretextSelectionRect | undefined {
+): PretextCaretRect | undefined {
   if (layout.lines.length === 0) {
     return undefined;
   }
@@ -2098,6 +2125,8 @@ export function resolveCaretRectAtOffset(
         top: line.y,
         width: 1,
         height: line.height ?? lineHeightPx,
+        lineAscent: line.ascent,
+        fragment,
       };
     }
   }
@@ -2113,6 +2142,8 @@ export function resolveCaretRectAtOffset(
     top: lastLine.y,
     width: 1,
     height: lastLine.height ?? lineHeightPx,
+    lineAscent: lastLine.ascent,
+    fragment: lastFragment,
   };
 }
 

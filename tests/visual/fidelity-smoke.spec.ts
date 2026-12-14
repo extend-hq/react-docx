@@ -655,7 +655,10 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       ]);
       expect(revealed.length).toBeGreaterThan(1);
       expect(revealed.every(suffix => replacement.endsWith(suffix))).toBe(true);
-      await expect(canvas.locator('[data-docx-tracked-change="insertion"]').filter({ hasText: replacement }).first()).toBeVisible();
+      await expect(showRevisions).not.toBeChecked();
+      await expect(first).toHaveText(`My Fidelity smoke ${replacement}`);
+      await expect(first).toHaveAttribute("contenteditable", "true");
+      await expect(canvas.locator("[data-docx-tracked-change]")).toHaveCount(0);
       await expect(canvas.locator("[data-docx-revision-bar]:visible")).toHaveCount(0);
       await expect(review).toHaveCount(0);
       await showRevisions.click();
@@ -729,6 +732,53 @@ test("edits unchanged text between two inline proposals at the clicked position"
   } finally {
     await server.close();
   }
+});
+
+test("keeps the blinking caret aligned with the active text across line spacing and zoom", async ({ page }) => {
+  const run = (text: string, size: number) =>
+    `<w:r><w:rPr><w:sz w:val="${size}"/></w:rPr><w:t>${text}</w:t></w:r>`;
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, `
+    <w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>${run("Body", 22)}</w:p>
+    <w:p><w:pPr><w:spacing w:line="720" w:lineRule="exact"/></w:pPr>${run("Large", 44)}${run("Small", 20)}</w:p>
+    <w:sectPr>`);
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "caret.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const paragraphs = page.locator("[data-docx-page-surface] [data-docx-paragraph-host]");
+  await expect(paragraphs.first()).toHaveText("Body");
+  await page.evaluate(() => document.fonts.ready);
+  const checkCaret = async (paragraph: Locator, edge: "Home" | "End") => {
+    await page.keyboard.press(edge);
+    await expect(paragraph.locator("[data-docx-wrapped-caret]")).toBeAttached();
+    const errors = await paragraph.evaluate((host, edge) => {
+      const caret = host.querySelector("[data-docx-wrapped-caret]")!.getBoundingClientRect();
+      const runs = host.querySelectorAll("[data-docx-text-start]");
+      const range = document.createRange();
+      range.selectNodeContents(runs[edge === "Home" ? 0 : runs.length - 1]!);
+      const text = range.getBoundingClientRect();
+      return [
+        Math.abs(caret.top - text.top),
+        Math.abs(caret.bottom - text.bottom),
+        Math.abs(caret.left - (edge === "Home" ? text.left : text.right)),
+      ];
+    }, edge);
+    expect(Math.max(...errors)).toBeLessThan(1);
+  };
+  await paragraphs.first().click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" text");
+  await checkCaret(paragraphs.first(), "End");
+  await paragraphs.nth(1).click();
+  await checkCaret(paragraphs.nth(1), "Home");
+  await checkCaret(paragraphs.nth(1), "End");
+  await page.getByRole("combobox", { name: "Zoom", exact: true }).click();
+  await page.getByRole("option", { name: "125%", exact: true }).click();
+  await expect(page.locator("[data-docx-editor-root]")).toHaveAttribute("data-docx-resolved-zoom", "125");
+  await paragraphs.nth(1).click();
+  await checkCaret(paragraphs.nth(1), "End");
 });
 
 test("keeps automatic text lines clear while honoring explicit exact spacing", async ({ page }) => {

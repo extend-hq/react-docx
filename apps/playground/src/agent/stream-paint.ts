@@ -118,10 +118,17 @@ export function createStreamPaint(root: HTMLElement, hosts: (block: string) => I
 }
 
 /** Reveals committed insertions without changing the selection or the document model. */
-export function revealTrackedInsertions(root: HTMLElement, ids: ReadonlySet<string>) {
+export function revealTrackedInsertions(root: HTMLElement, additions: readonly DocxStreamText[]) {
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
   if (motion.matches || typeof Highlight === "undefined" || !CSS.highlights) return;
   const doc = root.ownerDocument;
+  if (root.contains(doc.activeElement)) return;
+  const byBlock = new Map<string, DocxStreamText[]>();
+  for (const addition of additions) {
+    const entries = byBlock.get(addition.block) ?? [];
+    entries.push(addition);
+    byBlock.set(addition.block, entries);
+  }
   const name = `docx-reveal-${++nextPainter}`;
   const hidden = new Highlight();
   CSS.highlights.set(name, hidden);
@@ -129,7 +136,7 @@ export function revealTrackedInsertions(root: HTMLElement, ids: ReadonlySet<stri
   style.textContent = `::highlight(${name}) { color: transparent; text-decoration-color: transparent; }`;
   doc.head.append(style);
 
-  let words: Array<{ node: Text; starts: number[]; first: number }> = [];
+  let words: Array<{ range: Range; starts: number[]; first: number }> = [];
   let count = 0;
   let dirty = true;
   const observer = new MutationObserver(() => { dirty = true; });
@@ -139,6 +146,8 @@ export function revealTrackedInsertions(root: HTMLElement, ids: ReadonlySet<stri
   function clear() {
     cancelAnimationFrame(frame);
     observer.disconnect();
+    root.removeEventListener("focusin", clear);
+    root.removeEventListener("pointerdown", clear, true);
     motion.removeEventListener("change", clear);
     CSS.highlights.delete(name);
     style.remove();
@@ -147,17 +156,16 @@ export function revealTrackedInsertions(root: HTMLElement, ids: ReadonlySet<stri
     if (dirty) {
       words = [];
       count = 0;
-      const seen = new Set<Text>();
-      for (const el of root.querySelectorAll<HTMLElement>('[data-docx-tracked-change="insertion"]')) {
-        if (!ids.has(el.dataset.docxTrackedChangeId ?? "")) continue;
-        const walk = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-        while (walk.nextNode()) {
-          const node = walk.currentNode as Text;
-          if (seen.has(node)) continue;
-          seen.add(node);
-          const starts = Array.from(node.data.matchAll(/\S+/gu), match => match.index);
-          words.push({ node, starts, first: count });
-          count += starts.length;
+      for (const host of root.querySelectorAll<HTMLElement>("[data-docx-paragraph-host][data-docx-source-id]")) {
+        const entries = byBlock.get(host.dataset.docxSourceId!);
+        if (!entries) continue;
+        const resolve = createDocxTextRangeResolver(host);
+        for (const { start, text } of entries) {
+          for (const range of resolve(start, start + text.length, text)) {
+            const starts = Array.from(range.toString().matchAll(/\S+/gu), match => range.startOffset + match.index);
+            words.push({ range, starts, first: count });
+            count += starts.length;
+          }
         }
       }
       dirty = false;
@@ -167,17 +175,17 @@ export function revealTrackedInsertions(root: HTMLElement, ids: ReadonlySet<stri
     const visible = duration ? Math.floor(count * elapsed / duration) : 0;
     hidden.clear();
     if (elapsed >= 850 || (count > 0 && visible >= count)) return clear();
-    for (const { node, starts, first } of words) {
+    for (const { range, starts, first } of words) {
       const start = starts[Math.max(0, visible - first)];
       if (start === undefined) continue;
-      const range = doc.createRange();
-      range.setStart(node, start);
-      range.setEnd(node, node.length);
+      range.setStart(range.startContainer, start);
       hidden.add(range);
     }
     frame = requestAnimationFrame(paint);
   }
   motion.addEventListener("change", clear);
+  root.addEventListener("focusin", clear);
+  root.addEventListener("pointerdown", clear, true);
   paint(started);
   return clear;
 }
