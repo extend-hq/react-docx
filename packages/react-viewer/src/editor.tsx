@@ -1191,6 +1191,12 @@ function normalizeMeasuredTableRowHeightPx(heightPx: number): number {
   return Math.max(MIN_PARAGRAPH_LINE_HEIGHT_PX, Math.round(heightPx));
 }
 
+function measureResizeRowHeights(handle: HTMLElement, zoom: number, fallback: number[]): number[] {
+  const table = handle.parentElement?.querySelector("table");
+  if (!table || table.rows.length !== fallback.length) return fallback;
+  return Array.from(table.rows, (row) => row.getBoundingClientRect().height / zoom);
+}
+
 function normalizeMeasuredTableRowHeightForDefinitionPx(
   heightPx: number,
   table: TableNode,
@@ -1299,6 +1305,7 @@ function reconcileMeasuredTableRowHeightsForImportPagination(
 export interface MeasuredTableRowHeightsEntry {
   rowHeightsPx: number[];
   contentSignature: string;
+  resizedHeightsPx?: number[];
 }
 
 export function resolveTableMeasuredRowHeightsForPagination(
@@ -1347,6 +1354,7 @@ export function resolveTableMeasuredRowHeightsForPagination(
     const entry = tableMeasuredRowHeightsByBlockId[tableNode.blockId];
     if (
       !entry ||
+      entry.resizedHeightsPx ||
       !Array.isArray(entry.rowHeightsPx) ||
       entry.rowHeightsPx.length !== tableNode.rows.length
     ) {
@@ -16142,7 +16150,8 @@ function fitTableRowsWithinHeightPx(
   rowHeightsPx: number[],
   startRowIndex: number,
   availableHeightPx: number,
-  forceAtLeastOneRow: boolean
+  forceAtLeastOneRow: boolean,
+  pageOverflowTolerancePx: number
 ): number {
   if (startRowIndex >= rowHeightsPx.length) {
     return startRowIndex;
@@ -16162,7 +16171,7 @@ function fitTableRowsWithinHeightPx(
     );
     if (
       consumedHeightPx + rowHeightPx >
-      safeAvailableHeightPx + PAGE_OVERFLOW_TOLERANCE_PX
+      safeAvailableHeightPx + pageOverflowTolerancePx
     ) {
       break;
     }
@@ -16241,6 +16250,7 @@ export function buildDocumentPageNodeSegments(
     suppressSpacingBeforeAfterPageBreak?: boolean;
     pageOverflowTolerancePx?: number;
     precomputedTableRowHeightsByNodeIndex?: Record<number, number[]>;
+    minimumTableRowHeightsByNodeIndex?: Record<number, number[]>;
     measuredTableRowHeightsByNodeIndex?: Record<number, number[]>;
     measuredPageContentHeightsPxByPageIndex?: number[];
     measuredParagraphOuterHeightsPxByNodeIndex?: Map<number, number>;
@@ -17272,8 +17282,11 @@ export function buildDocumentPageNodeSegments(
       continue;
     }
 
-    const measuredRowHeightsPxRaw =
-      options?.measuredTableRowHeightsByNodeIndex?.[nodeIndex];
+    const planned = options?.precomputedTableRowHeightsByNodeIndex?.[nodeIndex];
+    const precomputedRowHeights = planned?.length === node.rows.length ? planned : undefined;
+    const measuredRowHeightsPxRaw = precomputedRowHeights
+      ? undefined
+      : options?.measuredTableRowHeightsByNodeIndex?.[nodeIndex];
     const measuredRowHeightsPx =
       measuredRowHeightsPxRaw &&
       measuredRowHeightsPxRaw.length === node.rows.length
@@ -17281,9 +17294,8 @@ export function buildDocumentPageNodeSegments(
             normalizeMeasuredTableRowHeightForDefinitionPx(heightPx, node, rowIndex)
           )
         : undefined;
-    const precomputedRowHeights = options?.precomputedTableRowHeightsByNodeIndex?.[nodeIndex];
     const estimatedRowHeightsPx =
-      (precomputedRowHeights?.length === node.rows.length ? precomputedRowHeights : undefined) ??
+      precomputedRowHeights ??
       measuredRowHeightsPx ??
       estimatedRowHeightsByTableNodeIndex.get(nodeIndex) ??
       estimateTableRowHeightsPx(
@@ -17432,19 +17444,20 @@ export function buildDocumentPageNodeSegments(
       const hasUsableCurrentPageSliceSpace =
         pageConsumedHeightPx > 0 &&
         remainingHeightPx >= MIN_TABLE_ROW_SLICE_REMAINING_HEIGHT_PX;
-      const currentRowMinimumHeightPx = currentRow.style?.heightRule === "atLeast"
-        ? twipsToPixels(currentRow.style.heightTwips) ?? 0 : 0;
-      const minimumHeightFloatRowNeedsFreshPage = Boolean(
-        floatingTableFlowSpacing &&
+      const currentRowMinimumHeightPx =
+        options?.minimumTableRowHeightsByNodeIndex?.[nodeIndex]?.[rowStartIndex] ??
+        (currentRow.style?.heightRule === "atLeast"
+          ? twipsToPixels(currentRow.style.heightTwips) ?? 0
+          : 0);
+      // Move the whole row when only its minimum height would carry over.
+      // Taller content can still split at a safe boundary.
+      const minimumHeightRowNeedsFreshPage =
         rowSliceOffsetPx === 0 &&
         !rowExceedsFreshPageHeightPx &&
         currentRowMinimumHeightPx > remainingHeightPx + pageOverflowTolerancePx &&
-        currentRowTotalHeightPx <= currentRowMinimumHeightPx + pageOverflowTolerancePx
-      );
-      // Keep a minimum-height float row together when only its empty height
-      // would continue. Rows taller than a fresh page still allow slicing.
+        currentRowTotalHeightPx <= currentRowMinimumHeightPx + pageOverflowTolerancePx;
       const canSplitCurrentRow =
-        !minimumHeightFloatRowNeedsFreshPage && (
+        !minimumHeightRowNeedsFreshPage && (
           rowSliceOffsetPx > 0 ||
           rowAllowsPageSplit(currentRow) ||
           rowExceedsFreshPageHeightPx
@@ -17632,7 +17645,8 @@ export function buildDocumentPageNodeSegments(
         estimatedRowHeightsPx,
         rowStartIndex,
         Math.max(0, remainingHeightPx - tableMinimumRowOuterBorderExtentPx(node)),
-        pageConsumedHeightPx <= 0
+        pageConsumedHeightPx <= 0,
+        pageOverflowTolerancePx
       );
       let rowEndIndex = fittedRowEndIndex;
       while (
@@ -39827,28 +39841,11 @@ function renderHeaderNode(
                     }
                   }}
                   onPointerDown={(event) => {
-                    const tableElement =
-                      event.currentTarget.parentElement?.querySelector("table");
-                    const measuredRows = tableElement
-                      ? Array.from(
-                          tableElement.querySelectorAll("tbody > tr")
-                        ).map((rowElement) =>
-                          normalizeMeasuredTableRowHeightPx(
-                            (
-                              rowElement as HTMLTableRowElement
-                            ).getBoundingClientRect().height
-                          )
-                        )
-                      : [];
-                    const startingHeights =
-                      measuredRows.length > 0
-                        ? measuredRows
-                        : tableRowHeightsPx.map((heightPx) => heightPx ?? 24);
                     embeddedTableResize.beginRowResize(
                       event,
                       tableRuntimeKey,
                       boundaryRowIndex,
-                      startingHeights
+                      tableRowHeightsPx.map((height) => height ?? 24)
                     );
                     embeddedTableResize.setHoveredHandle(undefined);
                   }}
@@ -39897,27 +39894,12 @@ function renderHeaderNode(
             const handleTableWidthPx = tableElement
               ? tableElement.getBoundingClientRect().width
               : 0;
-            const measuredRows = tableElement
-              ? Array.from(tableElement.querySelectorAll("tbody > tr")).map(
-                  (rowElement) =>
-                    normalizeMeasuredTableRowHeightPx(
-                      (
-                        rowElement as HTMLTableRowElement
-                      ).getBoundingClientRect().height
-                    )
-                )
-              : [];
-            const currentHeights =
-              measuredRows.length > 0
-                ? measuredRows
-                : tableRowHeightsPx.map((rowHeightPx) => rowHeightPx ?? 24);
-
             embeddedTableResize.beginCornerResize(
               event,
               tableRuntimeKey,
               handleTableWidthPx,
               tableColumnWidthsPx,
-              currentHeights,
+              tableRowHeightsPx.map((height) => height ?? 24),
               maxTableWidthPx
             );
           }}
@@ -41053,14 +41035,25 @@ export function DocxEditorViewer({
     ),
     [documentLayout, documentSections, editor.model, fontMetricsRevision, editor.model.metadata.compatibility?.evenAndOddHeaders, typography?.enableOpenTypeFeatures, typography?.adjustLineHeightInTable]
   );
+  const resizedTables = React.useMemo(() => {
+    const indexes = new Set([
+      ...Object.keys(tableColumnWidths),
+      ...Object.keys(tableRowHeights),
+    ].map(Number));
+    for (const key of [...Object.keys(embeddedTableColumnWidths), ...Object.keys(embeddedTableRowHeights)]) {
+      const location = parseEmbeddedTableRuntimeKey(key);
+      if (location) indexes.add(location.hostTableIndex);
+    }
+    return indexes;
+  }, [tableColumnWidths, tableRowHeights, embeddedTableColumnWidths, embeddedTableRowHeights]);
   const precomputedPaginationMetrics = React.useMemo(() => {
     if (editor.isImporting || hasVisibleTrackedDeletions || headingStyles ||
-      Object.keys(tableColumnWidths).length > 0 || Object.keys(tableRowHeights).length > 0 ||
+      resizedTables.size > 0 ||
       activeColumnResize || activeRowResize || activeTableResize) return undefined;
     return resolvePrecomputedPaginationMetrics(editor.model, documentSections,
       paginationSectionMetrics, typography);
   }, [editor.model, editor.isImporting, documentSections, paginationSectionMetrics, typography,
-    hasVisibleTrackedDeletions, headingStyles, tableColumnWidths, tableRowHeights,
+    hasVisibleTrackedDeletions, headingStyles, resizedTables,
     activeColumnResize, activeRowResize, activeTableResize, fontMetricsRevision]);
   const usesPrecomputedPagination = precomputedPaginationMetrics !== undefined;
   // Content signatures cover content only; measurement validity also depends
@@ -41299,6 +41292,26 @@ export function DocxEditorViewer({
     tableDraftLayoutEpoch,
     tableMeasuredRowHeights, typography?.enableOpenTypeFeatures, typography?.adjustLineHeightInTable,
   ]);
+  // Dragged heights are available before the next paint, including for rows
+  // already split across pages. A whole-row measurement at the same size can
+  // increase them when cell contents wrap.
+  const resizedRowHeightsForPagination = React.useMemo(() => {
+    if (!resizedTables.size) return undefined;
+    const heights: Record<number, number[]> = {};
+    for (const index of resizedTables) {
+      const table = editor.model.nodes[index];
+      if (table?.type !== "table") continue;
+      const requested = tableRowHeights[index];
+      const measured = table.blockId ? tableMeasuredRowHeights[table.blockId] : undefined;
+      if (measured && measured.resizedHeightsPx === requested &&
+          measured.contentSignature === docNodeContentSignature(table)) {
+        heights[index] = measured.rowHeightsPx;
+      } else if (requested?.length === table.rows.length) {
+        heights[index] = requested;
+      }
+    }
+    return heights;
+  }, [editor.model.nodes, resizedTables, tableRowHeights, tableMeasuredRowHeights]);
   const textEditPaginationMemo = React.useRef<ReturnType<
     typeof createTextEditPaginationMemo
   > | null>(null);
@@ -41307,11 +41320,13 @@ export function DocxEditorViewer({
 
   const [overflowLimits, setOverflowLimits] = React.useState<{
     nodes: DocModel["nodes"];
+    resizedTables: ReadonlySet<number>;
     context: string;
     heights: number[];
   }>();
-  const pageTextHeightLimits =
+  const pageBodyHeightLimits =
     overflowLimits?.nodes === editor.model.nodes &&
+    overflowLimits.resizedTables === resizedTables &&
     overflowLimits.context === paginationMeasurementContextSignature
       ? overflowLimits.heights
       : undefined;
@@ -41349,7 +41364,7 @@ export function DocxEditorViewer({
             allowParagraphLineSplitting: true,
             suppressSpacingBeforeAfterPageBreak,
             pageOverflowTolerancePx: 0,
-            measuredPageContentHeightsPxByPageIndex: pageTextHeightLimits,
+            measuredPageContentHeightsPxByPageIndex: pageBodyHeightLimits,
             precomputedTableRowHeightsByNodeIndex: precomputedPaginationMetrics.tableRowHeightsByNodeIndex,
             precomputedNumberingLabels: paragraphNumberingLabels,
           }
@@ -41358,7 +41373,7 @@ export function DocxEditorViewer({
       };
     }
     const preferLastRenderedParagraphStartBreaks =
-      !editor.canUndo && !editor.canRedo;
+      !editor.canUndo && !editor.canRedo && !resizedRowHeightsForPagination;
     // Pristine documents keep the import-calibrated heights wholesale; after
     // an edit, per-page staleness keeps the clean prefix of pages whose
     // blocks (and measurement context) are unchanged since measurement.
@@ -41404,6 +41419,9 @@ export function DocxEditorViewer({
               suppressSpacingBeforeAfterPageBreak,
               preferLastRenderedParagraphStartBreaks,
               strictLastRenderedParagraphStartBreaks,
+              precomputedTableRowHeightsByNodeIndex: resizedRowHeightsForPagination,
+              minimumTableRowHeightsByNodeIndex: resizedRowHeightsForPagination ? tableRowHeights : undefined,
+              pageOverflowTolerancePx: resizedRowHeightsForPagination ? 0 : undefined,
               measuredTableRowHeightsByNodeIndex,
               measuredPageContentHeightsPxByPageIndex:
                 resolvedPageContentHeights,
@@ -41423,7 +41441,7 @@ export function DocxEditorViewer({
           (pageContentHeightsOverride) => {
             // Footnotes can further reduce available space, never restore
             // space already ruled out by measured text at the page edge.
-            pageTextHeightLimits?.forEach((limit, index) => {
+            pageBodyHeightLimits?.forEach((limit, index) => {
               if (pageContentHeightsOverride && index < pageContentHeightsOverride.length)
                 pageContentHeightsOverride[index] = Math.min(pageContentHeightsOverride[index], limit);
             });
@@ -41456,9 +41474,9 @@ export function DocxEditorViewer({
       );
     };
     // A cached page count cannot justify placing text outside the sheet.
-    if (pageTextHeightLimits) {
+    if (pageBodyHeightLimits) {
       const heights = measuredPageContentHeightsPxForPagination?.slice() ?? [];
-      pageTextHeightLimits.forEach((limit, index) => {
+      pageBodyHeightLimits.forEach((limit, index) => {
         heights[index] = Math.min(heights[index] ?? Infinity, limit);
       });
       return {
@@ -41467,7 +41485,10 @@ export function DocxEditorViewer({
         renderMeasuredPageContentHeightsPxByPageIndex: heights,
       };
     }
-    const storedDocumentPageCount = editor.model.metadata.documentPageCount;
+    // A resize can change the page count without changing the source model.
+    const storedDocumentPageCount = resizedRowHeightsForPagination
+      ? undefined
+      : editor.model.metadata.documentPageCount;
     const hardBreakCount = collectDocxHardPageBreakStartNodeIndexes(
       editor.model
     ).size;
@@ -41967,13 +41988,15 @@ export function DocxEditorViewer({
     dropCapMovePreview,
     disableMeasuredImportPagination,
     hasMeasuredBodyFooterOverlap,
-    pageTextHeightLimits,
+    pageBodyHeightLimits,
     measuredPageContentHeightByIndex,
     measuredPageContentValidationByIndex,
     measuredParagraphOuterHeightsPxByNodeIndex,
     paginationMeasurementContextSignature,
     paragraphNumberingLabels,
     tableMeasuredRowHeightsForPagination,
+    resizedRowHeightsForPagination,
+    tableRowHeights,
   ]);
   const pageNodeSegmentsByPage = pageSegmentationPlan.pages;
   const useMeasuredPageContentHeightsForRender =
@@ -43452,31 +43475,35 @@ export function DocxEditorViewer({
         const readRect = createClippedBodyRectReader(body);
         let bottom = sheet.bottom;
         for (const host of body.querySelectorAll<HTMLElement>("[data-docx-paragraph-host]")) {
-          if (host.getBoundingClientRect().bottom <= bottom || !host.textContent?.trim() ||
+          if (host.getBoundingClientRect().bottom <= bottom ||
               host.closest(`[data-docx-image-location], [${PAGE_CONTENT_MEASUREMENT_IGNORE_ATTRIBUTE}="true"]`)) continue;
+          if (!host.textContent?.trim()) {
+            const node = editor.model.nodes[Number(host.dataset.docxParagraphNodeIndex)];
+            if (node?.type !== "paragraph" || !paragraphHasInFlowImage(node)) continue;
+          }
           const rect = readRect(host);
           if (rect.width && rect.height) bottom = Math.max(bottom, rect.bottom);
         }
         if (bottom <= sheet.bottom + zoom) continue;
         const layout = pageSectionInfoByIndex[index]?.layout ?? documentLayout;
         const available = layout.pageHeightPx - layout.marginsPx.top - layout.marginsPx.bottom;
-        const previous = pageTextHeightLimits?.[index] ?? available;
+        const previous = pageBodyHeightLimits?.[index] ?? available;
         const excess = Math.ceil((bottom - sheet.bottom) / zoom);
         const limit = Math.max(120, Math.floor(
           Math.min(available - layout.marginsPx.bottom, previous) - excess
         ));
         if (limit >= previous) continue;
-        heights ??= pageTextHeightLimits?.slice() ?? [];
+        heights ??= pageBodyHeightLimits?.slice() ?? [];
         heights[index] = limit;
       }
       if (heights) setOverflowLimits({
-        nodes: editor.model.nodes, context: paginationMeasurementContextSignature, heights,
+        nodes: editor.model.nodes, resizedTables, context: paginationMeasurementContextSignature, heights,
       });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [
     editor.isImporting, editor.model.nodes, paginationMeasurementContextSignature,
-    pageTextHeightLimits, visiblePageIndexes, pageSectionInfoByIndex, documentLayout,
+    pageBodyHeightLimits, resizedTables, visiblePageIndexes, pageSectionInfoByIndex, documentLayout,
     pageNodeSegmentsByPage, paginationMeasurementEpoch, resolveViewerMeasurementZoomScale,
     floatingMovePreview, dropCapMovePreview,
   ]);
@@ -43591,7 +43618,7 @@ export function DocxEditorViewer({
         const previousHeightPx = next.get(node.blockId);
         // A paragraph moving between unequal columns can alternate between
         // two heights. Keep the larger measurement during overflow recovery.
-        if (pageTextHeightLimits && previousHeightPx !== undefined && outerHeightPx < previousHeightPx) return;
+        if (pageBodyHeightLimits && previousHeightPx !== undefined && outerHeightPx < previousHeightPx) return;
         // 1px hysteresis: zoom-division rounding must not oscillate
         // measurements and churn pagination.
         if (
@@ -43610,7 +43637,7 @@ export function DocxEditorViewer({
     editor.isImporting,
     editor.documentLoadNonce,
     editor.model.nodes,
-    pageTextHeightLimits,
+    pageBodyHeightLimits,
     pageNodeSegmentIdentityKeysByPage,
     paginationMeasurementEpoch,
     resolveViewerMeasurementZoomScale,
@@ -44063,7 +44090,7 @@ export function DocxEditorViewer({
     trackedChangesByPage,
   ]);
   const totalPagesForFieldResolution = React.useMemo(() => {
-    if (editor.canUndo || editor.canRedo) {
+    if (editor.canUndo || editor.canRedo || resizedTables.size > 0) {
       return pageCount;
     }
     const storedDocumentPageCount = editor.model.metadata.documentPageCount;
@@ -44078,6 +44105,7 @@ export function DocxEditorViewer({
     editor.canRedo,
     editor.canUndo,
     editor.model.metadata.documentPageCount,
+    resizedTables,
     pageCount,
   ]);
   const isPageVisible = React.useCallback(
@@ -44902,7 +44930,7 @@ export function DocxEditorViewer({
     renderableImageSourceRevision,
   ]);
   React.useEffect(() => {
-    if (usesPrecomputedPagination || editor.canUndo || editor.canRedo || disableMeasuredImportPagination) {
+    if (usesPrecomputedPagination || resizedTables.size > 0 || editor.canUndo || editor.canRedo || disableMeasuredImportPagination) {
       return;
     }
 
@@ -44996,6 +45024,7 @@ export function DocxEditorViewer({
     setMeasuredPageContentValidationByIndex([]);
   }, [
     usesPrecomputedPagination,
+    resizedTables,
     editor.canUndo,
     editor.canRedo,
     disableMeasuredImportPagination,
@@ -52864,27 +52893,17 @@ export function DocxEditorViewer({
   );
 
   React.useLayoutEffect(() => {
-    if (disableMeasuredImportPagination) {
-      return;
-    }
+    const measureAllTables =
+      !disableMeasuredImportPagination &&
+      paginationMeasurementEnabled &&
+      Date.now() >= paginationMeasurementSuspendUntilRef.current;
+    if (!measureAllTables && !resizedTables.size) return;
 
-    if (!paginationMeasurementEnabled) {
-      return;
-    }
-
-    if (Date.now() < paginationMeasurementSuspendUntilRef.current) {
-      return;
-    }
-
-    const rootElement = viewerRootRef.current;
-    const zoomScale = resolveViewerMeasurementZoomScale(
-      rootElement,
-      virtualizerMeasurementScale
-    );
+    const zoomScale = resolveViewerMeasurementZoomScale(viewerRootRef.current, virtualizerMeasurementScale);
     const nextMeasuredHeights: Record<number, number[]> = {};
     const fragmentOnlyTableBlockIds = new Set<string>();
     editor.model.nodes.forEach((node, nodeIndex) => {
-      if (node.type !== "table") {
+      if (node.type !== "table" || (!measureAllTables && !resizedTables.has(nodeIndex))) {
         return;
       }
 
@@ -52914,10 +52933,13 @@ export function DocxEditorViewer({
         }
       };
       const preserveAutomaticBorderFractions = tableAutomaticCollapsedBorderWidthPx(node) > 0;
-      const normalizeRowMeasurement = (heightPx: number, rowIndex: number): number =>
-        preserveAutomaticBorderFractions
+      const resizedHeights = tableRowHeights[nodeIndex];
+      const normalizeRowMeasurement = (heightPx: number, rowIndex: number): number => {
+        if (resizedTables.has(nodeIndex)) return heightPx;
+        return preserveAutomaticBorderFractions
           ? normalizeMeasuredTableRowHeightForDefinitionPx(heightPx, node, rowIndex)
           : normalizeMeasuredTableRowHeightPx(heightPx);
+      };
       const recordMeasuredRow = (rowIndex: number, rowHeightPx: number) => {
         if (!Number.isFinite(rowHeightPx) || rowHeightPx <= 0) {
           return;
@@ -53046,7 +53068,7 @@ export function DocxEditorViewer({
           return measuredHeight;
         }
 
-        const previousHeight = previousMeasuredRowHeights?.[rowIndex];
+        const previousHeight = resizedHeights?.[rowIndex] ?? previousMeasuredRowHeights?.[rowIndex];
         if (Number.isFinite(previousHeight) && (previousHeight as number) > 0) {
           return normalizeRowMeasurement(previousHeight as number, rowIndex);
         }
@@ -53132,9 +53154,14 @@ export function DocxEditorViewer({
 
           if (
             heightsChanged ||
+            currentEntry?.resizedHeightsPx !== tableRowHeights[tableIndex] ||
             currentEntry?.contentSignature !== contentSignature
           ) {
-            next[blockId] = { rowHeightsPx: measuredHeights, contentSignature };
+            next[blockId] = {
+              rowHeightsPx: measuredHeights,
+              contentSignature,
+              resizedHeightsPx: tableRowHeights[tableIndex],
+            };
             changed = true;
           }
         }
@@ -53153,7 +53180,7 @@ export function DocxEditorViewer({
     paginationMeasurementEpoch,
     resolveViewerMeasurementZoomScale,
     tableMeasuredRowHeights,
-    tableColumnWidths,
+    resizedTables,
     tableRowHeights,
     tableDraftLayoutEpoch,
     virtualizerMeasurementScale,
@@ -53318,8 +53345,8 @@ export function DocxEditorViewer({
       const previousWidths = tableColumnWidths[tableIndex];
 
       if (resizeCapture?.marked) tableResizeCleanupRef.current?.();
-      const resizeScale = resizeCapture?.marked ? resolveViewerMeasurementZoomScale(event.currentTarget, 1) : 1;
-      if (resizeCapture?.marked) tableWidthPx /= resizeScale;
+      const resizeScale = resolveViewerMeasurementZoomScale(event.currentTarget);
+      tableWidthPx /= resizeScale;
 
       const resizeHandle = event.currentTarget;
       const pointerId = event.pointerId;
@@ -53483,11 +53510,8 @@ export function DocxEditorViewer({
       const previousHeights = tableRowHeights[tableIndex];
 
       if (resizeCapture?.marked) tableResizeCleanupRef.current?.();
-      const resizeScale = resizeCapture?.marked ? resolveViewerMeasurementZoomScale(event.currentTarget, 1) : 1;
-      if (resizeCapture?.marked) {
-        const measuredTable = event.currentTarget.parentElement?.querySelector<HTMLTableElement>("table");
-        if (measuredTable) rowHeights = Array.from(measuredTable.rows).map((row) => row.getBoundingClientRect().height / resizeScale);
-      }
+      const resizeScale = resolveViewerMeasurementZoomScale(event.currentTarget);
+      rowHeights = measureResizeRowHeights(event.currentTarget, resizeScale, rowHeights);
 
       const resizeHandle = event.currentTarget;
       const pointerId = event.pointerId;
@@ -53517,7 +53541,6 @@ export function DocxEditorViewer({
       // 24px as before, or the row's own height when it is already shorter:
       // dragging a 16px row up must not grow it to 24px.
       const minimumHeightPx = Math.min(24, topStart);
-      const scale = resolveViewerMeasurementZoomScale(event.currentTarget);
       const startY = event.clientY;
       let latestHeights = startingHeights;
       let frameId: number | undefined;
@@ -53533,7 +53556,7 @@ export function DocxEditorViewer({
 
       const onPointerMove = (pointerEvent: PointerEvent): void => {
         if (resizeCapture?.marked && pointerEvent.pointerId !== pointerId) return;
-        const deltaPx = (pointerEvent.clientY - startY) / scale;
+        const deltaPx = (pointerEvent.clientY - startY) / resizeScale;
         const nextTop = Math.max(
           minimumHeightPx,
           Math.round(topStart + deltaPx)
@@ -53647,8 +53670,8 @@ export function DocxEditorViewer({
       const previousWidths = embeddedTableColumnWidths[tableKey];
 
       if (resizeCapture?.marked) tableResizeCleanupRef.current?.();
-      const resizeScale = resizeCapture?.marked ? resolveViewerMeasurementZoomScale(event.currentTarget, 1) : 1;
-      if (resizeCapture?.marked) tableWidthPx /= resizeScale;
+      const resizeScale = resolveViewerMeasurementZoomScale(event.currentTarget);
+      tableWidthPx /= resizeScale;
 
       const resizeHandle = event.currentTarget;
       const pointerId = event.pointerId;
@@ -53815,11 +53838,8 @@ export function DocxEditorViewer({
       const previousHeights = embeddedTableRowHeights[tableKey];
 
       if (resizeCapture?.marked) tableResizeCleanupRef.current?.();
-      const resizeScale = resizeCapture?.marked ? resolveViewerMeasurementZoomScale(event.currentTarget, 1) : 1;
-      if (resizeCapture?.marked) {
-        const measuredTable = event.currentTarget.parentElement?.querySelector<HTMLTableElement>("table");
-        if (measuredTable) rowHeights = Array.from(measuredTable.rows).map((row) => row.getBoundingClientRect().height / resizeScale);
-      }
+      const resizeScale = resolveViewerMeasurementZoomScale(event.currentTarget);
+      rowHeights = measureResizeRowHeights(event.currentTarget, resizeScale, rowHeights);
 
       const resizeHandle = event.currentTarget;
       const pointerId = event.pointerId;
@@ -54746,12 +54766,9 @@ export function DocxEditorViewer({
       const previousHeights = tableRowHeights[tableIndex];
 
       if (resizeCapture?.marked) tableResizeCleanupRef.current?.();
-      const resizeScale = resizeCapture?.marked ? resolveViewerMeasurementZoomScale(event.currentTarget, 1) : 1;
-      if (resizeCapture?.marked) tableWidthPx /= resizeScale;
-      if (resizeCapture?.marked) {
-        const measuredTable = event.currentTarget.parentElement?.querySelector<HTMLTableElement>("table");
-        if (measuredTable) rowHeights = Array.from(measuredTable.rows).map((row) => row.getBoundingClientRect().height / resizeScale);
-      }
+      const resizeScale = resolveViewerMeasurementZoomScale(event.currentTarget);
+      tableWidthPx /= resizeScale;
+      rowHeights = measureResizeRowHeights(event.currentTarget, resizeScale, rowHeights);
 
       const resizeHandle = event.currentTarget;
       const pointerId = event.pointerId;
@@ -54939,12 +54956,9 @@ export function DocxEditorViewer({
       const previousHeights = embeddedTableRowHeights[tableKey];
 
       if (resizeCapture?.marked) tableResizeCleanupRef.current?.();
-      const resizeScale = resizeCapture?.marked ? resolveViewerMeasurementZoomScale(event.currentTarget, 1) : 1;
-      if (resizeCapture?.marked) tableWidthPx /= resizeScale;
-      if (resizeCapture?.marked) {
-        const measuredTable = event.currentTarget.parentElement?.querySelector<HTMLTableElement>("table");
-        if (measuredTable) rowHeights = Array.from(measuredTable.rows).map((row) => row.getBoundingClientRect().height / resizeScale);
-      }
+      const resizeScale = resolveViewerMeasurementZoomScale(event.currentTarget);
+      tableWidthPx /= resizeScale;
+      rowHeights = measureResizeRowHeights(event.currentTarget, resizeScale, rowHeights);
 
       const resizeHandle = event.currentTarget;
       const pointerId = event.pointerId;
@@ -65196,29 +65210,11 @@ export function DocxEditorViewer({
                             });
                           }}
                           onPointerDown={(event) => {
-                            const tableElement =
-                              event.currentTarget.parentElement?.querySelector(
-                                "table"
-                              );
-                            const scale = resolveViewerMeasurementZoomScale(event.currentTarget);
-                            const measuredRows = tableElement
-                              ? Array.from(tableElement.rows).map((rowElement) =>
-                                  normalizeMeasuredTableRowHeightPx(
-                                    (
-                                      rowElement as HTMLTableRowElement
-                                    ).getBoundingClientRect().height / scale
-                                  )
-                                )
-                              : [];
-                            const startingHeights =
-                              measuredRows.length > 0
-                                ? measuredRows
-                                : rowHandleHeightsPx;
                             beginTableRowResize(
                               event,
                               nodeIndex,
                               boundaryRowIndex,
-                              startingHeights
+                              rowHandleHeightsPx
                             );
                             setHoveredTableResizeHandle(undefined);
                           }}
@@ -65271,28 +65267,12 @@ export function DocxEditorViewer({
                     const handleTableWidthPx = tableElement
                       ? tableElement.getBoundingClientRect().width
                       : 0;
-                    const measuredRows = tableElement
-                      ? Array.from(
-                          tableElement.querySelectorAll("tbody > tr")
-                        ).map((rowElement) =>
-                          normalizeMeasuredTableRowHeightPx(
-                            (
-                              rowElement as HTMLTableRowElement
-                            ).getBoundingClientRect().height
-                          )
-                        )
-                      : [];
-                    const currentHeights =
-                      measuredRows.length > 0
-                        ? measuredRows
-                        : rowHeightsPx.map((rowHeightPx) => rowHeightPx ?? 24);
-
                     beginTableCornerResize(
                       event,
                       nodeIndex,
                       handleTableWidthPx,
                       columnWidthsPx,
-                      currentHeights,
+                      rowHeightsPx.map((height) => height ?? 24),
                       maxTableWidthPx
                     );
                   }}

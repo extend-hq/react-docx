@@ -408,6 +408,22 @@ describe("table row slice pagination", () => {
     ]);
   });
 
+  it("moves a row intact when only its minimum height would continue", () => {
+    const model = createTwoRowModel();
+    const table = model.nodes[0];
+    if (table?.type === "table") {
+      table.rows[1]!.style = { heightTwips: 1500, heightRule: "atLeast" };
+    }
+    const pages = buildDocumentPageNodeSegments(model, 120, 400, undefined, undefined, {
+      measuredTableRowHeightsByNodeIndex: { 0: [70, 100] }
+    });
+
+    expect(pages).toEqual([
+      [{ nodeIndex: 0, tableRowRange: { startRowIndex: 0, endRowIndex: 1 } }],
+      [{ nodeIndex: 0, tableRowRange: { startRowIndex: 1, endRowIndex: 2 } }]
+    ]);
+  });
+
   it("slices split-capable rows into usable remaining page space", () => {
     const model = createTwoRowModel();
     const table = model.nodes[0];

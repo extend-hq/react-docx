@@ -1937,6 +1937,126 @@ test("clicking a compact table cell places the caret without resizing rows", asy
   expect((await rowHeights()).slice(1)).toEqual(heightsAfterEdit.slice(1));
 });
 
+function tableWithInlineDrawings(): Buffer {
+  const drawing = "http://schemas.openxmlformats.org/drawingml/2006";
+  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const inline = (id: number, type: string, content: string) =>
+    `<w:p><w:r><w:drawing><wp:inline><wp:extent cx="3429000" cy="1714500"/><wp:docPr id="${id}" name="${type}"/>
+     <a:graphic><a:graphicData uri="${drawing}/${type}">${content}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+  const chart = inline(1, "chart", '<c:chart r:id="rId1"/>');
+  const image = inline(2, "picture", `<pic:pic><pic:nvPicPr><pic:cNvPr id="2" name="picture"/><pic:cNvPicPr/></pic:nvPicPr>
+    <pic:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+    <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3429000" cy="1714500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`);
+  const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const rows = [1, 2, 3].map((index) => `<w:tr><w:trPr><w:trHeight w:val="750" w:hRule="atLeast"/></w:trPr><w:tc>${p("Row " + index)}</w:tc></w:tr>`).join("");
+  const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="${rel}"
+      xmlns:wp="${drawing}/wordprocessingDrawing" xmlns:a="${drawing}/main" xmlns:c="${drawing}/chart" xmlns:pic="${drawing}/picture">
+    <w:body><w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
+      <w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid>${rows}</w:tbl>
+    ${p("Summary")}${chart}${p("Illustration")}${image}${p("Conclusion")}
+    <w:sectPr><w:pgSz w:w="9000" w:h="10800"/><w:pgMar w:top="600" w:right="600" w:bottom="600" w:left="600" w:header="300" w:footer="300" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+  return Buffer.from(createZip([
+    { name: "[Content_Types].xml", content: CONTENT_TYPES_XML.replace("</Types>", `<Default Extension="png" ContentType="image/png"/>
+      <Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>`) },
+    { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
+    { name: "docProps/app.xml", content: '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Pages>1</Pages></Properties>' },
+    { name: "word/document.xml", content: xml },
+    { name: "word/_rels/document.xml.rels", content: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="${rel}/chart" Target="charts/chart1.xml"/><Relationship Id="rId2" Type="${rel}/image" Target="media/picture.png"/></Relationships>` },
+    { name: "word/charts/chart1.xml", content: `<c:chartSpace xmlns:c="${drawing}/chart"><c:chart><c:plotArea><c:pieChart>
+      <c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>2</c:v></c:pt><c:pt idx="1"><c:v>5</c:v></c:pt></c:numLit></c:val></c:ser>
+    </c:pieChart></c:plotArea></c:chart></c:chartSpace>` },
+    { name: "word/media/picture.png", content: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64") },
+  ]));
+}
+
+for (const [handle, zoom] of [["row", 1], ["corner", 1.25]] as const) {
+  test(`repaginates text and inline drawings when dragging a table ${handle}`, async ({ page }) => {
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "table-flow.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: tableWithInlineDrawings(),
+    });
+    const table = page.locator("[data-docx-page-body] table").first();
+    await expect(table).toBeVisible({ timeout: 20_000 });
+    if (zoom !== 1) {
+      await page.getByRole("combobox", { name: "Zoom", exact: true }).click();
+      await page.getByRole("option", { name: "125%", exact: true }).click();
+      await expect(page.locator("[data-docx-editor-root]")).toHaveAttribute("data-docx-resolved-zoom", "125");
+    }
+    const layout = () => page.locator("[data-docx-page-wrapper]").evaluateAll((pages, scale) =>
+      pages.map((wrapper) => {
+        const sheet = wrapper.querySelector("[data-docx-page-surface]")!.getBoundingClientRect();
+        return Array.from(wrapper.querySelectorAll<HTMLElement>(
+          "[data-docx-page-body] [data-docx-paragraph-kind=paragraph], [data-docx-page-body] tr"
+        ), (block) => {
+          const image = block.querySelector("[data-docx-image-location]");
+          const rect = (image ?? block).getBoundingClientRect();
+          if (rect.top < sheet.top + 39 * scale || rect.bottom > sheet.bottom - 39 * scale) return "overflow";
+          return image ? Math.round(rect.height / scale) : block.innerText.trim();
+        });
+      }), zoom);
+    const rows = ["Row 1", "Row 2", "Row 3"];
+    const body = ["Summary", 180, "Illustration", 180, "Conclusion"];
+    await expect.poll(layout).toEqual([[...rows, ...body]]);
+    await table.locator("td").first().click();
+    const drag = async (delta: number) => {
+      const grip = page.locator(`[data-docx-table-resize-handle="${handle}"]`).first();
+      const box = (await grip.boundingBox())!;
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x, y + delta * zoom, { steps: 3 });
+    };
+    let height = 150;
+    for (const [target, split] of [[340, 3], [500, 1], [630, 0], [150, 5]]) {
+      await drag(target - height);
+      height = target;
+      const expected = [[...rows, ...body.slice(0, split)]];
+      if (split < body.length) expected.push(body.slice(split));
+      await expect.poll(layout).toEqual(expected);
+      await page.mouse.up();
+      await expect.poll(layout).toEqual(expected);
+      expect(Math.abs((await table.boundingBox())!.height / zoom - height)).toBeLessThan(2);
+    }
+    await drag(handle === "row" ? 560 : 620);
+    await page.mouse.up();
+    await expect.poll(layout).toEqual(handle === "row"
+      ? [rows.slice(0, 1), [...rows.slice(1), ...body]]
+      : [rows.slice(0, 2), [rows[2], ...body.slice(0, 3)], body.slice(3)]);
+  });
+}
+
+test("repaginates following text as a narrower column wraps", async ({ page }) => {
+  const words = "Text that wraps across multiple lines in a narrow column. ".repeat(5);
+  const body = `<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
+    <w:tblGrid><w:gridCol w:w="7200"/><w:gridCol w:w="1800"/></w:tblGrid>
+    <w:tr><w:tc><w:p><w:r><w:t>${words}</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>
+    ${Array.from({ length: 12 }, (_, i) => `<w:p><w:r><w:t>Line ${i + 1}</w:t></w:r></w:p>`).join("")}`;
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "column-flow.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, body + "<w:sectPr>").replace('w:h="15840"', 'w:h="9600"')),
+  });
+  const pages = page.locator("[data-docx-page-wrapper]");
+  await expect(pages.first().getByText("Line 12", { exact: true })).toBeVisible();
+  await pages.first().locator("td").first().click();
+  for (const [delta, target] of [[-370, 1], [370, 0]]) {
+    const grip = page.locator('[data-docx-table-resize-handle="column"]').first();
+    const box = (await grip.boundingBox())!;
+    const x = box.x + box.width / 2;
+    await page.mouse.move(x, box.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(x + delta, box.y + 10, { steps: 3 });
+    await page.mouse.up();
+    await expect(pages.nth(target).getByText("Line 12", { exact: true })).toBeVisible();
+    await expect(pages).toHaveCount(target + 1);
+  }
+});
+
 test("keeps row handles on rendered borders in a virtualized large table document", async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "webdriver", { get: () => false });
