@@ -1937,7 +1937,9 @@ test("clicking a compact table cell places the caret without resizing rows", asy
   expect((await rowHeights()).slice(1)).toEqual(heightsAfterEdit.slice(1));
 });
 
-function tableWithInlineDrawings(): Buffer {
+function tableWithInlineDrawings(
+  rowData: [number, string][] = [[50, "Row 1"], [50, "Row 2"], [50, "Row 3"]]
+): Buffer {
   const drawing = "http://schemas.openxmlformats.org/drawingml/2006";
   const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   const inline = (id: number, type: string, content: string) =>
@@ -1948,7 +1950,9 @@ function tableWithInlineDrawings(): Buffer {
     <pic:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
     <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3429000" cy="1714500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`);
   const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
-  const rows = [1, 2, 3].map((index) => `<w:tr><w:trPr><w:trHeight w:val="750" w:hRule="atLeast"/></w:trPr><w:tc>${p("Row " + index)}</w:tc></w:tr>`).join("");
+  const rows = rowData.map(([height, text]) =>
+    `<w:tr><w:trPr><w:trHeight w:val="${height * 15}" w:hRule="atLeast"/></w:trPr><w:tc>${p(text)}</w:tc></w:tr>`
+  ).join("");
   const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="${rel}"
       xmlns:wp="${drawing}/wordprocessingDrawing" xmlns:a="${drawing}/main" xmlns:c="${drawing}/chart" xmlns:pic="${drawing}/picture">
     <w:body><w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>
@@ -2026,6 +2030,52 @@ for (const [handle, zoom] of [["row", 1], ["corner", 1.25]] as const) {
     await expect.poll(layout).toEqual(handle === "row"
       ? [rows.slice(0, 1), [...rows.slice(1), ...body]]
       : [rows.slice(0, 2), [rows[2], ...body.slice(0, 3)], body.slice(3)]);
+  });
+}
+
+for (const scenario of ["fractional zoom", "wrapped text"] as const) {
+  test(`keeps table resizing stable across a page break with ${scenario}`, async ({ page }) => {
+    const errors: Error[] = [];
+    page.on("pageerror", error => errors.push(error));
+    const wrap = scenario === "wrapped text";
+    if (!wrap) await page.setViewportSize({ width: 998, height: 1600 });
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "table-flow.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: wrap ? tableWithInlineDrawings([
+        [150, "Row 1"], [150, "Row 2"],
+        [50, "End of the row with wrapping words that need significant space. ".repeat(6)],
+      ]) : tableWithInlineDrawings(),
+    });
+    const rows = page.locator('[data-docx-page-body] tr[data-docx-row-index="2"]');
+    await expect(rows).toHaveCount(1, { timeout: 20_000 });
+    if (!wrap) {
+      await page.getByRole("combobox", { name: "Zoom", exact: true }).click();
+      await page.getByRole("option", { name: "Fit width", exact: true }).click();
+    }
+    await page.locator("[data-docx-page-body] td").first().click();
+    const grip = page.locator('[data-docx-table-resize-handle="corner"]').first();
+    const box = (await grip.boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    const scale = Number(await page.locator("[data-docx-editor-root]").getAttribute("data-docx-resolved-zoom")) / 100;
+    if (!wrap) expect(Number.isInteger(scale)).toBe(false);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    const movePastBreak = () => page.mouse.move(x - (wrap ? 355 : 0), y + (wrap ? 100 : 570 * scale));
+    const rowPages = () => rows.evaluateAll(elements => elements.map(row =>
+      row.closest("[data-docx-page-wrapper]")?.getAttribute("data-docx-page-index")));
+    await movePastBreak();
+    await expect.poll(rowPages).toEqual(wrap ? ["0", "1"] : ["1"]);
+    await page.mouse.move(x, y);
+    await expect.poll(rowPages).toEqual(["0"]);
+    await movePastBreak();
+    await page.mouse.up();
+    await expect.poll(rowPages).toEqual(wrap ? ["0", "1"] : ["1"]);
+    await expect(page.locator("[data-docx-page-body] [data-docx-image-location]")).toHaveCount(2);
+    await expect(page.getByText("Conclusion", { exact: true })).toBeVisible();
+    expect(errors).toEqual([]);
   });
 }
 

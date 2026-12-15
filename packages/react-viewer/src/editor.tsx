@@ -52935,6 +52935,12 @@ export function DocxEditorViewer({
       const preserveAutomaticBorderFractions = tableAutomaticCollapsedBorderWidthPx(node) > 0;
       const resizedHeights = tableRowHeights[nodeIndex];
       const normalizeRowMeasurement = (heightPx: number, rowIndex: number): number => {
+        // Fractional zoom can make a minimum-height row appear slightly taller.
+        // Only count growth that survives conversion to document units.
+        const minimum = resizedHeights?.[rowIndex];
+        if (minimum !== undefined && pixelsToTwips(heightPx) <= pixelsToTwips(minimum)) {
+          return minimum;
+        }
         if (resizedTables.has(nodeIndex)) return heightPx;
         return preserveAutomaticBorderFractions
           ? normalizeMeasuredTableRowHeightForDefinitionPx(heightPx, node, rowIndex)
@@ -53059,16 +53065,18 @@ export function DocxEditorViewer({
         pageContentHeightPxByNodeIndex.get(nodeIndex),
         pageTextWidthPxByNodeIndex.get(nodeIndex), typography
       );
-      const previousMeasuredRowHeights = node.blockId
-        ? tableMeasuredRowHeights[node.blockId]?.rowHeightsPx
-        : undefined;
+      // A split row has no whole-row DOM measurement. Keep the height that
+      // caused the split until the next resize, or the row can repeatedly
+      // collapse to its minimum and expand again on the next layout pass.
+      const previousMeasuredRowHeights = resizedRowHeightsForPagination?.[nodeIndex] ??
+        (node.blockId ? tableMeasuredRowHeights[node.blockId]?.rowHeightsPx : undefined);
       const measuredHeights = node.rows.map((_, rowIndex) => {
         const measuredHeight = measuredByRowIndex.get(rowIndex);
         if (measuredHeight !== undefined) {
           return measuredHeight;
         }
 
-        const previousHeight = resizedHeights?.[rowIndex] ?? previousMeasuredRowHeights?.[rowIndex];
+        const previousHeight = previousMeasuredRowHeights?.[rowIndex];
         if (Number.isFinite(previousHeight) && (previousHeight as number) > 0) {
           return normalizeRowMeasurement(previousHeight as number, rowIndex);
         }
@@ -53181,6 +53189,7 @@ export function DocxEditorViewer({
     resolveViewerMeasurementZoomScale,
     tableMeasuredRowHeights,
     resizedTables,
+    resizedRowHeightsForPagination,
     tableRowHeights,
     tableDraftLayoutEpoch,
     virtualizerMeasurementScale,
