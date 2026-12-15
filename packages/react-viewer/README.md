@@ -181,7 +181,7 @@ Ranges use the one-based positions shown in reads. Use `"all"` for a whole table
 | `insertTable` | Insert rectangular `rows` of text cells before or after a block. New tables default to a full-width grid with half-point borders. Use `table` to override the defaults. |
 | `editTable` | Use `action` with `insertRow`, `deleteRow`, `insertColumn` or `deleteColumn`. The one-based `index` selects the position. Insert at count plus one to append. Optional `values` supplies one string per new cell. |
 | `formatTableCells` | Shade a `range` with `backgroundColor` (`#RRGGBB` or `"none"` to clear). Formatted reads show this as `cellFill`. |
-| `formatTable`, `formatTableRows`, `formatTableColumns` | Use `table` for alignment, width, margins, borders and layout. Include `range` for row height, repeated headers, row splitting or column widths. There are 20 twips per point. |
+| `formatTable`, `formatTableRows`, `formatTableColumns` | Use `table` for alignment, width, margins, borders and layout. On imported tables, edit accessible text with `table.caption` or `table.description`. An empty string clears that property. Include `range` for row height, repeated headers, row splitting or column widths. There are 20 twips per point. |
 | `setTableCellStyle` | Set vertical alignment, text direction, wrapping, margins or borders for a `range` using `table`. |
 | `mergeTableCells`, `splitTableCell` | Merge a rectangle of unmerged cells in reading order. Select one cell to unmerge, or specify `table.rows` or `table.columns` to subdivide an ordinary cell. Content stays in the first cell. |
 
@@ -213,7 +213,7 @@ To edit a phrase in an existing header, find it with `story: "header"` and use `
 | `setHeaderFooter` | Set `headerFooter.type` to `"header"` or `"footer"`, and `variant` to `"default"`, `"first"` or `"even"`. Actions include `set` (replace that variant), `append`, `remove`, `link`, `unlink` and `configure`. The first section is the default. Different first pages apply per section. Even and odd pages apply document-wide. |
 | `setPageSetup` | Use `pageSetup` for paper size, orientation, margins, column widths or page numbering. Dimensions are in points. Supply a body block in the target section. Add `pageSetup.allSections: true` to apply the settings throughout the document. |
 | `insertBreak`, `removeBreak` | Set `pageSetup.breakType` to `"line"`, `"page"` or `"column"` at a UTF-16 `offset`, or `"section"` after a body paragraph. Removing a section break keeps the following section's layout. |
-| `insertNote`, `deleteNote` | Use `note.kind` (`"footnote"` or `"endnote"`) and `text` to add a reference after `find` or at paragraph end. Edit note text by its story block ID. To remove a note and its references, pass `note.kind` and `note.id` from the story's `noteId`. |
+| `insertNote`, `deleteNote` | Use `note.kind` (`"footnote"` or `"endnote"`) and `text` to add a reference after `find` or at paragraph end. To reference an existing note, supply its `note.id` and omit `text`. Edit note text by its story block ID. To remove a note and its references, pass `note.kind` and `note.id` from the story's `noteId`. |
 
 Append a centered page counter to the first section's default footer. The tokens create live fields.
 
@@ -371,7 +371,7 @@ Use `renderReview` to provide your own design-system components. The callback re
 
 Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. By default, the viewer shows proposed text revisions inline with green underlines for insertions and red strikethroughs for deletions. Checkboxes control which edits **Accept selected** applies. They leave the pending preview and export unchanged.
 
-Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
+Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`. Set `trackChanges.date` to an ISO timestamp to use a specific revision time. New comments and replies inherit that timestamp unless the host sets `commentDate` separately.
 
 ```ts
 const trackChanges = { author: "Editorial assistant" };

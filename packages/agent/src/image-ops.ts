@@ -390,7 +390,7 @@ function patchSource(p: ParagraphNode, old: ImageRunNode, next?: ImageRunNode): 
     next &&
     (next.floating !== old.floating ||
       next.partName !== old.partName ||
-      next.crop !== cropOf(old) ||
+      (next.crop !== old.crop && next.crop !== cropOf(old)) ||
       next.src !== old.src)
   )
     return;
@@ -406,6 +406,13 @@ function patchSource(p: ParagraphNode, old: ImageRunNode, next?: ImageRunNode): 
   const extent = source.elements.find((el) => el.tagName === "wp:extent");
   const description = source.elements.find((el) => el.tagName === "wp:docPr");
   const transform = source.elements.find((el) => el.tagName === "a:xfrm");
+  if (description && next.widthPx === old.widthPx && next.heightPx === old.heightPx && next.alt !== old.alt) {
+    const tag = setXmlAttribute(description.openTag, "descr", escapeXmlText(next.alt ?? "")
+      .replaceAll('"', "&quot;").replaceAll("'", "&apos;"));
+    const updated = old.sourceXml.slice(0, description.start) + tag + old.sourceXml.slice(description.openEnd);
+    next.sourceXml = updated;
+    return xml.slice(0, drawing.start) + updated + xml.slice(drawing.end);
+  }
   if (!extent || !description || !transform) return;
   const localExtent = source.children(transform).find((el) => el.tagName === "a:ext");
   if (!localExtent) return;
@@ -538,7 +545,9 @@ export function apply(model: DocModel, op: Op, options: DocxApplyOpsOptions): St
     };
   }
 
-  const next = picture(op.image, old);
+  const altOnly = op.op === "formatImage" && op.image.alt !== undefined &&
+    Object.keys(op.image).every(key => key === "index" || key === "alt");
+  const next = altOnly ? { ...old, alt: op.image.alt } : picture(op.image, old);
   if (
     next.src === old.src &&
     next.widthPx === old.widthPx &&
@@ -550,5 +559,6 @@ export function apply(model: DocModel, op: Op, options: DocxApplyOpsOptions): St
     return unchanged(op.op, model);
   children[i] = next;
   const sourceXml = op.op !== "replaceImage" ? patchSource(node, old, next) : undefined;
+  if (altOnly && !sourceXml) delete next.sourceXml;
   return write(model, op, options, source, children, sourceXml);
 }

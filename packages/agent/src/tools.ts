@@ -34,6 +34,8 @@ export interface DocxToolsOptions {
   operations?: readonly ToolOperation[];
   /** Used when creating document comments. */
   commentAuthor?: string;
+  /** ISO timestamp for newly authored comments and replies. */
+  commentDate?: string;
   /** Images the model can select by ID. The tool schema lists only the IDs. */
   imageAssets?: Readonly<Record<string, {
     dataBase64: string;
@@ -96,7 +98,7 @@ const READ_SCHEMA: JsonSchema = {
     styles: { type: "boolean", description: "Available paragraph style IDs and names. Use alone or with from/limit." },
     pageSetup: { type: "boolean", description: "Section boundaries, page layout and break positions in UTF-16 offsets. Use alone or with from/limit." },
     revisions: { type: "boolean", description: "Tracked changes across all stories, with IDs, author and text. Use alone or with from/limit." },
-    comments: { type: "boolean", description: "Read reviewer comments, status, anchor quotes and body IDs. Use alone or with from/limit." },
+    comments: { type: "boolean", description: "Read reviewer comments, dates, status, anchor quotes and body IDs. Use alone or with from/limit." },
   },
   additionalProperties: false,
 };
@@ -185,7 +187,7 @@ const EDIT_SCHEMA: JsonSchema = {
 
 const READ_DESCRIPTION = `Read Word blocks as "[id tags] exact text". Unlabelled lines continue the paragraph. Tables show rows×columns then cell paragraphs with one-based rNcN positions. Use from to resume, even within a paragraph. For long documents use outline, tables or a focused read with limit.`;
 
-const FIND_DESCRIPTION = `Locate document text without a full read. Returns id, occurrence, exact JSON-quoted match, context and any table coordinates. Ignores case by default and treats curly and straight quotes alike.`;
+const FIND_DESCRIPTION = `Locate document text without a full read. Returns id, occurrence, exact JSON-quoted match, context and any table coordinates. Also reports accessible table and image properties separately. Ignores case by default and treats curly and straight quotes alike.`;
 
 const definitions: Record<ToolOperation, Omit<OpDefinition, "label">> = {
   replaceText: {
@@ -582,7 +584,7 @@ function editReport(
   });
 }
 
-type EditOptions = Pick<DocxToolsOptions, "operations" | "commentAuthor" | "imageAssets">;
+type EditOptions = Pick<DocxToolsOptions, "operations" | "commentAuthor" | "commentDate" | "imageAssets">;
 
 /**
  * The edits in a `docx_edit` input, ready to apply, or the result that turns
@@ -614,6 +616,7 @@ function editOps(
     if (op.op === "addComment" ||
         (op.op === "review" && isRecord(op.review) && op.review.action === "reply")) {
       op.author = options.commentAuthor ?? "Assistant";
+      op.date = options.commentDate;
     }
     if ((op.op === "insertImage" || op.op === "replaceImage") && isRecord(op.image)) {
       const { assetId, ...image } = op.image;
@@ -923,7 +926,7 @@ export function createTurnTools(
         caseSensitive: args.caseSensitive === true,
         limit: args.limit,
       });
-      if (result.total === 0) {
+      if (result.total === 0 && !result.metadata) {
         return textResult(
           `No match for ${JSON.stringify(args.query)}. Try a shorter or differently worded query.`,
           { matches: [], total: 0 }
@@ -944,6 +947,10 @@ export function createTurnTools(
         const context = match.text === match.context ? "" : " in " + JSON.stringify(match.context);
         return `${story}${location}[${match.block}] occurrence ${match.occurrence}: ${JSON.stringify(match.text)}${context}`;
       });
+      for (const { block, field, imageIndex, context } of result.metadata ?? []) {
+        const target = field === "alt" ? `formatImage image.index=${imageIndex}` : "formatTable";
+        lines.push(`[${block}] ${target} ${field} contains ${JSON.stringify(context)}. Read formatting before replacing the property.`);
+      }
       if (result.total > result.matches.length) {
         lines.push(
           `…and ${result.total - result.matches.length} more matches. Narrow the query to see them.`

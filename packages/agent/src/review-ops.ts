@@ -37,7 +37,7 @@ export type Decision =
   | { action: "accept" | "reject"; revisionId: string }
   | { action: "acceptAll" | "rejectAll" };
 type CommentAction = { action: "resolve" | "reopen" | "edit" | "reply" | "delete"; commentId: number };
-export type Op = { op: "review"; review: Decision | CommentAction; text?: string; author?: string };
+export type Op = { op: "review"; review: Decision | CommentAction; text?: string; author?: string; date?: string };
 
 const labels = {
   accept: "Accept tracked change",
@@ -54,7 +54,7 @@ const labels = {
 export const definitions: Record<Op["op"], OpDefinition> = {
   review: {
     label: "Review document",
-    fields: ["review", "text", "author"],
+    fields: ["review", "text", "author", "date"],
     help: "{review:{action,revisionId?|commentId?},text?} Accept or reject a tracked change by revisionId (accept, reject), or use acceptAll or rejectAll. For a numeric commentId use resolve, reopen, delete (including replies), edit or reply. Supply top-level text for edit or reply.",
     properties: {
       review: {
@@ -79,6 +79,13 @@ function nonempty(value: unknown, field: string) {
   )
     throw invalid(`Provide nonempty valid text for ${field}.`);
   return value.replace(/\r\n?/g, "\n");
+}
+
+export function commentDate(value: unknown): { date?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value)))
+    throw invalid("Provide a valid comment timestamp.");
+  return { date: new Date(value).toISOString() };
 }
 
 export function parse(value: Record<string, unknown>): Op {
@@ -115,7 +122,7 @@ export function parse(value: Record<string, unknown>): Op {
         op: "review",
         review: { action, commentId },
         ...(action === "edit" || action === "reply" ? { text: nonempty(value.text, "text") } : {}),
-        ...(action === "reply" ? { author: nonempty(value.author ?? "Assistant", "author") } : {}),
+        ...(action === "reply" ? { author: nonempty(value.author ?? "Assistant", "author"), ...commentDate(value.date) } : {}),
       };
     default:
       throw invalid("Unknown review action.");
@@ -295,7 +302,8 @@ export function addAnchoredComment(
   entry: DocxBlockEntry,
   { start, end }: { start: number; end: number },
   text: string,
-  author: string
+  author: string,
+  date?: string
 ): Step {
   const p = entry.node;
   if (
@@ -311,6 +319,7 @@ export function addAnchoredComment(
   const comment = {
     id,
     author: nonempty(author, "author"),
+    ...commentDate(date),
     text: nonempty(text, "text"),
     isNew: true,
     extendedParagraphId: paragraphId(comments, id),
@@ -424,6 +433,7 @@ function commentOp(model: DocModel, review: CommentAction, op: Op): Step {
         id,
         parentId: root.id,
         author: op.author,
+        ...commentDate(op.date),
         text: op.text!,
         isNew: true,
         extendedParagraphId: paragraphId(next, id),

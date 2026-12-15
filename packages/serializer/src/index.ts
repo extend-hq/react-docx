@@ -1,8 +1,9 @@
 import { hasCommentEdits, withCommentEdits } from "./comment-edits";
 import { withDrawingParts } from "./drawing-parts";
-import { prepare as withHeaderParts } from "./header-parts";
+import { prepare as withHeaderParts, preserveStoryNamespaces } from "./header-parts";
 import { prepareImageEdits } from "./image-edits";
 import { noteOrder, withNoteParts } from "./note-parts";
+import { withHeadingStyles } from "./heading-styles";
 import { withLists } from "./numbering";
 import { bodyRanges } from "./body-ranges";
 import { withRevisionLinks, retainSourceDrawingXml, type DocModel, type ImageRunNode } from "@extend-ai/react-docx-doc-model";
@@ -14,7 +15,7 @@ export { drawingChartData, type DrawingChart } from "./drawing-parts";
 
 function prepareExport(model: DocModel, base?: OoxmlPackage) {
   const linked = withRevisionLinks(base, model.metadata.sourcePartNames?.document, model.metadata.revisionLinks);
-  const headers = withHeaderParts(model, withLists(model, linked));
+  const headers = withHeaderParts(model, withLists(model, withHeadingStyles(model, linked)));
   const pkg = withDrawingParts(model, headers);
   const images = prepareImageEdits(retainSourceDrawingXml(model, pkg));
   return { pkg, images, notes: noteOrder(model), snapshot: prepareModelForSerialization(images.model) };
@@ -45,7 +46,7 @@ export async function serializeDocx(
 ): Promise<ArrayBuffer> {
   await initWasm();
   const { pkg, snapshot, images, notes } = prepareExport(model, basePackage);
-  const source = await withNoteParts(snapshot, pkg);
+  const source = preserveStoryNamespaces(snapshot, await withNoteParts(snapshot, pkg));
   const bytes = await wasmSerializeDocx(snapshot, source ? mapsToWasmPackage(source) : undefined);
   const ranges = bodyRanges(model, source);
   const comments = hasCommentEdits(model);

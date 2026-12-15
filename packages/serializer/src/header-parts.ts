@@ -85,6 +85,44 @@ function withStoryLinks(model: DocModel, base: OoxmlPackage | undefined) {
   return base;
 }
 
+// The writer retains the story root but may rebuild descendants without their
+// local declarations. Only inherit bindings that agree throughout the story.
+export function preserveStoryNamespaces(model: DocModel, pkg: OoxmlPackage | undefined) {
+  if (!pkg) return pkg;
+  let parts: typeof pkg.parts | undefined;
+  const stories = [...model.metadata.headerSections, ...model.metadata.footerSections];
+  for (const section of model.metadata.sections ?? []) {
+    stories.push(...section.headerSections, ...section.footerSections);
+  }
+  for (const name of new Set(stories.map(story => story.partName))) {
+    const part = pkg.parts.get(name);
+    if (!part?.content.includes("xmlns:")) continue;
+    const scan = scanBalancedXml(part.content);
+    const root = scan.elements[0];
+    if (scan.malformed || !root || root.selfClosing) continue;
+    const bindings = new Map<string, string | null>();
+    for (const el of scan.elements) {
+      if (el === root || !el.openTag.includes("xmlns:")) continue;
+      for (const match of el.openTag.matchAll(/\s([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')/g)) {
+        const key = match[1]!;
+        if (!key.startsWith("xmlns:")) continue;
+        const value = match[2]!;
+        bindings.set(key, bindings.has(key) && bindings.get(key) !== value ? null : value);
+      }
+    }
+    let extra = "";
+    for (const [key, value] of bindings) {
+      if (value && xmlAttribute(root.openTag, key) === undefined) extra += " " + key + "=" + value;
+    }
+    if (!extra) continue;
+    const at = root.openEnd - 1;
+    const content = part.content.slice(0, at) + extra + part.content.slice(at);
+    parts ??= new Map(pkg.parts);
+    parts.set(name, { ...part, content });
+  }
+  return parts ? { ...pkg, parts } : pkg;
+}
+
 /** The native writer handles story contents. Seed its owner relationships and part types. */
 export function prepare(
   model: DocModel,

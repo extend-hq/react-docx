@@ -41,7 +41,7 @@ import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import { applyExtra, OP_NAMES, isExtraOp, isExtraName, parseExtra } from "./extra-ops";
 import { runCellOp } from "./cell-blocks";
 import { guardNoteReferences } from "./note-ops";
-import { addAnchoredComment } from "./review-ops";
+import { addAnchoredComment, commentDate } from "./review-ops";
 import { runStoryOp, updateStory } from "./stories";
 import {
   allocateIds, blockId, documentText, invalid, isRecord, OpFailure, parseQuote, quoteTarget,
@@ -49,6 +49,7 @@ import {
   withBody, type Step,
 } from "./op-core";
 import { changeLayout, formatRuns, paragraphLayout, textStyle } from "./format";
+import { patchAnchoredText } from "./anchored-text";
 import { formatSource } from "./source-format";
 import { splitParagraphSource } from "./split-paragraph";
 import { replaceNestedTable, shadeTable } from "./table-shading";
@@ -184,6 +185,7 @@ function parseOp(value: unknown): DocxOp {
         op: value.op,
         ...target,
         text,
+        ...commentDate(value.date),
         ...(value.author === undefined ? {} : { author: documentText(value, "author") }),
       };
     }
@@ -370,6 +372,15 @@ function editText(
     }
   }
 
+  if (op === "replaceText" && range && !entry.cellPath) {
+    const replacement = nextText.slice(range.start, nextText.length - (paragraphText(paragraph).length - range.end));
+    const patched = patchAnchoredText(paragraph, range.start, range.end, replacement);
+    if (patched && paragraphText(patched) === nextText) {
+      const nodes = model.nodes.slice();
+      nodes[entry.bodyIndex] = patched;
+      return { model: { ...model, nodes }, result: { op, changed: [entry.id], created: [], removed: [] } };
+    }
+  }
   const textOptions = { preserveTextRevisions, inheritReplacedRun: true };
   const next = entry.cellPath
     ? updateTableCellParagraphTextRecursive(
@@ -591,6 +602,7 @@ function headingStyle(
   const style: ParagraphStyle = {
     ...(current ?? {}),
     headingLevel: heading,
+    generatedHeadingStyle: heading && !definition ? true : undefined,
     styleId,
     styleName:
       definition?.name ??
@@ -1160,9 +1172,10 @@ function addComment(model: DocModel, op: Extract<DocxOp, { op: "addComment" }>):
       endOffset: located.end,
       text: op.text,
       author: op.author ?? "Assistant",
+      date: op.date,
     });
   if (!result || !result.ok)
-    return addAnchoredComment(model, entry, located, op.text, op.author ?? "Assistant");
+    return addAnchoredComment(model, entry, located, op.text, op.author ?? "Assistant", op.date);
   return {
     model: result.model,
     result: { op: op.op, changed: [entry.id], created: [], removed: [] },

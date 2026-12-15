@@ -28,7 +28,7 @@ import {
   protectedKindsInTableFrame,
 } from "./protect";
 import { foldForMatching, occurrencesOf, paragraphText } from "./text";
-import { tableLook } from "./table-ops";
+import { tableLook, tableMetadata } from "./table-ops";
 import { cellBackground } from "./table-shading";
 import type { DocxBlockId, DocxLossPolicy, DocxProtectedKind } from "./types";
 
@@ -139,6 +139,8 @@ export interface DocxFindMatch extends Partial<DocxStoryLocation> {
 
 export interface DocxFindResult {
   matches: DocxFindMatch[];
+  /** Separate from text matches since these require property edits. */
+  metadata?: Array<{ block: DocxBlockId; field: "caption" | "description" | "alt"; imageIndex?: number; context: string }>;
   /** Matches throughout the selected stories, which may be more than were returned. */
   total: number;
 }
@@ -482,6 +484,7 @@ export function readDocx(
       const row = owner?.type === "table" && parent ? owner.rows[parent.rowIndex] : undefined;
       const cell = column !== undefined ? row?.cells[column]?.style : undefined;
       const styles = p.type === "table" ? {
+        ...tableMetadata(p),
         styleId: p.style?.styleId,
         alignment: p.style?.alignment,
         layout: p.style?.layout,
@@ -588,7 +591,28 @@ export function findInDocx(
     return { matches, total };
   }
 
+  const metadata: NonNullable<DocxFindResult["metadata"]> = [];
   for (const entry of index.entries) {
+    function check(field: "caption" | "description" | "alt", value?: string, imageIndex?: number) {
+      if (!value || metadata.length >= limit) return;
+      const at = fold(value).indexOf(needle);
+      if (at < 0) return;
+      metadata.push({
+        block: shortDocxBlockId(index, entry.id), field, imageIndex,
+        context: value.slice(Math.max(0, at - CONTEXT_CHARS), at + needle.length + CONTEXT_CHARS),
+      });
+    }
+    if (entry.node.type === "table") {
+      const props = tableMetadata(entry.node);
+      check("caption", props.caption);
+      check("description", props.description);
+    }
+    if (entry.node.type === "paragraph") {
+      let imageIndex = 0;
+      for (const child of entry.node.children) {
+        if (child.type === "image") check("alt", child.alt, ++imageIndex);
+      }
+    }
     if (entry.node.type !== "paragraph") {
       continue;
     }
@@ -614,5 +638,5 @@ export function findInDocx(
       });
     }
   }
-  return { matches, total };
+  return { matches, total, ...(metadata.length && { metadata }) };
 }

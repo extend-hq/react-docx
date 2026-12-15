@@ -3,17 +3,7 @@ import {
   createMinimalDocxPackage,
   type OoxmlPackage,
 } from "@extend-ai/react-docx-ooxml-core";
-
-const office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const rels = "http://schemas.openxmlformats.org/package/2006/relationships";
-
-function append(xml: string, root: string, content: string) {
-  const closing = "</" + root + ">";
-  if (xml.includes(closing)) return xml.replace(closing, () => content + closing);
-  const empty = new RegExp("(<" + root + "\\b[^>]*)\\s*/>");
-  if (!empty.test(xml)) throw new Error("Cannot update the list definitions safely.");
-  return xml.replace(empty, (_, start) => start + ">" + content + closing);
-}
+import { append, withDefinitionPart } from "./definition-parts";
 
 export function withLists(model: DocModel, base?: OoxmlPackage): OoxmlPackage | undefined {
   const generated = model.metadata.numberingDefinitions?.instances.filter(
@@ -21,15 +11,12 @@ export function withLists(model: DocModel, base?: OoxmlPackage): OoxmlPackage | 
   );
   if (!generated?.length) return base;
   const source = base ?? createMinimalDocxPackage();
-  const parts = new Map(source.parts);
   const document = model.metadata.sourcePartNames?.document ?? "word/document.xml";
   const dir = document.slice(0, document.lastIndexOf("/") + 1);
-  const relName = dir + "_rels/" + document.slice(dir.length) + ".rels";
-  let relationships = parts.get(relName)?.content ?? `<Relationships xmlns="${rels}"/>`;
   const name = model.metadata.sourcePartNames?.numbering ?? dir + "numbering.xml";
   if (!/^[\w.\-/]+$/.test(name)) throw new Error("Cannot update the numbering part.");
   let xml =
-    parts.get(name)?.content ??
+    source.parts.get(name)?.content ??
     '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>';
   for (const { numId, abstractNumId, generatedList } of generated) {
     if (!Number.isSafeInteger(numId) || !Number.isSafeInteger(abstractNumId))
@@ -59,31 +46,5 @@ export function withLists(model: DocModel, base?: OoxmlPackage): OoxmlPackage | 
       `<w:num w:numId="${numId}"><w:abstractNumId w:val="${abstractNumId}"/></w:num>`
     );
   }
-  parts.set(name, { name, content: xml });
-  if (!/\bType=["'][^"']*\/numbering["']/.test(relationships)) {
-    let i = 1;
-    while (relationships.includes("rId" + i + '"') || relationships.includes("rId" + i + "'"))
-      i++;
-    relationships = append(
-      relationships,
-      "Relationships",
-      `<Relationship Id="rId${i}" Type="${office}/numbering" Target="/${name}"/>`
-    );
-    parts.set(relName, { name: relName, content: relationships });
-  }
-  const types = parts.get("[Content_Types].xml")!;
-  if (
-    !types.content.includes("/" + name + '"') &&
-    !types.content.includes("/" + name + "'")
-  ) {
-    parts.set(types.name, {
-      ...types,
-      content: append(
-        types.content,
-        "Types",
-        `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>`
-      ),
-    });
-  }
-  return { ...source, parts };
+  return withDefinitionPart(model, source, "numbering", name, xml);
 }

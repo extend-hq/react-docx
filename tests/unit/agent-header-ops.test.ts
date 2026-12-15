@@ -212,3 +212,19 @@ describe("section headers and footers", () => {
     ]) expect(applyDocxOps(current, [op])).toMatchObject({ ok: false });
   });
 });
+
+it.each([["header", "hdr"], ["footer", "ftr"]])("preserves local extension namespaces during %s export", async (kind, tag) => {
+  const name = "word/" + kind + "1.xml";
+  const xml = `<w:${tag} xmlns:w="${W_NS}"><w:p><w:r><w:t xmlns:ext="urn:shared" xmlns:k="urn:first">A</w:t></w:r><w:r><w:t xmlns:k="urn:second">B</w:t></w:r></w:p></w:${tag}>`;
+  const { model, pkg } = await loadDocx(p("Body"), {
+    sectionProperties: `<w:sectPr><w:${kind}Reference w:type="default" r:id="rId1"/></w:sectPr>`,
+    relationships: [["rId1", kind, kind + "1.xml"]],
+    parts: { [name]: xml },
+    contentTypes: [[name, kind]],
+  });
+  const saved = await reopen(model, pkg);
+  const root = saved.pkg.parts.get(name)!.content.match(/<w:(?:hdr|ftr)\b[^>]*>/)![0];
+  expect(root).toContain('xmlns:ext="urn:shared"');
+  expect(root).not.toContain("xmlns:k=");
+  expect(pkg.parts.get(name)!.content).toBe(xml);
+});

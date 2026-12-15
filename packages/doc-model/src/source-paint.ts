@@ -56,7 +56,7 @@ function sameProjection(left: unknown, right: unknown): boolean {
 
 interface StoryIndex {
   byParagraph: Map<string, ImageRunNode[]>;
-  byId: Map<string, ImageRunNode>;
+  byId: Map<string, CachedDrawing>;
 }
 
 type DrawingIndex = Map<string, StoryIndex>;
@@ -78,7 +78,7 @@ function indexDrawings(pkg: OoxmlPackage): DrawingIndex {
     drawings.push(image);
     story.byParagraph.set(paragraphXml, drawings);
     const path = drawingPath(drawing);
-    if (path) story.byId.set(path, image);
+    if (path) story.byId.set(path, drawing);
   }
   return index;
 }
@@ -90,7 +90,8 @@ function retainsDrawing(story: StoryIndex | undefined, drawing: CachedDrawing): 
   const { paragraphXml, image } = drawing;
   if (story.byParagraph.get(paragraphXml)?.some(original => sameProjection(original, image))) return true;
   const path = drawingPath(drawing);
-  if (!path || !sameProjection(story.byId.get(path), image)) return false;
+  const original = path && story.byId.get(path);
+  if (!original || !sameProjection(original.image, image)) return false;
   const source = image.sourceXml!;
   const start = paragraphXml.indexOf(source);
   if (start < 0 || start !== paragraphXml.lastIndexOf(source)) return false;
@@ -98,7 +99,14 @@ function retainsDrawing(story: StoryIndex | undefined, drawing: CachedDrawing): 
   if (scan.malformed || scan.elements[0]?.tagName !== "w:p") return false;
   const element = scan.elements.find(el => el.start === start && el.end === start + source.length);
   if (!element) return false;
-  const run = element.tagName === "w:r" ? element : scan.elements.find(el => el.start === element.parentStart);
+  let run = element.tagName === "w:r" ? element : scan.elements.find(el => el.start === element.parentStart);
+  if (run?.tagName === "mc:Choice" || run?.tagName === "mc:Fallback") {
+    const branch = run;
+    const wrapper = scan.elements.find(el => el.start === branch.parentStart);
+    if (!wrapper || wrapper.tagName !== "mc:AlternateContent" ||
+        !original.paragraphXml.includes(paragraphXml.slice(wrapper.start, wrapper.end))) return false;
+    run = scan.elements.find(el => el.start === wrapper.parentStart);
+  }
   return run?.tagName === "w:r" && run.parentStart === scan.elements[0].start;
 }
 

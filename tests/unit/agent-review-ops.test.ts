@@ -170,13 +170,14 @@ describe("native review commands", () => {
   it("uses the configured author for replies and saves direct decisions without new revisions", async () => {
     const { pkg } = await commented();
     const doc = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
-    const agent = createDocxAgent(doc, { commentAuthor: "From host", trackChanges: true });
+    const agent = createDocxAgent(doc, { commentAuthor: "From host", trackChanges: { date: "2024-04-01T13:00:00+01:00" } });
     const result = await agent.callTool("docx_edit", { ops: [comment("reply", 0, "From agent")] });
     expect(result.isError, result.content[0]?.text).not.toBe(true);
     const saved = await openDocxAgentDocument(await doc.getDocxBytes());
     expect(extractDocumentReviewSync(saved.getModel()).comments[1]).toMatchObject({
       parentId: 0,
       author: "From host",
+      date: "2024-04-01T12:00:00.000Z",
     });
   });
 
@@ -365,4 +366,24 @@ it("retains the final editable paragraph when rejecting all inserted content", a
   const { model: next } = await reopen(run(model, bulk("rejectAll")), pkg);
   expect(bodyTexts(next)).toEqual([""]);
   expect(extractDocumentReviewSync(next).revisions).toHaveLength(0);
+});
+
+it("stores host timestamps independently for comments and revisions", async () => {
+  const { pkg } = await loadDocx(p("First") + p("Next"));
+  const store = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+  const date = "2025-05-01T09:00:00.000Z";
+  const commentDate = "2025-05-01T10:00:00.000Z";
+  const agent = createDocxAgent(store, { trackChanges: { author: "Reviewer", date }, commentDate });
+  const result = await agent.callTool("docx_edit", {
+    ops: [
+      { op: "addComment", block: "body/0", text: "Review", date: "invalid" },
+      { op: "replaceText", block: "body/1", find: "Next", replace: "Last" },
+    ],
+  });
+  expect(result.isError, result.content[0]?.text).not.toBe(true);
+  const reopened = await openDocxAgentDocument(await store.getDocxBytes());
+  const review = extractDocumentReviewSync(reopened.getModel());
+  expect(review.comments[0]).toMatchObject({ date: commentDate, author: "Reviewer" });
+  expect(review.revisions.length).toBeGreaterThan(0);
+  for (const revision of review.revisions) expect(revision.date).toBe(date);
 });

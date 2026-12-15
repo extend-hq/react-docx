@@ -175,3 +175,16 @@ describe("native footnotes and endnotes", () => {
     expect(bodyTexts(saved.model)).toEqual(["Last"]);
   });
 });
+
+it("reuses a native note from a table cell without duplicating the note body", async () => {
+  const { model, pkg } = await loadDocx(p("Source") + table([["Heading"]]));
+  const first = edit(model, { op: "insertNote", block: idAt(model, 0), note: foot, text: "Definition" });
+  const block = indexDocxBlocks(first.model).entries.find(entry => entry.cellPath)!.id;
+  const note = { ...foot, id: first.model.metadata.footnotes![0]!.id };
+  const second = edit(first.model, { op: "insertNote", block, note });
+  const saved = await reopen(second.model, pkg);
+  expect(saved.model.metadata.footnotes).toHaveLength(1);
+  expect(saved.pkg.parts.get("word/document.xml")!.content.match(/<w:footnoteReference\b/g)).toHaveLength(2);
+  expect(applyDocxOps(first.model, [{ op: "insertNote", block, note, text: "Replacement" }]).ok).toBe(false);
+  expect(applyDocxOps(first.model, [{ op: "insertNote", block, note: { ...foot, id: 999 } }]).ok).toBe(false);
+});

@@ -412,6 +412,8 @@ export interface ParagraphStyle {
   /** @internal Table-style alignment before paragraph-style overrides. */
   sourceTableTextAlignment?: ParagraphTextAlignment;
   headingLevel?: HeadingLevel;
+  /** @internal A heading selected without a matching paragraph style. */
+  generatedHeadingStyle?: boolean;
   styleId?: string;
   styleName?: string;
   numbering?: ParagraphNumbering;

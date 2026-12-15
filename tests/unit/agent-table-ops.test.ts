@@ -468,3 +468,27 @@ describe("table editing", () => {
     expect(xml).not.toContain(prior);
   });
 });
+
+it("updates accessible table text without modifying cells or duplicating properties", async () => {
+  const { model, pkg } = await loadDocx(grid);
+  const initial = run(model, { op: "formatTable", block, table: { caption: "Summary", description: "Earlier" } });
+  const next = run(initial.model, { op: "formatTable", block, table: { description: 'New & "current"' } });
+  const saved = await reopen(next.model, pkg);
+  const xml = saved.pkg.parts.get("word/document.xml")!.content;
+  expect(xml).toContain('w:tblCaption w:val="Summary"');
+  expect(xml).toContain('w:tblDescription w:val="New &amp; &quot;current&quot;"');
+  expect(xml).not.toContain("Earlier");
+  expect(xml.match(/<w:tblDescription/g)).toHaveLength(1);
+  const cleared = run(saved.model, { op: "formatTable", block, table: { description: "" } });
+  expect(first(cleared.model).sourceXml).not.toContain("tblDescription");
+});
+
+it("reports accessible property hits separately from editable text", async () => {
+  const { agent, edit } = await setup(grid, { edits: "apply" });
+  await edit({ op: "formatTable", block, table: { description: "Original total" } });
+  const hit = await agent.callTool("docx_find", { query: "original" });
+  expect(hit.structuredContent).toMatchObject({ total: 0, matches: [], metadata: [{ field: "description", context: "Original total" }] });
+  expect(hit.content[0]?.text).toContain("formatTable");
+  const miss = await agent.callTool("docx_find", { query: "original", caseSensitive: true });
+  expect(miss.content[0]?.text).toContain("No match");
+});

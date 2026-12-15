@@ -1,3 +1,4 @@
+import { tableMetadata } from "./table-ops";
 import { proposalSelection, type ProposalAcceptOptions, type ProposalSnapshot } from "@extend-ai/agent-core";
 import { formattingSummary, layoutSummary } from "./format";
 import {
@@ -196,7 +197,7 @@ function tableEdit(op: TableOp, table: TableNode): DocxProposalEdit {
   const values: object[] = [];
   const ids: Array<string | undefined> = [];
   if (op.op === "formatTable") {
-    values.push(selectedProperties(table.style, keys));
+    values.push(selectedProperties({ ...table.style, ...tableMetadata(table) }, keys));
   } else if (op.op === "formatTableRows") {
     const [first, end] = tableAxis(op.range, "r", table.rows.length);
     for (const row of table.rows.slice(first, end)) {
@@ -261,7 +262,7 @@ function describeExtra(
     return { operation: op, label, after: inserted.join("\n\n") };
   }
   if (op.op === "insertNote") {
-    return { operation: op, label: "Insert " + op.note.kind, context, after: op.text };
+    return { operation: op, label: "Insert " + op.note.kind, context, after: op.text ?? "Reference " + op.note.id };
   }
   if (op.op === "deleteNote") {
     const kind = op.note.kind;

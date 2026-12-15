@@ -68,7 +68,7 @@ export type DocxOp =
       /** RGB hex color or "none" to clear shading. */
       backgroundColor: string;
     }
-  | ({ op: "addComment"; text: string; author?: string } & DocxBlockTarget)
+  | ({ op: "addComment"; text: string; author?: string; date?: string } & DocxBlockTarget)
   | {
       op: "insertTable";
       before?: DocxBlockId;

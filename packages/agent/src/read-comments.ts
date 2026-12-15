@@ -83,6 +83,7 @@ export async function readComments(model: DocModel, from?: string, limit?: numbe
     const excerpt = quote && prefix(quote, Math.min(240, Math.floor(budget / 3)));
     return {
       id: comment.id, parentId: comment.parentId ?? undefined,
+      ...(comment.date && { date: prefix(comment.date, 64) }),
       resolved: !!(comment.resolved || parent?.resolved),
       author: comment.author ? prefix(comment.author, 128) : undefined, block, quote: excerpt,
       ...(anchor.targets.length > 1 || quote !== excerpt ? { partialAnchor: true } : {}),

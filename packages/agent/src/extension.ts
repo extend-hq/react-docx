@@ -40,6 +40,7 @@ function reviewKey(options: DocxAgentOptions): string {
     author,
     stamp?.date,
     options.commentAuthor ?? author,
+    options.commentDate,
     options.allowLoss === "all" ? "all" : [...(options.allowLoss ?? [])].sort(),
     options.operations && [...options.operations].sort(),
   ]);
@@ -128,9 +129,10 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
     trackChanges: edits === "propose" ? false : options.trackChanges,
   });
   const commentAuthor = options.commentAuthor ?? (typeof options.trackChanges === "object" ? options.trackChanges.author : undefined);
+  const commentDate = options.commentDate ?? (typeof options.trackChanges === "object" ? options.trackChanges.date : undefined);
   const key = edits === "propose" ? reviewKey(options) : undefined;
   const kit = createTurnTools(session, {
-    ...options, edits, commentAuthor,
+    ...options, edits, commentAuthor, commentDate,
     onProposal(proposal) {
       if (key !== undefined) rememberReview(store, key, proposal);
       store.agentRevisions?.stage(proposal, typeof options.trackChanges === "object" ? options.trackChanges : undefined, { allowLoss: options.allowLoss });
@@ -139,7 +141,7 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
   }, key === undefined ? undefined : reviews.get(store)?.get(key));
   const live = options.streaming && edits === "apply" && !options.trackChanges
     ? createLiveEdits({
-        store, session, operations: options.operations, commentAuthor,
+        store, session, operations: options.operations, commentAuthor, commentDate,
         imageAssets: options.imageAssets, tools: kit.tools, onText: options.onStreamText,
       })
     : undefined;

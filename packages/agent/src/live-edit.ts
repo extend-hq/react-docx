@@ -27,7 +27,7 @@ export interface DocxStreamText {
   text: string;
 }
 
-export interface LiveEditsOptions extends Pick<DocxToolsOptions, "operations" | "commentAuthor" | "imageAssets"> {
+export interface LiveEditsOptions extends Pick<DocxToolsOptions, "operations" | "commentAuthor" | "commentDate" | "imageAssets"> {
   store: DocxDocumentStore;
   session: DocxAgentSession;
   /** The tools `createDocxTools` made, with edits applied directly. */
@@ -641,7 +641,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       pinned(call, input),
       {
         allowLoss: session.allowLoss, basePackage: store.getPackage?.(), operations: options.operations,
-        commentAuthor: options.commentAuthor, imageAssets: options.imageAssets,
+        commentAuthor: options.commentAuthor, commentDate: options.commentDate, imageAssets: options.imageAssets,
       }
     );
 

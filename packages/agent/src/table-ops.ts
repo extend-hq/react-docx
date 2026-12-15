@@ -66,8 +66,9 @@ type CellSettings = BorderSettings & Pick<
 type ColumnSettings = { widthTwips: number } | { columnWidthsTwips: number[] };
 type Dimensions = { columns?: number; rows?: number };
 
+type TableMetadata = { caption?: string; description?: string };
 export type Op =
-  | { op: "formatTable"; block: string; table: TableSettings }
+  | { op: "formatTable"; block: string; table: TableSettings & TableMetadata }
   | { op: "formatTableRows"; block: string; range: string; table: RowSettings }
   | { op: "formatTableColumns"; block: string; range: string; table: ColumnSettings }
   | { op: "setTableCellStyle"; block: string; range: string; table: CellSettings }
@@ -167,14 +168,19 @@ const settings = {
   splitTableCell: { columns: integer, rows: integer },
 };
 export const tableSettingsSchema = object(settings.formatTable);
+const existingTableSchema = object({
+  ...settings.formatTable,
+  caption: { type: "string" },
+  description: { type: "string" },
+});
 const rangeFields = ["block", "range", "table"];
 export const definitions: Record<Op["op"], OpDefinition> = {
   formatTable: {
     fields: ["block", "table"],
-    properties: { table: tableSettingsSchema },
+    properties: { table: existingTableSchema },
     tracking: "native",
     label: "Format table",
-    help: "Set table.styleId, look (header, total, banded rows or columns), alignment, layout, widthTwips, indentTwips, bidiVisual, cellSpacingTwips, cellMarginTwips or borders. Use table.borders.all for the whole grid or set individual edges including insideH and insideV. 20 twips per point.",
+    help: "Edit existing table accessibility text with table.caption or table.description (empty clears). Set table.styleId, look (header, total, banded rows or columns), alignment, layout, widthTwips, indentTwips, bidiVisual, cellSpacingTwips, cellMarginTwips or borders. Use table.borders.all for the whole grid or set individual edges including insideH and insideV. 20 twips per point.",
   },
   formatTableRows: {
     fields: rangeFields,
@@ -278,7 +284,16 @@ export function parse(value: Record<string, unknown>): Op {
   if (op !== "formatTable" && (typeof range !== "string" || !range.length))
     throw invalid("Supply a one-based table range.");
   const table = value.table ?? undefined;
-  if (op === "formatTable") return { op, block, table: parseTableSettings(table) };
+  if (op === "formatTable") {
+    validate(table, existingTableSchema, "table");
+    const settings = structuredClone(table) as TableSettings & TableMetadata;
+    for (const text of [settings.caption, settings.description]) {
+      if (text !== undefined && /[\x00-\x1f\ud800-\udfff\ufffe\uffff]/u.test(text))
+        throw invalid("Invalid table accessibility text.");
+    }
+    expandBorders(settings, false);
+    return { op, block, table: settings };
+  }
   if (op !== "mergeTableCells" && (op !== "splitTableCell" || table !== undefined))
     validate(table, definitions[op].properties!.table!, "table");
   const parsed = {
@@ -493,6 +508,15 @@ function source(table: TableNode, unsupported: Fail) {
 }
 type Source = ReturnType<typeof source>;
 
+export function tableMetadata(table: TableNode): TableMetadata {
+  if (!table.sourceXml || !/<w:tbl(?:Caption|Description)\b/.test(table.sourceXml)) return {};
+  const tree = xmlTree(table.sourceXml);
+  const props = child(tree, tree.root, "tblPr");
+  if (!props) return {};
+  const get = (tag: string) => xmlAttribute(child(tree, props, tag)?.openTag ?? "", "w:val");
+  return { caption: get("tblCaption"), description: get("tblDescription") };
+}
+
 export function tableLook(style?: TableStyle): TableLook | undefined {
   const look = style?.sourceLook;
   if (!look) return;
@@ -503,7 +527,7 @@ export function tableLook(style?: TableStyle): TableLook | undefined {
   };
 }
 
-function tableStyle(table: TableNode, settings: TableSettings, src: Source): TableStyle {
+function tableStyle(table: TableNode, settings: TableSettings, src: Source, metadata: Changes = {}): TableStyle {
   const { look, borders, ...patch } = settings;
   const style: TableStyle = { ...table.style, ...patch };
   const xml: Changes = {};
@@ -549,7 +573,7 @@ function tableStyle(table: TableNode, settings: TableSettings, src: Source): Tab
     style.borders = { ...style.borders, ...borders };
     xml.tblBorders = borderXml(borders);
   }
-  src?.table(xml);
+  src?.table({ ...xml, ...metadata });
   return style;
 }
 
@@ -985,8 +1009,21 @@ function edit(table: TableNode, op: Op, src: Source, blank: NewCell, unsupported
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   switch (op.op) {
     case "formatTable": {
-      const style = tableStyle(table, op.table, src);
-      return same(table.style, style) ? table : { ...table, style };
+      const { caption, description, ...settings } = op.table;
+      const metadata: Changes = {};
+      if (caption !== undefined || description !== undefined) {
+        if (!src) throw unsupported("Save and reopen the table before changing accessibility text.");
+        const prior = tableMetadata(table);
+        for (const [tag, value, previous] of [
+          ["tblCaption", caption, prior.caption],
+          ["tblDescription", description, prior.description],
+        ] as const) {
+          if (value !== undefined && value !== (previous ?? ""))
+            metadata[tag] = value ? val(tag, escapeXmlText(value).replaceAll('"', "&quot;")) : "";
+        }
+      }
+      const style = tableStyle(table, settings, src, metadata);
+      return !Object.keys(metadata).length && same(table.style, style) ? table : { ...table, style };
     }
     case "formatTableRows": {
       const [from, end] = tableAxis(op.range, "r", table.rows.length);

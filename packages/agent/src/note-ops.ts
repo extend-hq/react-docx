@@ -30,8 +30,8 @@ type Reference = NonNullable<TextRunNode["noteReference"]>;
 export type Op =
   | (DocxBlockTarget & {
       op: "insertNote";
-      note: { kind: Reference["kind"]; position?: "before" | "after" };
-      text: string;
+      note: { kind: Reference["kind"]; id?: number; position?: "before" | "after" };
+      text?: string;
       ids?: string[];
     })
   | { op: "deleteNote"; note: Reference };
@@ -42,7 +42,7 @@ const properties = (insert: boolean): Record<string, JsonSchema> => ({
     properties: {
       kind: { type: "string", enum: ["footnote", "endnote"] },
       ...(insert
-        ? { position: { type: "string", enum: ["before", "after"] } }
+        ? { id: { type: "integer", description: "Reference an existing note instead of creating one. Omit text." }, position: { type: "string", enum: ["before", "after"] } }
         : { id: { type: "integer", description: "Existing noteId from the note story." } }),
     },
     additionalProperties: false,
@@ -53,7 +53,7 @@ export const definitions: Record<Op["op"], OpDefinition> = {
     label: "Insert footnote or endnote",
     fields: ["block", "find", "occurrence", "note", "text"],
     properties: properties(true),
-    help: "Give note.kind and text. Place the numbered reference after find or at paragraph end. Set note.position to before for the start instead. Newlines separate note paragraphs.",
+    help: "Give note.kind and either text for a new note or note.id to reuse an existing note without text. Place the numbered reference after find or at paragraph end. Set note.position to before for the start instead. Newlines separate note paragraphs.",
   },
   deleteNote: {
     label: "Remove footnote or endnote",
@@ -70,7 +70,7 @@ export function parse(value: Record<string, unknown>): Op {
   if (kind !== "footnote" && kind !== "endnote") throw invalid("Use footnote or endnote for note.kind.");
   const allowed = value.op === "deleteNote" ? "id" : "position";
   for (const key of Object.keys(note)) {
-    if (key !== "kind" && key !== allowed && note[key] != null) throw invalid("Unexpected note option " + key);
+    if (key !== "kind" && key !== allowed && key !== "id" && note[key] != null) throw invalid("Unexpected note option " + key);
   }
   if (value.op === "deleteNote") {
     if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0)
@@ -80,6 +80,15 @@ export function parse(value: Record<string, unknown>): Op {
   if (position != null && position !== "before" && position !== "after")
     throw invalid("Place the reference before or after the target.");
   if (value.find == null && value.occurrence != null) throw invalid("Use occurrence only with find.");
+  if (id != null) {
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0 || value.text != null || value.ids != null)
+      throw invalid("Use an existing numeric note.id without text or new paragraph ids.");
+    return {
+      op: "insertNote",
+      note: { kind, id, ...(position && { position }) },
+      ...(value.find == null ? { block: blockId(value, "block", true) } : parseQuote(value)),
+    };
+  }
   if (typeof value.text !== "string" || !value.text.trim() ||
       /[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/u.test(value.text))
     throw invalid("Supply nonempty Word text for the note.");
@@ -282,6 +291,18 @@ export function apply(model: DocModel, op: Op, options: DocxApplyOpsOptions): St
   }
   if (op.op === "insertNote") {
     const { entry, located } = quoteTarget(model, op, index);
+    if (op.note.id !== undefined) {
+      const id = op.note.id;
+      if (!notes.some(note => note.id === id) || deleted.includes(id))
+        throw new OpFailure("block_not_found", "No matching note. Read the note story again.");
+      const before = op.note.position === "before";
+      const next = changeReference(model, entry, { kind, id }, options, index, { before, offset: before ? located.start : located.end });
+      return {
+        model: { ...next, metadata: { ...next.metadata, [key]: notesInReferenceOrder(next.nodes, kind, notes) } },
+        result: { op: op.op, changed: [entry.id], created: [], removed: [] },
+      };
+    }
+    if (!op.text) throw invalid("Supply text for a new note.");
     const used = new Set([...refs.keys(), ...notes.map((note) => note.id), ...deleted]);
     let id = 1;
     for (const existing of used) {
