@@ -163,7 +163,7 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
     ...kit,
     ...bound,
     instructions: kit.instructions + (edits !== "apply" ? "" : options.trackChanges
-      ? "\nTrack Changes is on. Supported edits are recorded as Word revisions. Review actions update existing changes or comments."
+      ? "\nTrack Changes is on. Supported edits are recorded as Word revisions. Other edits apply directly and are reported as untracked. Review actions update existing changes or comments."
       : "\nDirect edits are untracked. If asked for redlines or tracked changes, ask the user to enable proposals or change tracking before editing."),
     ...(live ? {
       stream: {

@@ -17,6 +17,7 @@ import {
 import { createMinimalDocxPackage } from "@extend-ai/react-docx-ooxml-core";
 import { currentParagraphXml, provenanceOf } from "@extend-ai/react-docx-editor-ops";
 import { mapsToWasmPackage, wasmBuildDocModelFromPackageSync } from "@extend-ai/react-docx-wasm";
+import { restoreAuthoredDrawings } from "./drawing-preview";
 import { diffDocxBlocks } from "./diff";
 import { protectedKindsInParagraph, withoutAllowed } from "./protect";
 import { paragraphText } from "./text";
@@ -732,6 +733,7 @@ function allRows(node: Extract<DocNode, { type: "table" }>) {
 function restoreIds(node: DocNode, source: DocNode, id: string) {
   if (node.type !== source.type) unsupported("The edited block could not be recovered.");
   node.blockId = source.blockId ?? id;
+  if (node.type === "paragraph" && source.type === "paragraph") restoreAuthoredDrawings(node, source);
   if (node.type !== "table" || source.type !== "table") return;
   const old = allRows(source);
   const rows = allRows(node);

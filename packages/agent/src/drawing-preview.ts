@@ -3,6 +3,7 @@ import {
   type ChartData,
   type DocModel,
   type ImageRunNode,
+  type ParagraphNode,
 } from "@extend-ai/react-docx-doc-model";
 import { createMinimalDocxPackage } from "@extend-ai/react-docx-ooxml-core";
 import { withDrawingParts } from "@extend-ai/react-docx-serializer";
@@ -51,4 +52,19 @@ export function previewDrawing(runXml: string, chart?: {chartData: ChartData; ch
   const image = p?.type === "paragraph" && p.children.length === 1 && p.children[0];
   if (!image || image.type !== "image") throw invalid("The drawing could not be rendered.");
   return { ...image, ...chart, paintBounds: undefined };
+}
+
+/** Reparsed review markup lacks the in-memory assets of newly authored drawings. */
+export function restoreAuthoredDrawings(parsed: ParagraphNode, source: ParagraphNode) {
+  for (const image of source.children) {
+    if (image.type !== "image" || !image.sourceXml || !/\/drawing\/\d+$/.test(image.blockId ?? "")) continue;
+    // The importer normalizes the opening tag, including local namespace declarations.
+    const xml = image.sourceXml.replace(/^<w:drawing\b[^>]*>/, "<w:drawing>");
+    const at = parsed.children.findIndex(child => child.type === "image" && child.sourceXml === xml);
+    if (at < 0) continue;
+    parsed.children[at] = image;
+    if (parsed.sourceXml && xml !== image.sourceXml) {
+      parsed.sourceXml = parsed.sourceXml.replace(xml, () => image.sourceXml!);
+    }
+  }
 }

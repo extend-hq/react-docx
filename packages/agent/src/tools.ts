@@ -494,6 +494,11 @@ function editReport(
   }
 
   const lines: string[] = [];
+  const untracked = results.filter(result => result.untracked);
+  if (untracked.length) {
+    const edits = untracked.map(result => `edit ${result.index + 1} (${result.op})`);
+    lines.push("Word revisions were skipped for " + edits.join(", ") + ".");
+  }
   const nothing = "the document already reads that way.";
   if (!shown.length && !results.some(result => result.changed.length)) {
     lines.push(
@@ -568,6 +573,7 @@ function editReport(
     results: results.map((result) => ({
       index: result.index,
       op: result.op,
+      ...(result.untracked && { untracked: true }),
       changed: result.changed.map(toShortAfter),
       created: result.created.map(toShortAfter),
       removed: result.removed.map(toShortBefore),
@@ -960,7 +966,7 @@ export function createTurnTools(
         const { help, tracking } = definitions[name];
         const direct = tracking !== "native" && name !== "review";
         const hint = direct && mode === "apply" && session.getReviewModel
-          ? " (unavailable while tracking)" : "";
+          ? " (applied without a Word revision)" : "";
         return name + hint + " " + help;
       }),
     ].join("\n"),

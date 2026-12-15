@@ -17,13 +17,14 @@ import {
   wasmModelToDocumentXmlSync,
 } from "@extend-ai/react-docx-wasm";
 import { deletedTableCells, indexDocxBlocks, sideStories, storyBlockId, type DocxStorySource } from "./blocks";
+import { restoreAuthoredDrawings } from "./drawing-preview";
 import { updateStory } from "./stories";
 import { packageForStory, partForStory, storyModel } from "./review-stories";
 import { requiresAcceptance } from "./tracking-policy";
 import { currentParagraphXml } from "@extend-ai/react-docx-editor-ops";
 import { prepareModelForSerialization } from "@extend-ai/react-docx-serializer";
 import { applyDocxOpsWithSteps } from "./apply";
-import { revertDocxBlocks } from "./diff";
+import { revertDocxBlocks, sameValue } from "./diff";
 import {
   xmlTree,
   markBlock,
@@ -68,6 +69,14 @@ function bodyOf(xml: string, model: DocModel) {
 
 function restoreIds(parsed: DocNode, source: DocNode, writer: Writer): DocNode {
   parsed.blockId = source.blockId;
+  if (parsed.type === "paragraph" && source.type === "paragraph") {
+    // A new picture has no package relationship until export. Retaining the
+    // temporary relationship here would leave the picture without its bytes.
+    if (source.children.some(child => child.type === "image" && child.src && !child.sourceXml)) {
+      throw new Error("Cannot record a revision around an unsaved picture.");
+    }
+    restoreAuthoredDrawings(parsed, source);
+  }
   if (parsed.type === "table" && source.type === "table") {
     const deleted = deletedTableCells(parsed);
     const hidden = deletedTableCells(source);
@@ -360,6 +369,7 @@ export interface DocxAgentRevisions {
   /** Read-only rendering, including changes that require in-app approval. */
   preview?(model: DocModel): DocModel;
   workingCopy(model: DocModel, author: RevisionAuthor): DocModel;
+  preserveWorkingCopy?(before: DocModel, after: DocModel, author: RevisionAuthor): void;
   revert?(model: DocModel, base: DocModel, blocks: readonly DocxBlockId[]): DocModel | undefined;
   record(before: DocModel, after: DocModel, author: RevisionAuthor, ops?: readonly DocxOp[]): DocModel;
 }
@@ -504,6 +514,37 @@ export function createDocxAgentRevisions(
     },
     workingCopy(model, author) {
       return earlier(model, author)?.clean ?? model;
+    },
+    preserveWorkingCopy(before, after, author) {
+      const entry = earlier(before, author);
+      if (!entry || before === after || before.nodes.length !== after.nodes.length) return;
+
+      // Carry independent edits into both sides of the diff. If a change
+      // overlaps a revision, the marked document becomes the new baseline.
+      const metadataChanged = before.metadata !== after.metadata;
+      if (metadataChanged && (!sameValue(before.metadata, entry.base.metadata) ||
+          !sameValue(before.metadata, entry.clean.metadata))) return;
+      const replacements = new Map<DocNode, DocNode>();
+      if (before.nodes !== after.nodes) {
+        for (const [i, node] of before.nodes.entries()) {
+          const next = after.nodes[i]!;
+          if (node === next) continue;
+          if (node.blockId !== next.blockId) return;
+          replacements.set(node, next);
+        }
+      }
+      function update(model: DocModel) {
+        let remaining = replacements.size;
+        const nodes = remaining ? model.nodes.map(node => {
+          const next = replacements.get(node);
+          if (next) remaining--;
+          return next ?? node;
+        }) : model.nodes;
+        if (remaining === 0) return { ...model, nodes, metadata: metadataChanged ? after.metadata : model.metadata };
+      }
+      const base = update(entry.base);
+      const clean = update(entry.clean);
+      if (base && clean) history.set(after, { ...entry, base, clean });
     },
     revert(model, base, blocks) {
       const entry = history.get(model);

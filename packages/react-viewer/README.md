@@ -337,10 +337,10 @@ Each proposal turn reads and edits the pending document. `agent.getProposal()` r
 | --- | --- | --- |
 | Supported text, formatting, table properties, rich insertions and line, page or column breaks | Word revisions | Word revisions |
 | New comments | Word comments | Word comments |
-| Images, drawings, fields, controls, bookmarks, page setup, section breaks, merging or splitting cells, creating or removing notes, `setHeaderFooter` and new links outside the body | Requires acceptance | Refused when a native revision cannot be recorded |
+| Images, drawings, fields, controls, bookmarks, page setup, section breaks, merging or splitting cells, creating or removing notes, `setHeaderFooter` and new links outside the body | Requires acceptance | Applied without a Word revision |
 | `review` decisions on existing annotations | Requires acceptance | Applies the decision immediately |
 
-To track changes to wording in an existing header, footer, note or text box, target its paragraph ID. Creating the header, footer, note or text box itself needs a proposal or a direct edit with tracking off.
+To track changes to wording in an existing header, footer, note or text box, target its paragraph ID. Direct edits use best-effort tracking. When Word cannot represent an edit as a revision, the tool reports it as `untracked: true` in the corresponding result. Rejecting revisions leaves those edits in place. Use Undo to reverse the whole turn. The same validation and protected-content checks still apply.
 
 All edits start selected. Use `proposal.setSelected(index, false)` to uncheck an edit. Call `proposal.accept()` to apply the checked edits and discard the rest, or `proposal.discard()` to reject everything. An explicit `proposal.accept({ only: indices })` overrides the checkboxes. Indices are zero-based and each edit runs once in its original order.
 

@@ -188,6 +188,8 @@ export interface DocxOpResult {
   /** Position of the op in the batch. */
   index: number;
   op: DocxOpName;
+  /** Applied without a Word revision despite tracking being enabled. */
+  untracked?: boolean;
   /** Blocks whose text or style the op changed. Empty when it changed nothing. */
   changed: DocxBlockId[];
   /** Blocks the op created, in document order. */

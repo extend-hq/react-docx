@@ -27,6 +27,16 @@ async function open() {
 const setup: DocxOp = { op: "setPageSetup", block: "body/0", pageSetup: { columns: 2 } };
 const word: DocxOp = { op: "setText", block: "body/0", text: "Changed" };
 
+function insertChart(block: string): DocxOp {
+  return {
+    op: "insertDrawing", block,
+    drawing: {
+      kind: "chart",
+      chart: { chartType: "column", categories: ["A", "B"], series: [{ name: "Total", values: [3, 5] }] },
+    },
+  };
+}
+
 describe("tracking across edit families", () => {
   it.each(["line", "column", "page"] as const)("records insertions and deletions of a %s break", async breakType => {
     const doc = await open();
@@ -45,10 +55,13 @@ describe("tracking across edit families", () => {
     expect(removed).toMatch(/<w:del\b[^>]*><w:r><w:br\b[^>]*\/><\/w:r><\/w:del>/);
     expect(removed).toContain(tag);
     expect(other.apply([{ op: "insertBreak", block: "body/0", pageSetup: { breakType: "section" } }]))
-      .toMatchObject({ ok: false, error: { code: "unsupported_target" } });
+      .toMatchObject({ ok: true, results: [{ untracked: true }] });
+    const reopened = await openDocxAgentDocument(await source.getDocxBytes());
+    expect(reopened.getModel().metadata.sections).toHaveLength(2);
+    expect(extractDocumentReviewSync(reopened.getModel()).revisions).toHaveLength(1);
   });
 
-  it("keeps independent changes in skip mode when a separate revision cannot be written safely", async () => {
+  it("falls back only for the edit that cannot be marked", async () => {
     const marker = '<w:bookmarkStart w:id="20" w:name="target"/>';
     const grid = table([["A", "B"]]).replace("</w:tc>", "</w:tc>" + marker)
       .replace("</w:tr>", '<w:bookmarkEnd w:id="20"/></w:tr>');
@@ -58,29 +71,100 @@ describe("tracking across edit families", () => {
     const result = session.apply([word, {
       op: "insertParagraphs", after: "body/1/row/0/cell/0/0", paragraphs: [{ text: "Extra" }],
     }], { onRefusal: "skip" });
-    expect(result).toMatchObject({ ok: true, results: [{ index: 0 }], refused: [{ index: 1 }] });
+    expect(result).toMatchObject({ ok: true, results: [{ index: 0 }, { index: 1, untracked: true }], refused: [] });
     const xml = (await parseDocx(await doc.getDocxBytes())).parts.get("word/document.xml")!.content;
     expect(xml).toContain("Changed");
     expect(xml).toContain(marker);
-    expect(xml).not.toContain("Extra");
+    expect(xml).toContain("Extra");
+    expect(extractDocumentReviewSync(doc.getModel()).revisions.map(r => r.text)).toEqual(["Body", "Changed"]);
   });
 
-  it("refuses direct-only changes under tracking and respects batch atomicity and skip mode", async () => {
+  it("keeps mixed edits atomic while skipping only invalid operations in skip mode", async () => {
     const doc = await open();
     const session = createDocxSession(doc, { trackChanges: true });
     const original = doc.getModel();
-    expect(session.apply([word, setup])).toMatchObject({
-      ok: false, error: { index: 1, code: "unsupported_target", message: expect.stringMatching(/approval/) },
-    });
+    const invalid: DocxOp = { op: "setText", block: "missing", text: "Oops" };
+    expect(session.apply([word, setup, invalid])).toMatchObject({ ok: false, error: { index: 2 } });
     expect(doc.getModel()).toBe(original);
-    expect(session.apply([setup, word], { onRefusal: "skip" })).toMatchObject({
-      ok: true, results: [{ index: 1 }], refused: [{ index: 0, code: "unsupported_target" }],
+    expect(session.apply([setup, invalid, word], { onRefusal: "skip" })).toMatchObject({
+      ok: true, results: [{ index: 0, untracked: true }, { index: 2 }], refused: [{ index: 1 }],
     });
     expect(bodyTexts(doc.getModel())[0]).toBe("Changed");
-    expect(doc.getModel().metadata.sectionPropertiesXml).not.toContain("w:cols");
+    expect(doc.getModel().metadata.sectionPropertiesXml).toContain('w:num="2"');
     expect(extractDocumentReviewSync(doc.getModel()).revisions.length).toBe(2);
     expect(doc.undo()).toBe(true);
     expect(doc.getModel()).toBe(original);
+  });
+
+  it("preserves an unsaved image when adjacent text must fall back to a direct edit", async () => {
+    const doc = await open();
+    const session = createDocxSession(doc, { trackChanges: true });
+    const result = session.apply([
+      { op: "insertImage", block: "body/0", image: { dataBase64: "R0lGODlhAwACAPAAAAAA/wAAACH5BAAAAAAALAAAAAADAAIAAAIChF8AOw==" } },
+      { op: "replaceText", block: "body/0", find: "Body", replace: "Changed" },
+    ]);
+    expect(result).toMatchObject({ ok: true, results: [{ untracked: true }, { untracked: true }], refused: [] });
+    const saved = await parseDocx(await doc.getDocxBytes());
+    expect([...saved.binaryAssets.keys()].some(name => name.includes("/media/"))).toBe(true);
+  });
+
+  it.each([true, false])("keeps the embedded workbook through review (chart first: %s)", async first => {
+    const doc = await open();
+    const session = createDocxSession(doc, { trackChanges: true });
+    const chart = insertChart("body/0");
+    const text: DocxOp = { op: "replaceText", block: "body/0", find: "Body", replace: "Changed" };
+    const result = session.apply(first ? [chart, text] : [text, chart]);
+    expect(result).toMatchObject({ ok: true, refused: [] });
+    for (const reject of [false, true]) {
+      if (reject) expect(session.apply([{ op: "review", review: { action: "rejectAll" } }])).toMatchObject({ ok: true });
+      const saved = await parseDocx(await doc.getDocxBytes());
+      expect(saved.parts.get("word/document.xml")!.content).toContain("<c:chart");
+      expect([...saved.binaryAssets.keys()].some(name => name.endsWith(".xlsx"))).toBe(true);
+    }
+  });
+
+  it("keeps a chart editable between tracked text edits and through rejection", async () => {
+    const { pkg } = await loadDocx(p("First") + p("") + p("Last"));
+    const doc = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
+    const agent = createDocxAgent(doc, { trackChanges: { author: "Editor" } });
+    const original = doc.getModel();
+    const tableEdit = await agent.callTool("docx_edit", { ops: [
+      { op: "insertTable", before: "body/1", rows: [["A", "3"], ["B", "5"]] },
+    ] });
+    expect(tableEdit.structuredContent?.refused).toEqual([]);
+    const edit = await agent.callTool("docx_edit", { ops: [
+      word,
+      insertChart("body/1"),
+      { op: "setText", block: "body/2", text: "End" },
+    ] });
+    expect(edit.isError, edit.content[0]?.text).toBeFalsy();
+    expect(edit.structuredContent).toMatchObject({
+      results: [{ index: 0 }, { index: 1, untracked: true }, { index: 2 }], refused: [],
+    });
+    expect(edit.content[0]?.text).toContain("edit 2 (insertDrawing)");
+    const reopened = await openDocxAgentDocument(await doc.getDocxBytes());
+    const revisions = extractDocumentReviewSync(reopened.getModel()).revisions;
+    expect(revisions.filter(r => r.scope === "text").map(r => r.text)).toEqual(["First", "Changed", "A", "3", "B", "5", "Last", "End"]);
+    expect(revisions.filter(r => r.scope === "table_row")).toHaveLength(2);
+    expect(revisions.every(r => r.author === "Editor")).toBe(true);
+    const reject = createDocxSession(reopened, { trackChanges: true });
+    expect(reject.apply([{ op: "review", review: { action: "rejectAll" } }])).toMatchObject({ ok: true });
+    const saved = await parseDocx(await reopened.getDocxBytes());
+    expect(saved.parts.get("word/document.xml")!.content).toContain("<c:chart");
+    expect([...saved.binaryAssets.keys()].some(name => name.endsWith(".xlsx"))).toBe(true);
+    expect(doc.undo()).toBe(true);
+    expect(doc.getModel()).toBe(original);
+    expect(doc.redo()).toBe(true);
+    expect(extractDocumentReviewSync(doc.getModel()).revisions).toHaveLength(revisions.length);
+  });
+
+  it("keeps the author's prior edits editable after an untracked change", async () => {
+    const doc = await open();
+    const session = createDocxSession(doc, { trackChanges: true });
+    const final: DocxOp = { op: "setText", block: "body/0", text: "Final" };
+    expect(session.apply([word, setup, final])).toMatchObject({ ok: true, refused: [] });
+    expect(extractDocumentReviewSync(doc.getModel()).revisions.map(r => r.text)).toEqual(["Body", "Final"]);
+    expect(doc.getModel().metadata.sectionPropertiesXml).toContain('w:num="2"');
   });
 
   it("previews a mixed proposal and exports it only after acceptance", async () => {

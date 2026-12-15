@@ -1452,28 +1452,10 @@ export function applyDocxOps(
   return applyDocxOpsWithSteps(model, ops, options);
 }
 
-export function applyDocxOpsWithSteps(
-  model: DocModel,
-  ops: readonly unknown[],
-  options: DocxApplyOpsOptions,
-  onStep?: (op: DocxOp, before: DocModel, after: DocModel, result: Step["result"]) => void
-): DocxApplyOpsResult {
-  if (!Array.isArray(ops)) {
-    return {
-      ok: false,
-      error: { index: 0, code: "invalid_op", message: '"ops" must be a list.' },
-    };
-  }
-
-  let current = model;
+/** Keep insertion defaults and replacement checks consistent across tracking boundaries and retries. */
+export function prepareDocxBatch(model: DocModel, ops: readonly unknown[], options: DocxApplyOpsOptions) {
   const needsSpacing = ops.some(op => isRecord(op) &&
     (op.op === "insertParagraphs" || (op.op === "setParagraphStyle" && op.heading !== undefined)));
-  const batch = { spacing: needsSpacing ? bodySpacing(model) : undefined };
-  const results: DocxOpResult[] = [];
-  const touched = new Set<DocxBlockId>();
-  const rewritten = new Set<DocxBlockId>();
-  const bodyEdits: DocxBodyEdit[] = [];
-  const refused: DocxOpError[] = [];
   // A skipped deletion must not leave a second table beside the protected one.
   const hasTableInsert = ops.some(op => isRecord(op) &&
     (op.op === "insertTable" || op.op === "insertHtml" || op.op === "insertOoxml"));
@@ -1502,9 +1484,9 @@ export function applyDocxOpsWithSteps(
       replacements.set(nodes, blocked);
     }
   }
-  for (let at = 0; at < ops.length; at += 1) {
-    try {
-      const op = parseOp(ops[at]);
+  return {
+    spacing: needsSpacing ? bodySpacing(model) : undefined,
+    guard(op: DocxOp) {
       if (initial && replacements.size && (op.op === "insertTable" ||
         (op.op === "insertHtml" && /<table\b/i.test(op.rich.html)) ||
         (op.op === "insertOoxml" && /<w:tbl\b/.test(op.rich.ooxml)))) {
@@ -1519,6 +1501,36 @@ export function applyDocxOpsWithSteps(
           throw new OpFailure("protected_content", "Cannot replace a protected table. Edit the text in its existing cells.", { block });
         }
       }
+    },
+  };
+}
+
+export function applyDocxOpsWithSteps(
+  model: DocModel,
+  ops: readonly unknown[],
+  options: DocxApplyOpsOptions,
+  onStep?: (op: DocxOp, before: DocModel, after: DocModel, result: Step["result"]) => void,
+  prepared?: ReturnType<typeof prepareDocxBatch>
+): DocxApplyOpsResult {
+  if (!Array.isArray(ops)) {
+    return {
+      ok: false,
+      error: { index: 0, code: "invalid_op", message: '"ops" must be a list.' },
+    };
+  }
+
+  let current = model;
+  const { spacing, guard } = prepared ?? prepareDocxBatch(model, ops, options);
+  const batch = { spacing };
+  const results: DocxOpResult[] = [];
+  const touched = new Set<DocxBlockId>();
+  const rewritten = new Set<DocxBlockId>();
+  const bodyEdits: DocxBodyEdit[] = [];
+  const refused: DocxOpError[] = [];
+  for (let at = 0; at < ops.length; at += 1) {
+    try {
+      const op = parseOp(ops[at]);
+      guard(op);
       const step = runOp(current, op, options, batch);
       guardNoteReferences(current, step);
       onStep?.(op, current, step.model, step.result);

@@ -207,6 +207,21 @@ describe("editing tables with earlier Word revisions", () => {
     }
   });
 
+  it("keeps protected table replacement checks across untracked edits", async () => {
+    const { store, read } = await open();
+    const id = read().find(b => b.continues)!.id;
+    const agent = createDocxAgent(store, { trackChanges: true });
+    const result = await agent.callTool("docx_edit", { ops: [
+      { op: "deleteBlock", block: id },
+      { op: "setPageSetup", block: id, pageSetup: { columns: 2 } },
+      { op: "insertTable", before: id, rows: [["New"]] },
+    ] });
+    expect(result.structuredContent).toMatchObject({
+      results: [{ index: 1, untracked: true }],
+      refused: [{ index: 0, code: "protected_content" }, { index: 2, code: "protected_content" }],
+    });
+  });
+
   it("retains the font and weight of a title following a tab", async () => {
     const { pkg } = await loadDocx(
       '<w:p><w:r><w:tab/></w:r><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>Annual Report</w:t></w:r></w:p>'

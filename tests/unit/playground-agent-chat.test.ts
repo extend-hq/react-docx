@@ -73,7 +73,6 @@ describe("playground agent chat", () => {
     await chat.attachImages(names.map(name => new File([Buffer.from(png, "base64")], name)));
     expect(chat.getState().images?.map(image => image.status)).toEqual(["ready", "ready"]);
     expect(JSON.stringify(chat.getState())).not.toContain(png);
-    await chat.send("Insert", CONFIG, { ...APPLY, trackChanges: true });
     await chat.send("Insert", CONFIG, { ...APPLY, readOnly: true });
     expect(respond).not.toHaveBeenCalled();
     const input = {
@@ -85,7 +84,7 @@ describe("playground agent chat", () => {
       expect(JSON.stringify(turn)).not.toContain(png);
       expect((await call(turn, "add", "docx_edit", input)).isError).toBeFalsy();
     });
-    await chat.send("Insert the second image", CONFIG, APPLY);
+    await chat.send("Insert the second image", CONFIG, { ...APPLY, trackChanges: true });
     expect(chat.getState().images).toBeUndefined();
     expect(chat.getState().messages[0]).toMatchObject({ imageNames: names });
     expect(replies()[0].status).toBe("done");

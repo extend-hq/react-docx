@@ -79,16 +79,21 @@ describe("tracked blocks inside table cells", () => {
     expect(current?.type === "paragraph" && paragraphText(current)).toBe("Tail");
   });
 
-  it("refuses to drop interleaved range markup on structural edits", async () => {
+  it("applies structural edits untracked without dropping interleaved range markup", async () => {
     const marker = '<w:bookmarkStart w:id="20" w:name="target"/>';
     const body = table([["A", "B"]]).replace("</w:tc>", "</w:tc>" + marker)
       .replace("</w:tr>", '<w:bookmarkEnd w:id="20"/></w:tr>');
     const { store, edit, xml } = await setup(body);
     const before = store.getModel();
     const result = await edit([{ op: "insertParagraphs", after: first, paragraphs: [{ text: "New" }] }]);
-    expect(result.isError).toBe(true);
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent?.results).toMatchObject([{ untracked: true }]);
+    const saved = await xml();
+    expect(saved).toContain(marker);
+    expect(saved).toContain("New");
+    expect(saved).not.toContain("<w:ins ");
+    expect(store.undo()).toBe(true);
     expect(store.getModel()).toBe(before);
-    expect(await xml()).toContain(marker);
   });
 
   it("tracks paragraph insertion at an offset in a cell", async () => {
@@ -115,8 +120,12 @@ describe("tracked blocks inside table cells", () => {
       { op: "insertParagraphs", after: first, paragraphs: [{ text: "New" }] },
       { op: "deleteBlock", block: first },
     ]);
-    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/original block/) } });
+    expect(result).toMatchObject({ ok: true, results: [{ untracked: true }, { untracked: true }], refused: [] });
+    const saved = await xml();
+    expect(saved).toContain("New");
+    expect(saved).not.toContain("Old");
+    expect(saved).not.toMatch(/<w:(?:ins|del|cellIns|cellDel)\b/);
+    expect(store.undo()).toBe(true);
     expect(store.getModel()).toBe(before);
-    expect(await xml()).not.toContain("New");
   });
 });

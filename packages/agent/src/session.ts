@@ -1,10 +1,10 @@
 import { createDocxAgentRevisions, type DocxAgentRevisions, type DocxRevisionAuthor } from "./revisions";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
-import { applyDocxOps, applyDocxOpsWithSteps, type DocxApplyOpsOptions, type DocxApplyOpsResult } from "./apply";
+import { applyDocxOps, applyDocxOpsWithSteps, prepareDocxBatch, type DocxApplyOpsOptions, type DocxApplyOpsResult } from "./apply";
 import { findDocxBlock, indexDocxBlocks, storyOfBlock } from "./blocks";
 import { diffDocxBlocks, revertDocxBlocks } from "./diff";
-import { OpFailure } from "./op-core";
-import { requiresAcceptance } from "./tracking-policy";
+import { isRecord } from "./op-core";
+import { needsDirectEdit } from "./tracking-policy";
 import type {
   DocxDocumentStore,
   DocxStoreChange,
@@ -26,7 +26,7 @@ import type {
 
 export interface DocxSessionOptions extends DocxLossPolicy {
   /**
-   * Record direct edits as Word revisions. Defaults to false.
+   * Record supported direct edits as Word revisions and apply the rest untracked. Defaults to false.
    * With createDocxAgent, reviewer metadata also applies to pending proposals.
    * Accepting a proposal in the app finalizes it as ordinary content.
    */
@@ -65,7 +65,11 @@ function quoteTarget(
     : { block, find };
 }
 
-/** Review commands operate on the marked document. Other edits build on the author's working copy. */
+function editAnchor(op: unknown) {
+  if (isRecord(op)) return op.block ?? op.before ?? op.after;
+}
+
+/** Only edits that produce revisions use the author's working copy. */
 function applyTracked(
   model: DocModel,
   ops: DocxOp[],
@@ -77,46 +81,51 @@ function applyTracked(
   const batch: Extract<DocxApplyOpsResult, { ok: true }> = {
     ok: true, model, results: [], refused: [], touched: [], rewritten: [], bodyEdits: [],
   };
-  let retryIndividuallyUntil = 0;
+  const prepared = prepareDocxBatch(revisions.workingCopy(model, author), ops, options);
+  let retryByAnchorUntil = 0;
   for (let start = 0; start < ops.length;) {
-    const review = ops[start]?.op === "review";
+    const direct = needsDirectEdit(ops[start]!);
     let end = start + 1;
-    while (start >= retryIndividuallyUntil && end < ops.length && (ops[end]?.op === "review") === review) end++;
-    const source = review ? batch.model : revisions.workingCopy(batch.model, author);
+    if (start < retryByAnchorUntil) {
+      // Keep dependent edits together so an intermediate revision cannot block the next edit.
+      const anchor = editAnchor(ops[start]);
+      while (anchor && end < retryByAnchorUntil && editAnchor(ops[end]) === anchor) end++;
+    } else {
+      while (end < ops.length && needsDirectEdit(ops[end]!) === direct) end++;
+    }
+    const source = direct ? batch.model : revisions.workingCopy(batch.model, author);
     const applied: DocxOp[] = [];
-    const outcome = applyDocxOpsWithSteps(source, ops.slice(start, end), options, op => {
-      if (!review && requiresAcceptance([op])) {
-        throw new OpFailure("unsupported_target",
-          `${op.op} cannot be recorded as a Word revision. Propose this edit for approval or ask the user to turn off change tracking.`);
-      }
-      applied.push(op);
-    });
-    if (!outcome.ok) return { ok: false, error: { ...outcome.error, index: start + outcome.error.index } };
-    if (outcome.model !== source) {
+    const group = ops.slice(start, end);
+    let outcome = applyDocxOpsWithSteps(source, group, options, op => { applied.push(op); }, prepared);
+    let untracked = direct;
+    if (outcome.ok && outcome.model !== source && !direct) {
       try {
-        batch.model = review ? outcome.model : revisions.record(batch.model, outcome.model, author, applied);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Could not record these edits as Word revisions.";
-        if (options.onRefusal === "skip") {
-          // A failure to preserve native markup can surface only when the batch is serialized.
-          if (end > start + 1) {
-            retryIndividuallyUntil = end;
-            continue;
-          }
-          batch.refused.push({
-            index: start, code: "unsupported_target",
-            message: `${message} Try a smaller change or propose it for approval.`,
-          });
-          start = end;
+        batch.model = revisions.record(batch.model, outcome.model, author, applied);
+      } catch {
+        // Isolate the unsupported change before falling back. Reapply it to the
+        // marked document so ordinary loss checks protect earlier revisions.
+        if (end > start + 1 && start >= retryByAnchorUntil) {
+          retryByAnchorUntil = end;
           continue;
         }
-        return { ok: false, error: {
-          index: start + (outcome.results[0]?.index ?? 0), code: "unsupported_target",
-          message: `${message} No edits were applied. Try a smaller change or propose it for approval.`,
-        } };
+        if (source !== batch.model) outcome = applyDocxOpsWithSteps(batch.model, group, options, undefined, prepared);
+        untracked = true;
       }
     }
-    for (const result of outcome.results) batch.results.push({ ...result, index: start + result.index });
+    if (!outcome.ok) return { ok: false, error: { ...outcome.error, index: start + outcome.error.index } };
+    if (untracked) {
+      if (!outcome.results.some(result => result.op === "review")) {
+        revisions.preserveWorkingCopy?.(batch.model, outcome.model, author);
+      }
+      batch.model = outcome.model;
+    }
+    for (const result of outcome.results) {
+      const changed = result.changed.length || result.created.length || result.removed.length;
+      batch.results.push({
+        ...result, index: start + result.index,
+        ...(untracked && changed && result.op !== "review" && { untracked: true }),
+      });
+    }
     for (const result of outcome.refused) batch.refused.push({ ...result, index: start + result.index });
     for (const id of outcome.touched) batch.touched.push(id);
     for (const id of outcome.rewritten) batch.rewritten.push(id);

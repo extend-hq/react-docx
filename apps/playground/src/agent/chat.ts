@@ -188,15 +188,11 @@ const isEditTool = (name: string) => name === "docx_edit" || name === "docx_inse
 
 export function attachmentStatus(
   { reference, images }: Pick<AgentChatState, "reference" | "images">,
-  turn: Pick<AgentTurnOptions, "readOnly" | "proposeEdits" | "trackChanges">
+  turn: Pick<AgentTurnOptions, "readOnly">
 ): { waiting: boolean; notice?: string } {
-  let notice: string | undefined;
-  if (images?.length) {
-    if (turn.readOnly) notice = "Remove the images or enable editing to send this message.";
-    else if (turn.trackChanges && !turn.proposeEdits) {
-      notice = "To insert images, enable Propose edits or turn off Track direct edits in settings.";
-    }
-  }
+  const notice = images?.length && turn.readOnly
+    ? "Remove the images or enable editing to send this message."
+    : undefined;
   return {
     notice,
     waiting: !!notice || (!!reference && reference.status !== "ready") ||
