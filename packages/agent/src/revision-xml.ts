@@ -1,4 +1,4 @@
-import type { TableNode } from "@extend-ai/react-docx-doc-model";
+import type { DocNode, TableCellNode, TableNode } from "@extend-ai/react-docx-doc-model";
 import { diffArrays } from "diff";
 import {
   scanBalancedXml,
@@ -117,14 +117,16 @@ export function revisionWriter(
     return id;
   }
   const date = new Date(author.date ?? Date.now()).toISOString();
-  return (tag: string, contents?: string) => {
-    const attributes = ` w:id="${takeId()}" w:author="${attr(
-      author.author ?? "Assistant"
-    )}" w:date="${date}"`;
+  const write = (tag: string, contents?: string) => {
+    // A grid revision is a markup ID, without the author and date attributes.
+    let attributes = ` w:id="${takeId()}"`;
+    if (tag !== "tblGridChange")
+      attributes += ` w:author="${attr(author.author ?? "Assistant")}" w:date="${date}"`;
     return contents === undefined
       ? `<w:${tag}${attributes}/>`
       : `<w:${tag}${attributes}>${contents}</w:${tag}>`;
   };
+  return Object.assign(write, { cellBlocks: new WeakMap<TableCellNode, DocNode[]>() });
 }
 export type Writer = ReturnType<typeof revisionWriter>;
 
@@ -491,6 +493,45 @@ export function markParagraphBreak(
   );
 }
 
+interface MarkedBlock {
+  node: DocNode;
+  mark?: Mark;
+  xml: string;
+  changed: boolean;
+}
+
+export function markBlockBreaks(order: MarkedBlock[], writer: Writer) {
+  for (let start = 0; start < order.length; ) {
+    const { mark, node } = order[start]!;
+    if (!mark || node.type !== "paragraph") {
+      start++;
+      continue;
+    }
+    let end = start + 1;
+    while (
+      end < order.length &&
+      order[end]!.mark === mark &&
+      order[end]!.node.type === "paragraph"
+    )
+      end++;
+    // A break can merge two paragraphs only when there is a paragraph on its other side.
+    const endsBeforeTableOrEnd = order[end]?.node.type !== "paragraph";
+    const offset =
+      endsBeforeTableOrEnd &&
+      start > 0 &&
+      order[start - 1]!.node.type === "paragraph" &&
+      !order[start - 1]!.mark
+        ? -1
+        : 0;
+    for (let i = start; i < end; i++) {
+      const target = order[i + offset]!;
+      target.xml = markParagraphBreak(target.xml, mark, writer);
+      target.changed = true;
+    }
+    start = end;
+  }
+}
+
 export function markBlock(xml: string, mark: Mark, writer: Writer): string {
   const tree = xmlTree(xml);
   if (tree.root.tagName === "w:p") {
@@ -549,6 +590,61 @@ function markMember(xml: string, tag: "tr" | "tc", mark: Mark, writer: Writer) {
   return xml.slice(0, at) + "<" + name + ">" + change + "</" + name + ">" + xml.slice(at);
 }
 
+type XmlPatch = { start: number; end: number; xml: string };
+const structureMarks = new Set(["w:ins", "w:del", "w:cellIns", "w:cellDel", "w:cellMerge"]);
+
+/** Capture each previous property set without nesting row or cell revisions in it. */
+function tablePropertyChanges(
+  old: Tree,
+  prior: Element,
+  next: Tree,
+  current: Element,
+  writer: Writer,
+  columns?: string
+): XmlPatch[] {
+  const tags = current.tagName === "w:tbl" ? ["tblPr", "tblGrid"] :
+    current.tagName === "w:tr" ? ["trPr"] : ["tcPr"];
+  const patches: XmlPatch[] = [];
+  for (const tag of tags) {
+    const name = "w:" + tag;
+    const from = old.children(prior).find((el) => el.tagName === name);
+    const to = next.children(current).find((el) => el.tagName === name);
+    const grid = tag === "tblGrid" ? columns : undefined;
+    const before = from ? old.raw(from) : "";
+    const after = to ? next.raw(to) : "";
+    if (before === after && grid === undefined) continue;
+
+    const previous = from ? old.children(from) : [];
+    const updated = to ? next.children(to) : [];
+    const marks = (tree: Tree, children: Element[]) => children
+      .filter((el) => structureMarks.has(el.tagName)).map(tree.raw).join("");
+    if (marks(old, previous) !== marks(next, updated))
+      throw new Error("Cannot replace a pending row or cell revision while tracking a formatting change.");
+    if ([...previous, ...updated].some((el) => el.tagName === name + "Change"))
+      throw new Error("Review the existing table formatting revision before changing the same properties.");
+    const props = (tree: Tree, children: Element[]) => children
+      .filter((el) => !structureMarks.has(el.tagName)).map(tree.raw).join("");
+    const original = props(old, previous);
+    const content = grid ?? (to ? next.inner(to) : "");
+    const different = original !== (grid ?? props(next, updated));
+    if (!different && grid === undefined) continue;
+    const wrap = (xml: string) => `<${name}>${xml}</${name}>`;
+    const change = different
+      ? writer(tag + "Change", from ? inside(from, original) : wrap(""))
+      : "";
+    const preceding = tag === "tblGrid" ? "w:tblPr" : tag === "trPr" ? "w:tblPrEx" : undefined;
+    const start = to?.start ??
+      next.children(current).find((el) => el.tagName === preceding)?.end ??
+      current.openEnd;
+    patches.push({
+      start,
+      end: to?.end ?? start,
+      xml: to ? inside(to, content + change) : wrap(change),
+    });
+  }
+  return patches;
+}
+
 function trackMembers(
   old: Tree,
   next: Tree,
@@ -556,10 +652,16 @@ function trackMembers(
   oldKeys: string[],
   newKeys: string[],
   writer: Writer,
-  kept: (before: string, after: string, i: number, j: number) => string
+  kept: (before: string, after: string, i: number, j: number) => string,
+  columns?: string
 ) {
-  const children = (tree: Tree) =>
-    tree.children(tree.root).filter((el) => el.tagName === "w:" + tag);
+  const children = (tree: Tree) => {
+    const siblings = tree.children(tree.root);
+    const members = siblings.filter((el) => el.tagName === "w:" + tag);
+    if (members.length && siblings.indexOf(members.at(-1)!) - siblings.indexOf(members[0]!) + 1 !== members.length)
+      throw new Error("Cannot move markup between tracked rows or cells safely.");
+    return members;
+  };
   const a = children(old),
     b = children(next);
   if (a.length !== oldKeys.length || b.length !== newKeys.length || !a.length || !b.length)
@@ -579,7 +681,80 @@ function trackMembers(
     }
   }
   const xml = next.raw(next.root);
-  return xml.slice(0, b[0]!.start) + content + xml.slice(b[b.length - 1]!.end);
+  let prefix = xml.slice(0, b[0]!.start);
+  for (const patch of tablePropertyChanges(old, old.root, next, next.root, writer, columns).reverse()) {
+    prefix = prefix.slice(0, patch.start) + patch.xml + prefix.slice(patch.end);
+  }
+  return prefix + content + xml.slice(b[b.length - 1]!.end);
+}
+
+function sameBlocks(left: DocNode[], right: DocNode[]): boolean {
+  return left.length === right.length && left.every((node, i) => {
+    const current = right[i]!;
+    return node === current || (node.blockId === current.blockId && node.type === current.type &&
+      (node.type !== "table" || (current.type === "table" && sameGrid(node, current))));
+  });
+}
+
+function sameGrid(left: TableNode, right: TableNode): boolean {
+  return left.rows.length === right.rows.length && left.rows.every((row, r) => {
+    const current = right.rows[r]!;
+    return row === current || (row.cells.length === current.cells.length &&
+      row.cells.every((cell, c) => sameBlocks(cell.nodes, current.cells[c]!.nodes)));
+  });
+}
+
+function blockKeys(nodes: DocNode[]) {
+  const ids = nodes.map((node) => node.blockId);
+  if (!ids.length || ids.some((id) => !id) || new Set(ids).size !== ids.length)
+    throw new Error("Cannot identify each block inside this table cell safely.");
+  return ids as string[];
+}
+
+function trackCellBlocks(
+  before: string, after: string, writer: Writer, original: TableCellNode, current: TableCellNode
+) {
+  if (sameBlocks(original.nodes, current.nodes))
+    return before === after ? before : reviseCellContents(before, after, writer);
+  function read(xml: string, cell: TableCellNode) {
+    const tree = xmlTree(xml);
+    const blocks = tree.children(tree.root).filter((el) => el.tagName !== "w:tcPr");
+    if (blocks.length !== cell.nodes.length || blocks.some((el, i) =>
+      el.tagName !== (cell.nodes[i]!.type === "table" ? "w:tbl" : "w:p")))
+      throw new Error("Cannot track changes to wrapped table cell blocks safely.");
+    return { tree, blocks, ids: blockKeys(cell.nodes) };
+  }
+  const old = read(before, original), next = read(after, current);
+  const order: MarkedBlock[] = [];
+  let i = 0, j = 0;
+  for (const part of diffArrays(old.ids, next.ids)) {
+    for (let n = 0; n < part.value.length; n++) {
+      if (part.added || part.removed) {
+        const mark = part.added ? "ins" : "del";
+        const source = part.added ? next : old;
+        const index = part.added ? j++ : i++;
+        const node = (part.added ? current : original).nodes[index]!;
+        const xml = markBlock(source.tree.raw(source.blocks[index]!), mark, writer);
+        order.push({ node, xml, mark, changed: true });
+        continue;
+      }
+      const previous = original.nodes[i]!, node = current.nodes[j]!;
+      const left = old.tree.raw(old.blocks[i++]!), right = next.tree.raw(next.blocks[j++]!);
+      if (node.type !== previous.type)
+        throw new Error("Cannot change the type of a tracked table cell block.");
+      const xml = left === right ? right :
+        node.type === "table" && previous.type === "table"
+          ? reviseTable(left, right, writer, previous, node)
+          : revisedParagraph(left, right, writer);
+      order.push({ node, xml, changed: left !== right });
+    }
+  }
+  markBlockBreaks(order, writer);
+  writer.cellBlocks.set(current, order.map((item) => item.node));
+  let prefix = after.slice(0, next.blocks[0]!.start);
+  for (const patch of tablePropertyChanges(old.tree, old.tree.root, next.tree, next.tree.root, writer))
+    prefix = prefix.slice(0, patch.start) + patch.xml + prefix.slice(patch.end);
+  return prefix + order.map((item) => item.xml).join("") + after.slice(next.blocks.at(-1)!.end);
 }
 
 export function reviseTable(
@@ -589,29 +764,24 @@ export function reviseTable(
   original: TableNode,
   current: TableNode
 ): string {
-  const keys = (table: TableNode) =>
-    table.rows.map((row) => row.cells.map((c) => c.nodes[0]?.blockId ?? ""));
-  const a = keys(original),
-    b = keys(current);
-  if (JSON.stringify(a) === JSON.stringify(b)) return reviseCellContents(before, after, writer);
+  if (sameGrid(original, current)) return reviseCellContents(before, after, writer);
+  // A cell can gain or lose its first paragraph without changing its grid position.
+  const ids = (table: TableNode) => table.rows.map((row) => row.cells.map((cell) => blockKeys(cell.nodes)));
+  const left = ids(original), right = ids(current);
+  const keys = (rows: string[][][], other: Set<string>) => rows.map((row) => row.map((cell) =>
+    cell.find((id) => other.has(id)) ?? cell[0]!));
+  const a = keys(left, new Set(right.flat(2))), b = keys(right, new Set(left.flat(2)));
   const existing = new Set(a.flat()),
     remaining = new Set(b.flat());
+  // A full replacement is ambiguous with a row or column replacement in the same position.
+  if (a.length === b.length && a.some((row, r) =>
+    row.length === b[r]!.length && row.some((id, c) => !remaining.has(id) && !existing.has(b[r]![c]!))))
+    throw new Error("Keep one original block per table cell while tracking changes. Edit its text to replace it.");
   const rowKeys = (rows: string[][], other: Set<string>) =>
     rows.map((row) => row.find((id) => other.has(id)) ?? row[0]!);
   const old = xmlTree(before),
     next = xmlTree(after);
-  let result = trackMembers(
-    old,
-    next,
-    "tr",
-    rowKeys(a, remaining),
-    rowKeys(b, existing),
-    writer,
-    (left, right, i, j) =>
-      trackMembers(xmlTree(left), xmlTree(right), "tc", a[i]!, b[j]!, writer, (l, r) =>
-        reviseCellContents(l, r, writer)
-      )
-  );
+  let columns: string | undefined;
   const grid = (tree: Tree) =>
     tree.children(tree.root).find((el) => el.tagName === "w:tblGrid");
   const previous = grid(old),
@@ -621,10 +791,10 @@ export function reviseTable(
     const newCols = next.children(currentGrid).filter((c) => c.tagName === "w:gridCol");
     const priorRow = a.find((row) => row.some((id) => remaining.has(id)));
     const nextRow = b.find((row) => row.some((id) => existing.has(id)));
-    let columns = next.inner(currentGrid);
     if (
       priorRow &&
       nextRow &&
+      priorRow.some((id) => !remaining.has(id)) &&
       oldCols.length === priorRow.length &&
       newCols.length === nextRow.length
     ) {
@@ -638,12 +808,20 @@ export function reviseTable(
         }
       }
     }
-    const prior = "<w:tblGrid>" + old.inner(previous) + "</w:tblGrid>";
-    const change = columns === old.inner(previous) ? "" : writer("tblGridChange", prior);
-    const updated = inside(currentGrid, columns + change);
-    result = result.slice(0, currentGrid.start) + updated + result.slice(currentGrid.end);
   }
-  return result;
+  return trackMembers(
+    old,
+    next,
+    "tr",
+    rowKeys(a, remaining),
+    rowKeys(b, existing),
+    writer,
+    (left, right, i, j) =>
+      trackMembers(xmlTree(left), xmlTree(right), "tc", a[i]!, b[j]!, writer, (l, r, c, d) =>
+        trackCellBlocks(l, r, writer, original.rows[i]!.cells[c]!, current.rows[j]!.cells[d]!)
+      ),
+    columns
+  );
 }
 
 function reviseCellContents(
@@ -656,7 +834,7 @@ function reviseCellContents(
   function members(tree: Tree) {
     const found: Element[] = [];
     function visit(parent: Element) {
-      if (parent.tagName === "w:tc") found.push(parent);
+      if (["w:tbl", "w:tr", "w:tc"].includes(parent.tagName)) found.push(parent);
       for (const child of tree.children(parent)) {
         if (child.tagName === "w:p") found.push(child);
         else if (
@@ -674,12 +852,6 @@ function reviseCellContents(
     b = members(next);
   if (a.length !== b.length || b.some((el, i) => el.tagName !== a[i]!.tagName))
     throw new Error("Cannot track a structural change inside a table cell.");
-  function cellProperties(tree: Tree, cell: Element) {
-    const props = tree.children(cell).find(el => el.tagName === "w:tcPr");
-    const children = props ? tree.children(props) : [];
-    const shading = children.find(el => el.tagName === "w:shd");
-    return { props, children, shading: shading && tree.raw(shading) };
-  }
   let result = "", cursor = 0;
   for (const [i, el] of b.entries()) {
     const prior = a[i]!;
@@ -690,16 +862,11 @@ function reviseCellContents(
       cursor = el.end;
       continue;
     }
-    const from = cellProperties(old, prior), to = cellProperties(next, el);
-    if (from.shading === to.shading || to.children.some(c => c.tagName === "w:tcPrChange")) continue;
-    const previous = from.children
-      .filter(c => !["w:cellIns", "w:cellDel", "w:cellMerge", "w:tcPrChange"].includes(c.tagName))
-      .map(old.raw).join("");
-    const change = writer("tcPrChange", "<w:tcPr>" + previous + "</w:tcPr>");
-    const props = to.props;
-    result += after.slice(cursor, props?.start ?? el.openEnd) +
-      (props ? inside(props, next.inner(props) + change) : "<w:tcPr>" + change + "</w:tcPr>");
-    cursor = props?.end ?? el.openEnd;
+    for (const patch of tablePropertyChanges(old, prior, next, el, writer)) {
+      if (patch.start < cursor) throw new Error("Cannot safely track overlapping table properties.");
+      result += after.slice(cursor, patch.start) + patch.xml;
+      cursor = patch.end;
+    }
   }
   return result + after.slice(cursor);
 }

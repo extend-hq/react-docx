@@ -184,7 +184,8 @@ export function formatRuns(
 export function changeLayout(
   model: DocModel,
   style: ParagraphStyle,
-  patch: DocxParagraphLayout
+  patch: DocxParagraphLayout,
+  restartList = false
 ) {
   const {
     beforePt,
@@ -222,7 +223,7 @@ export function changeLayout(
   } else if (list) {
     const defs = model.metadata.numberingDefinitions ?? { abstracts: [], instances: [] };
     const ilvl = level ?? 0;
-    let instance = defs.instances.find(
+    let instance = restartList ? undefined : defs.instances.find(
       (n) =>
         n.numId > 0 &&
         !n.levelOverrides?.length &&

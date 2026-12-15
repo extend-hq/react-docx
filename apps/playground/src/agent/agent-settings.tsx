@@ -339,7 +339,7 @@ export function AgentSettingsView({
           <SwitchRow
             checked={settings.trackChanges}
             label="Track direct edits in Word"
-            hint="Save direct edits as revisions you can accept or reject in Word."
+            hint="Save supported edits as Word revisions. Use Propose edits to review other changes."
             onCheckedChange={checked => change({ trackChanges: checked })}
           />
         </section>

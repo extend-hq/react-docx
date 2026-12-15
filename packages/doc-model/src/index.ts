@@ -19,7 +19,7 @@ export { resolveImagePaintBounds, type ImagePaintRect } from "./image-paint";
 export { retainSourceDrawingXml } from "./source-paint";
 export * from "./blocks";
 export * from "./review";
-export { resolveTableGridSkipCount, tableGridColumnBound, tableRowGridSkipCount } from "./table-grid";
+export { createTableGridBorders, resolveTableGridSkipCount, tableGridColumnBound, tableRowGridSkipCount } from "./table-grid";
 export {
   projectCollapsedTableGrid,
   materializeCollapsedTableGrid,
@@ -36,8 +36,8 @@ export {
 export { cloneDocModel, cloneFormFieldSourcePreview, cloneParagraphMarkFormatting, cloneParagraphNode, cloneTableNode } from "./clone";
 export { invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
 export { deepFreezeDocModel } from "./freeze";
-export { normalizeDocModel } from "./normalize";
-export { isOpenDocumentBlockId, isOpenDocumentModel } from "./opendocument";
+export { normalizeDocModel, notesInReferenceOrder } from "./normalize";
+export { imageDataSource, isOpenDocumentBlockId, isOpenDocumentModel } from "./opendocument";
 
 export async function buildDocModel(pkg: OoxmlPackage, options?: DocxParseOptions): Promise<DocModel> {
   const wasmPackage = mapsToWasmPackage({

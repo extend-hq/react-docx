@@ -1,8 +1,10 @@
-import { createDocxAgentRevisions, type DocxRevisionAuthor } from "./revisions";
+import { createDocxAgentRevisions, type DocxAgentRevisions, type DocxRevisionAuthor } from "./revisions";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
-import { applyDocxOps, type DocxApplyOpsResult } from "./apply";
-import { findDocxBlock, indexDocxBlocks } from "./blocks";
+import { applyDocxOps, applyDocxOpsWithSteps, type DocxApplyOpsOptions, type DocxApplyOpsResult } from "./apply";
+import { findDocxBlock, indexDocxBlocks, storyOfBlock } from "./blocks";
 import { diffDocxBlocks, revertDocxBlocks } from "./diff";
+import { OpFailure } from "./op-core";
+import { requiresAcceptance } from "./tracking-policy";
 import type {
   DocxDocumentStore,
   DocxStoreChange,
@@ -63,6 +65,69 @@ function quoteTarget(
     : { block, find };
 }
 
+/** Review commands operate on the marked document. Other edits build on the author's working copy. */
+function applyTracked(
+  model: DocModel,
+  ops: DocxOp[],
+  options: DocxApplyOpsOptions,
+  revisions: DocxAgentRevisions,
+  author: DocxRevisionAuthor
+): DocxApplyOpsResult {
+  if (!Array.isArray(ops)) return applyDocxOps(model, ops, options);
+  const batch: Extract<DocxApplyOpsResult, { ok: true }> = {
+    ok: true, model, results: [], refused: [], touched: [], rewritten: [], bodyEdits: [],
+  };
+  let retryIndividuallyUntil = 0;
+  for (let start = 0; start < ops.length;) {
+    const review = ops[start]?.op === "review";
+    let end = start + 1;
+    while (start >= retryIndividuallyUntil && end < ops.length && (ops[end]?.op === "review") === review) end++;
+    const source = review ? batch.model : revisions.workingCopy(batch.model, author);
+    const applied: DocxOp[] = [];
+    const outcome = applyDocxOpsWithSteps(source, ops.slice(start, end), options, op => {
+      if (!review && requiresAcceptance([op])) {
+        throw new OpFailure("unsupported_target",
+          `${op.op} cannot be recorded as a Word revision. Propose this edit for approval or ask the user to turn off change tracking.`);
+      }
+      applied.push(op);
+    });
+    if (!outcome.ok) return { ok: false, error: { ...outcome.error, index: start + outcome.error.index } };
+    if (outcome.model !== source) {
+      try {
+        batch.model = review ? outcome.model : revisions.record(batch.model, outcome.model, author, applied);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Could not record these edits as Word revisions.";
+        if (options.onRefusal === "skip") {
+          // A failure to preserve native markup can surface only when the batch is serialized.
+          if (end > start + 1) {
+            retryIndividuallyUntil = end;
+            continue;
+          }
+          batch.refused.push({
+            index: start, code: "unsupported_target",
+            message: `${message} Try a smaller change or propose it for approval.`,
+          });
+          start = end;
+          continue;
+        }
+        return { ok: false, error: {
+          index: start + (outcome.results[0]?.index ?? 0), code: "unsupported_target",
+          message: `${message} No edits were applied. Try a smaller change or propose it for approval.`,
+        } };
+      }
+    }
+    for (const result of outcome.results) batch.results.push({ ...result, index: start + result.index });
+    for (const result of outcome.refused) batch.refused.push({ ...result, index: start + result.index });
+    for (const id of outcome.touched) batch.touched.push(id);
+    for (const id of outcome.rewritten) batch.rewritten.push(id);
+    for (const edit of outcome.bodyEdits) batch.bodyEdits.push(edit);
+    start = end;
+  }
+  batch.touched = [...new Set(batch.touched)];
+  batch.rewritten = [...new Set(batch.rewritten)];
+  return batch;
+}
+
 /**
  * The one implementation of `DocxAgentSession`. It turns edit ops into store
  * transactions and store changes into change events, and holds no document
@@ -120,7 +185,7 @@ export function createDocxSession(
 
   /** Turns a block and an optional quote into the offsets the store takes. */
   const toRange = (target: DocxBlockTarget): DocxStoreRange | undefined => {
-    const entry = findDocxBlock(indexDocxBlocks(store.getModel()), target.block);
+    const entry = findDocxBlock(indexDocxBlocks(store.getModel(), storyOfBlock(target.block)), target.block);
     if (!entry) {
       return undefined;
     }
@@ -197,6 +262,8 @@ export function createDocxSession(
   return {
     ...(options.allowLoss === undefined ? {} : { allowLoss: options.allowLoss }),
     getModel: () => workingCopy(store.getModel()),
+    ...(options.trackChanges ? { getReviewModel: () => store.getModel() } : {}),
+    ...(store.getPackage && { getPackage: () => store.getPackage!() }),
     getRevision: () => store.getRevision(),
 
     apply(ops: DocxOp[], applyOptions: DocxApplyOptions = {}): DocxApplyResult {
@@ -207,24 +274,21 @@ export function createDocxSession(
       const run: { outcome?: DocxApplyOpsResult } = {};
       store.commit(
         (model) => {
-          const clean = workingCopy(model);
-          const outcome = applyDocxOps(clean, ops, {
+          const policy = {
+            basePackage: store.getPackage?.(),
             ...(options.allowLoss === undefined
               ? {}
               : { allowLoss: options.allowLoss }),
             ...(applyOptions.onRefusal === undefined
               ? {}
               : { onRefusal: applyOptions.onRefusal }),
-          });
+          };
+          const outcome = options.trackChanges
+            ? applyTracked(model, ops, policy, revisions, author)
+            : applyDocxOps(model, ops, policy);
           run.outcome = outcome;
-          if (!outcome.ok || outcome.model === clean) {
+          if (!outcome.ok || outcome.model === model) {
             return undefined;
-          }
-          if (options.trackChanges) {
-            const applied = outcome.results.map(result => ops[result.index]!);
-            const marked = revisions.record(model, outcome.model, author, applied);
-            ownTouched.set(marked, outcome.touched);
-            return marked;
           }
           ownTouched.set(outcome.model, outcome.touched);
           return outcome.model;

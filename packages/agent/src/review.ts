@@ -67,7 +67,7 @@ export function createDocxReview(session: DocxAgentSession): DocxReview {
     if (tracked.size === 0) {
       return [];
     }
-    const now = indexDocxBlocks(model);
+    const now = indexDocxBlocks(model, "all");
     const bases = new Map<
       DocModel,
       {
@@ -83,7 +83,7 @@ export function createDocxReview(session: DocxAgentSession): DocxReview {
       if (!known) {
         const diff = diffDocxBlocks(base, model);
         known = {
-          blocks: indexDocxBlocks(base).byId,
+          blocks: indexDocxBlocks(base, "all").byId,
           changed: new Set(diff.changed),
           created: new Set(diff.created),
           removed: new Set(diff.removed),

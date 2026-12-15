@@ -15,6 +15,7 @@ import {
   type DocxOpError,
 } from "@extend-ai/react-docx/agent";
 import type { DocModel } from "@extend-ai/react-docx-doc-model";
+import { createImageAttachments, type ChatImage } from "./image-attachments";
 import {
   AgentHarnessError,
   type AgentConversation,
@@ -84,6 +85,7 @@ export interface ChatUserMessage {
   role: "user";
   text: string;
   referenceName?: string;
+  imageNames?: string[];
   /** The note on the user's selection and screen that went with the message. */
   context?: string;
 }
@@ -132,6 +134,7 @@ export interface AgentChatState {
   messages: readonly ChatMessage[];
   running: boolean;
   reference?: { name: string; status: "loading" | "ready" | "failed" };
+  images?: readonly ChatImage[];
   /** Blocks being written into the document right now, per tool call. */
   writing: readonly LiveEditWriting[];
 }
@@ -155,6 +158,8 @@ export interface AgentTurnOptions {
 export interface AgentChat {
   getState(): AgentChatState;
   attachReference(source?: { name: string; load(signal: AbortSignal): Promise<DocModel> }): Promise<void>;
+  attachImages(files: readonly File[]): Promise<void>;
+  removeImage(id: string): void;
   onStreamText(listener: (addition: DocxStreamText) => void): () => void;
   subscribe(listener: () => void): () => void;
   /** Runs one turn. Resolves when it is over, however it ended. */
@@ -180,6 +185,25 @@ export interface AgentChat {
 }
 
 const isEditTool = (name: string) => name === "docx_edit" || name === "docx_insert_at_page";
+
+export function attachmentStatus(
+  { reference, images }: Pick<AgentChatState, "reference" | "images">,
+  turn: Pick<AgentTurnOptions, "readOnly" | "proposeEdits" | "trackChanges">
+): { waiting: boolean; notice?: string } {
+  let notice: string | undefined;
+  if (images?.length) {
+    if (turn.readOnly) notice = "Remove the images or enable editing to send this message.";
+    else if (turn.trackChanges && !turn.proposeEdits) {
+      notice = "To insert images, enable Propose edits or turn off Track direct edits in settings.";
+    }
+  }
+  return {
+    notice,
+    waiting: !!notice || (!!reference && reference.status !== "ready") ||
+      !!images?.some(image => image.status !== "ready"),
+  };
+}
+
 // How often the panel is told about text that is streaming in.
 const NOTIFY_INTERVAL_MS = 40;
 
@@ -239,14 +263,18 @@ const PREVIEW_LENGTH = 80;
 
 /** A few words to name a block by in the panel. */
 function previewOf(index: DocxBlockIndex, block: DocxBlockId): string {
-  const node = findDocxBlock(index, block)?.node;
+  const entry = findDocxBlock(index, block);
+  const node = entry?.node;
   if (!node) {
     return "";
   }
-  if (node.type === "table") {
-    return "Table";
-  }
-  const text = paragraphText(node).replace(/\s+/g, " ").trim();
+  const story = entry.story?.location.story;
+  const location = story === "textBox" ? "Text box" : story && story[0].toUpperCase() + story.slice(1);
+  const text = [
+    location,
+    node.type === "table" ? "Table" : paragraphText(node).replace(/\s+/g, " ").trim() ||
+      (node.children.some(child => child.type === "image") ? "Image" : ""),
+  ].filter(Boolean).join(" · ");
   return text.length > PREVIEW_LENGTH
     ? `${text.slice(0, PREVIEW_LENGTH).trimEnd()}…`
     : text;
@@ -266,8 +294,8 @@ function mergeChanges(
     return [...existing];
   }
   const net = new Map(existing.map((entry) => [entry.block, entry]));
-  const nowIndex = indexDocxBlocks(now);
-  const beforeIndex = before ? indexDocxBlocks(before) : undefined;
+  const nowIndex = indexDocxBlocks(now, "all");
+  const beforeIndex = before ? indexDocxBlocks(before, "all") : undefined;
   for (const { block, change } of added) {
     const earlier = net.get(block);
     if (earlier?.change === "created") {
@@ -342,9 +370,11 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       clearTimeout(notifyTimer);
       notifyTimer = undefined;
     }
+    const images = attachments.items;
     state = {
       messages,
       ...(reference && { reference }),
+      ...(images.length && { images }),
       running: running !== undefined,
       writing: running?.getWriting() ?? [],
     };
@@ -352,6 +382,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       listener();
     }
   };
+  const attachments = createImageAttachments(publish);
 
   /** Tells the panel soon, so that a stream of small pieces is one update. */
   const publishSoon = (): void => {
@@ -598,8 +629,9 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     bases.clear();
     clearProposals();
     clearReference();
+    attachments.clear();
     if (messages.length === 0) {
-      if (state.reference) publish();
+      if (state.reference || state.images) publish();
       return;
     }
     messages = [
@@ -630,6 +662,8 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
   return {
     getState: () => state,
+    attachImages: attachments.add,
+    removeImage: attachments.remove,
     async attachReference(source) {
       clearReference();
       if (!source) {
@@ -665,9 +699,10 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
 
     async send(prompt, config, turn) {
       const text = prompt.trim();
-      if (!text || running || (reference && !referenceModel)) {
+      if (!text || running || attachmentStatus(state, turn).waiting) {
         return;
       }
+      const images = attachments.items;
       const turnId = newId("turn");
       const messageId = newId("assistant");
       const mine = generation;
@@ -678,6 +713,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
       const kit = createDocxAgent(store, {
         turnId,
         reference: referenceModel,
+        imageAssets: images.length ? attachments.assets : undefined,
         readOnly: turn.readOnly,
         streaming: turn.streamEdits,
         trackChanges: turn.trackChanges,
@@ -687,11 +723,15 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         onStreamText: addition => { for (const listener of streamListeners) listener(addition); },
       });
       clearReference();
+      attachments.clear();
       const live = kit.stream;
       // What the user is looking at goes in front of what they typed, in a
       // tag of its own so that the model can tell the two apart.
       const note = kit.getContext();
-      const contextText = [...decisions, note].filter(Boolean).join("\n");
+      const assets = images.length
+        ? `The attached images in order are ${images.map(image => image.id).join(", ")}. Use image.assetId to insert or replace an image. You cannot see its contents.`
+        : undefined;
+      const contextText = [...decisions, note, assets].filter(Boolean).join("\n");
       decisions = [];
       const context = contextText ? `<document_context>\n${contextText}\n</document_context>` : undefined;
       const stopFollowing = live?.subscribe(publishSoon);
@@ -725,6 +765,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
           role: "user",
           text,
           ...(referenceName && { referenceName }),
+          ...(images.length && { imageNames: images.map(image => image.name) }),
           ...(note === undefined ? {} : { context: note }),
         },
         {
@@ -826,6 +867,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     reset() {
       generation += 1;
       clearReference();
+      attachments.clear();
       running?.controller.abort();
       running = undefined;
       conversation?.value.reset();
@@ -856,7 +898,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
         message.changes.map((entry) => entry.block),
         { origin: "user", label: "Undo assistant edit" }
       );
-      replace(messageId, (current) => ({ ...current, reverted: true }));
+      if (changed) replace(messageId, (current) => ({ ...current, reverted: true }));
       publish();
       return changed;
     },
@@ -873,6 +915,7 @@ export function createAgentChat(options: AgentChatOptions): AgentChat {
     dispose() {
       generation += 1;
       clearReference();
+      attachments.clear();
       running?.controller.abort();
       running = undefined;
       clearProposals();

@@ -1,4 +1,4 @@
-import { scanBalancedXml, type DocModel } from "@extend-ai/react-docx-doc-model";
+import { scanBalancedXml, xmlAttribute, type DocModel } from "@extend-ai/react-docx-doc-model";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 
 const marker =
@@ -30,10 +30,13 @@ export function bodyRanges(model: DocModel, base?: OoxmlPackage) {
     if (id) positions.set(Number(id[1]), index);
   });
   const markers: { position: number; xml: string }[] = [];
+  const deleted = new Set(model.metadata.commentEdits?.deletedIds);
   let index = 0;
   for (const child of children) {
     if (block(child)) index++;
     if (!marker.test(child.tagName)) continue;
+    if (child.tagName.startsWith("w:commentRange") &&
+        deleted.has(Number(xmlAttribute(child.openTag, "w:id")))) continue;
     const before = positions.get(index - 1);
     const after = positions.get(index);
     const position =

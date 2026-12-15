@@ -2,6 +2,7 @@ import { wasmReviewReady } from "@extend-ai/react-docx-wasm";
 import type {
   DocModel,
   DocNode,
+  DocumentNoteDefinition,
   ImageRunNode,
   ParagraphChildNode,
   ParagraphNode,
@@ -183,12 +184,42 @@ function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
   return normalized;
 }
 
+/** Native numbering follows the first reference to each note, regardless of its identifier. */
+export function notesInReferenceOrder(
+  nodes: readonly DocNode[],
+  kind: "footnote" | "endnote",
+  notes: DocumentNoteDefinition[]
+): DocumentNoteDefinition[] {
+  if (notes.length < 2) return notes;
+  const order = new Map<number, number>();
+  function visit(node: DocNode) {
+    if (node.type === "table") {
+      for (const row of node.rows) for (const cell of row.cells) cell.nodes.forEach(visit);
+      return;
+    }
+    for (const child of node.children) {
+      if (child.type !== "text" || child.noteReference?.kind !== kind) continue;
+      const { id } = child.noteReference;
+      if (!order.has(id)) order.set(id, order.size);
+    }
+  }
+  nodes.forEach(visit);
+  return [...notes].sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
+}
+
 export function normalizeDocModel(model: DocModel): DocModel {
   const context: NormalizeContext = {
     invalidated: new Set<object>(),
     fillImageSources: isOpenDocumentModel(model),
   };
   const normalize = (node: DocNode): DocNode => normalizeDocNode(node, context);
+  const notes = (kind: "footnote" | "endnote") => {
+    const definitions = model.metadata[`${kind}s`];
+    return definitions && notesInReferenceOrder(model.nodes, kind, definitions).map((note) => ({
+      ...note,
+      nodes: note.nodes?.map(normalize)
+    }));
+  };
   return {
     ...model,
     nodes: model.nodes.map(normalize),
@@ -213,18 +244,12 @@ export function normalizeDocModel(model: DocModel): DocModel {
           nodes: footer.nodes.map(normalize)
         }))
       })),
-      footnotes: model.metadata.footnotes?.map((note) => ({
-        ...note,
-        nodes: note.nodes?.map(normalize)
-      })),
+      footnotes: notes("footnote"),
       comments: model.metadata.comments?.map((comment) => ({
         ...comment,
         nodes: comment.nodes?.map(normalize)
       })),
-      endnotes: model.metadata.endnotes?.map((note) => ({
-        ...note,
-        nodes: note.nodes?.map(normalize)
-      }))
+      endnotes: notes("endnote")
     }
   };
 }

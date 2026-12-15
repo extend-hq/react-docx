@@ -1,9 +1,21 @@
 import { proposalSelection, type ProposalAcceptOptions, type ProposalSnapshot } from "@extend-ai/agent-core";
 import { formattingSummary, layoutSummary } from "./format";
-import { findDocxBlock, indexDocxBlocks } from "./blocks";
+import {
+  findDocxBlock, indexDocxBlocks, storyOfBlock,
+  type DocxBlockEntry, type DocxBlockIndex, type DocxStoryLocation,
+} from "./blocks";
+import { extraDefinitions, isExtraOp, type ExtraOp } from "./extra-ops";
+import { describeFields } from "./field-ops";
+import { describeLayout, getSections } from "./layout-ops";
+import { sameValue } from "./diff";
+import { tableAxis, type Op as TableOp } from "./table-ops";
+import { tablePhysicalGridColumnCount } from "@extend-ai/react-docx-editor-ops";
+import { describeReview } from "./review-ops";
+import { requiresAcceptance } from "./tracking-policy";
+import type { Step } from "./op-core";
 import { locateQuote, paragraphText } from "./text";
 import { cellBackground, shadingCells } from "./table-shading";
-import type { DocModel } from "@extend-ai/react-docx-doc-model";
+import type { DocModel, DocNode, ImageRunNode, TableNode } from "@extend-ai/react-docx-doc-model";
 import {
   applyDocxOpsWithSteps,
   pinDocxOps,
@@ -37,8 +49,14 @@ export interface DocxProposalAcceptOptions extends DocxApplyOptions, ProposalAcc
   matchReview?: boolean;
 }
 
+type ReviewImage<T> = T extends { dataBase64: string } ? Omit<T, "dataBase64"> : T;
+type ReviewOperation<T> = T extends { image: infer I }
+  ? Omit<T, "image"> & { image: ReviewImage<I> }
+  : T;
+
 export interface DocxProposalEdit {
-  operation: DocxOp;
+  /** Image bytes are omitted from display data. Replay the proposal's ops instead. */
+  operation: ReviewOperation<DocxOp>;
   label: string;
   /** Text or location the edit applies to, shown without deletion styling. */
   context?: string;
@@ -48,15 +66,313 @@ export interface DocxProposalEdit {
 
 export interface DocxProposalSnapshot extends ProposalSnapshot<DocxProposalEdit> {}
 
-// Different sets of cells can have the same display summary and mixed colors.
-const shadingReview = new WeakMap<DocxProposalEdit, string>();
+// Some different targets have the same visible review summary.
+const reviewTargets = new WeakMap<DocxProposalEdit, unknown>();
+
+function remember(edit: DocxProposalEdit, target: unknown) {
+  reviewTargets.set(edit, target);
+  return edit;
+}
 
 export function matchesReview(edit: DocxProposalEdit, reviewed: DocxProposalEdit) {
   return edit.before === reviewed.before && edit.context === reviewed.context &&
-    shadingReview.get(edit) === shadingReview.get(reviewed);
+    edit.after === reviewed.after &&
+    sameValue(reviewTargets.get(edit), reviewTargets.get(reviewed));
 }
 
-export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
+function summary(...pieces: Array<string | undefined | false>) {
+  return pieces.filter(Boolean).join(" · ") || undefined;
+}
+
+function properties(values: object): string {
+  function render(value: unknown): string {
+    if (typeof value === "boolean") return value ? "on" : "off";
+    if (Array.isArray(value)) return value.map(render).join(", ");
+    if (value && typeof value === "object") return "(" + properties(value) + ")";
+    return String(value);
+  }
+  return Object.entries(values)
+    .filter(([, v]) => v !== undefined)
+    .map(([key, value]) => key.replace(/[A-Z]/g, c => " " + c.toLowerCase()) + " " + render(value))
+    .join(" · ");
+}
+
+function locationText({ story, variant, section, sections, noteId }: DocxStoryLocation) {
+  const name = { header: "Header", footer: "Footer", footnote: "Footnote", endnote: "Endnote", textBox: "Text box" }[story];
+  return summary(
+    noteId !== undefined ? name + " " + noteId : name,
+    variant === "first" ? "First page" : variant === "even" ? "Even pages" : variant && "Default",
+    sections ? "Sections " + sections.join(", ") : section !== undefined && "Section " + section
+  );
+}
+
+function visibleText(node: DocNode): string {
+  if (node.type === "table") {
+    return node.rows.map(row => row.cells.map(cell =>
+      cell.nodes.map(visibleText).join("\n")
+    ).join(" | ")).join("\n");
+  }
+  return node.children.map(child => {
+    if (child.type === "image") return child.alt || child.textBoxText || "[Picture]";
+    if (child.type === "text") return child.text || (child.fieldInstruction ? "{" + child.fieldInstruction + "}" : "");
+    return paragraphText({ type: "paragraph", children: [child] });
+  }).join("");
+}
+
+function sectionAt(model: DocModel, bodyIndex: number) {
+  const sections = getSections(model);
+  let at = 0;
+  while (sections[at + 1]?.startNodeIndex <= bodyIndex) at++;
+  return at;
+}
+
+function headerEdit(
+  op: Extract<ExtraOp, { op: "setHeaderFooter" }>,
+  model: DocModel, after: DocModel, bodyIndex: number
+): DocxProposalEdit {
+  const { type, action = "set", variant = "default", ...settings } = op.headerFooter;
+  const at = sectionAt(model, bodyIndex);
+  const state = (doc: DocModel) => {
+    const sections = getSections(doc);
+    const key = type === "header" ? "headerSections" : "footerSections";
+    let part;
+    for (let i = at; i >= 0 && !part; i--) {
+      part = sections[i]![key].find(item => (item.referenceType ?? "default") === variant);
+    }
+    const xml = sections[at]!.sectionPropertiesXml;
+    const options = {
+      differentFirstPage: settings.differentFirstPage !== undefined || variant === "first"
+        ? !!xml?.match(/<w:titlePg\b(?![^>]*w:val=["'](?:false|0|off)["'])/) : undefined,
+      evenAndOddHeaders: settings.evenAndOddHeaders !== undefined || variant === "even"
+        ? !!doc.metadata.compatibility?.evenAndOddHeaders : undefined,
+    };
+    const text = action !== "configure" && part?.nodes.map(visibleText).join("\n");
+    return { part: action === "configure" ? undefined : part, options, description: summary(text, properties(options)) };
+  };
+  const before = state(model);
+  const next = state(after);
+  const verb = { set: "Set", append: "Append to", remove: "Remove", link: "Link", unlink: "Unlink", configure: "Configure" };
+  return remember({
+    operation: op,
+    label: verb[action] + " " + type,
+    context: locationText({ story: type, section: at + 1, variant }),
+    before: before.description,
+    after: summary(next.description, settings.align && "Align " + settings.align),
+  }, before);
+}
+
+function imageText(image: ImageRunNode | undefined) {
+  if (!image) return undefined;
+  const { alt, widthPx, heightPx, floating, textBoxText, contentType } = image;
+  const crop = image.crop ?? image.presentation?.sourceRectangle;
+  return summary(alt, textBoxText, contentType, widthPx && heightPx ? widthPx + " × " + heightPx + " px" : undefined,
+    crop && properties(crop), floating && properties(floating));
+}
+
+function imageDetails<T extends { dataBase64: string }>(source: T) {
+  const { dataBase64: _bytes, ...rest } = source;
+  return rest;
+}
+
+function selectedProperties(settings: object | undefined, keys: Set<string>) {
+  return Object.fromEntries(Object.entries(settings ?? {}).filter(([key]) => keys.has(key)));
+}
+
+function tableEdit(op: TableOp, table: TableNode): DocxProposalEdit {
+  const scope = "range" in op && op.range !== "all" ? op.range.toUpperCase() : "Whole table";
+  const frame = table.rows.length + " × " + table.rows[0]?.cells.length + " table";
+  const label = extraDefinitions[op.op].label;
+  const settings = "table" in op && op.table;
+  const edit = {
+    operation: op, label, context: summary(scope, frame),
+    after: settings ? properties(settings) : undefined,
+  };
+  if (op.op === "mergeTableCells" || op.op === "splitTableCell") {
+    const cells = shadingCells(table, op.range, message => new Error(message));
+    const before = cells.map(({ cell }) => cell.nodes.map(visibleText).join("\n")).join(" | ");
+    return remember({ ...edit, before }, cells);
+  }
+  const keys = new Set(Object.keys(op.table));
+  const values: object[] = [];
+  const ids: Array<string | undefined> = [];
+  if (op.op === "formatTable") {
+    values.push(selectedProperties(table.style, keys));
+  } else if (op.op === "formatTableRows") {
+    const [first, end] = tableAxis(op.range, "r", table.rows.length);
+    for (const row of table.rows.slice(first, end)) {
+      ids.push(row.cells[0]?.nodes[0]?.blockId);
+      values.push(selectedProperties(row.style, keys));
+    }
+  } else if (op.op === "formatTableColumns") {
+    const [first, end] = tableAxis(op.range, "c", tablePhysicalGridColumnCount(table));
+    const widths = table.style?.columnWidthsTwips ?? table.rows[0]!.cells.map(cell => cell.style?.widthTwips);
+    values.push({ columnWidthsTwips: widths.slice(first, end) });
+    for (const row of table.rows) {
+      let position = 0;
+      for (const cell of row.cells) {
+        const next = position + (cell.style?.gridSpan ?? 1);
+        if (position < end && next > first) ids.push(cell.nodes[0]?.blockId);
+        position = next;
+      }
+    }
+  } else {
+    for (const { cell } of shadingCells(table, op.range, message => new Error(message))) {
+      ids.push(cell.nodes[0]?.blockId);
+      values.push(selectedProperties(cell.style, keys));
+    }
+  }
+  const before = values.every(value => sameValue(value, values[0]))
+    ? properties(values[0]!) || "Default" : "Mixed";
+  return remember({ ...edit, before }, [ids, values]);
+}
+
+function describeExtra(
+  op: ExtraOp, model: DocModel, after: DocModel, result: Step["result"],
+  target?: DocxBlockEntry, scoped?: DocxBlockIndex
+): DocxProposalEdit {
+  const label = extraDefinitions[op.op].label;
+  const node = target?.node;
+  const paragraph = node?.type === "paragraph" ? node : undefined;
+  const text = paragraph && paragraphText(paragraph);
+  const context = ("find" in op && op.find) || text || undefined;
+  const current = () => target && (!target.story && !target.depth
+    ? after.nodes[target.bodyIndex]
+    : findDocxBlock(indexDocxBlocks(after, target.story?.location.story), target.id)?.node);
+  if (op.op === "review") {
+    const { fingerprint, ...details } = describeReview(model, op);
+    return remember({ operation: op, ...details }, fingerprint);
+  }
+  if (op.op === "setHeaderFooter") return headerEdit(op, model, after, target?.bodyIndex ?? 0);
+  if (op.op === "applyParagraphStyle") {
+    const style = selectedProperties(paragraph?.style, new Set(Object.keys(op.paragraph)));
+    const definition = op.paragraph.styleId
+      ? model.metadata.paragraphStyles.find(s => s.id === op.paragraph.styleId)
+      : undefined;
+    return remember({
+      operation: op, label, context, before: properties(style) || "Default",
+      after: properties(op.paragraph),
+    }, [style, definition]);
+  }
+  if ("rich" in op) {
+    const blocks = indexDocxBlocks(after, target?.story?.location.story).byId;
+    const inserted = result.created.map(id => blocks.get(id)).flatMap(entry =>
+      entry?.depth === (target?.depth ?? 0) ? [visibleText(entry.node)] : []
+    );
+    return { operation: op, label, after: inserted.join("\n\n") };
+  }
+  if (op.op === "insertNote") {
+    return { operation: op, label: "Insert " + op.note.kind, context, after: op.text };
+  }
+  if (op.op === "deleteNote") {
+    const kind = op.note.kind;
+    const note = model.metadata[kind === "footnote" ? "footnotes" : "endnotes"]?.find(n => n.id === op.note.id);
+    return remember({
+      operation: op, label: "Remove " + kind + " " + op.note.id,
+      before: note?.nodes?.map(visibleText).join("\n") ?? note?.text,
+    }, [note, result.changed]);
+  }
+  if ("pageSetup" in op) {
+    if (op.op !== "setPageSetup" && op.pageSetup.breakType !== "section") {
+      const kind = op.pageSetup.breakType;
+      return remember({
+        operation: op, label: label.replace("break", kind + " break"), context,
+        ...(op.op === "insertBreak" ? { after: properties(op.pageSetup) } : { before: properties(op.pageSetup) }),
+      }, paragraph);
+    }
+    const at = sectionAt(model, target?.bodyIndex ?? 0);
+    const sections = getSections(model);
+    const all = op.op === "setPageSetup" && op.pageSetup.allSections;
+    const selected = all ? sections : sections.slice(at, at + (op.op === "removeBreak" ? 2 : 1));
+    if (op.op === "setPageSetup") {
+      const keys = new Set(Object.keys(op.pageSetup));
+      if (keys.has("paperSize") || keys.has("orientation") || keys.has("widthPt") || keys.has("heightPt"))
+        keys.add("widthPt").add("heightPt").add("orientation");
+      if (keys.has("pageNumberStart") || keys.has("continuePageNumbering"))
+        keys.add("pageNumberStart").add("continuePageNumbering");
+      if (keys.has("columns") || keys.has("columnGapPt") || keys.has("columnWidthsPt"))
+        keys.add("customColumns").add("columnWidthsPt").add("columns");
+      const previous = selected.map(section => selectedProperties(describeLayout(section), keys));
+      const before = previous.every(value => sameValue(value, previous[0]))
+        ? properties(previous[0]!) : "Mixed";
+      const { allSections: _all, ...settings } = op.pageSetup;
+      return remember({
+        operation: op, label, context: all ? "All sections" : "Section " + (at + 1),
+        before, after: properties(settings),
+      }, previous);
+    }
+    return remember({
+      operation: op, label, context: summary("Section " + (at + 1), text),
+      ...(op.op === "removeBreak" ? { before: "Section break" } : { after: properties(op.pageSetup) }),
+    }, selected.map(section => section.sectionPropertiesXml));
+  }
+  if ("image" in op || "drawing" in op) {
+    const settings = "image" in op ? op.image : op.drawing;
+    const index = "index" in settings ? settings.index : undefined;
+    const images = paragraph?.children.filter(child => child.type === "image") ?? [];
+    const old = index === undefined ? undefined : images[index - 1];
+    const { blockId: _id, ...prior } = old ?? {};
+    if (op.op === "moveImage") {
+      const to = scoped && findDocxBlock(scoped, op.next);
+      const destination = op.find ?? (to?.node.type === "paragraph" && paragraphText(to.node));
+      return remember({
+        operation: op, label, context: summary(text, "#" + index),
+        before: imageText(old), after: summary(destination, properties(op.image)),
+      }, [prior, to?.id]);
+    }
+    const operation = op.op === "insertImage" && "dataBase64" in op.image
+      ? { ...op, image: imageDetails(op.image) }
+      : op.op === "replaceImage" && "dataBase64" in op.image
+        ? { ...op, image: imageDetails(op.image) }
+        : op;
+    const config = "image" in operation ? operation.image : operation.drawing;
+    let next = op.op === "deleteImage" || op.op === "deleteDrawing" ? undefined : properties(config);
+    if (op.op === "insertImage" || op.op === "replaceImage") {
+      const changed = current();
+      const pictures = changed?.type === "paragraph" ? changed.children.filter(child => child.type === "image") : [];
+      const earlier = new Set(images.map(child => child.blockId));
+      const picture = index === undefined
+        ? pictures.find(child => !earlier.has(child.blockId))
+        : pictures[index - 1];
+      next = imageText(picture) || next || "Picture";
+    }
+    return remember({
+      operation, label, context: summary(context, index !== undefined && "#" + index),
+      before: imageText(old), after: next,
+    }, prior);
+  }
+  if ("field" in op) {
+    const fields = (p?: DocNode) => p?.type === "paragraph" ? describeFields(p) : [];
+    const items = fields(paragraph);
+    const next = fields(current());
+    const fieldText = (values: typeof items) => values.map(({ index, kind, code, name, control, result }) =>
+      summary("#" + index, code ?? name ?? kind, control && properties(control), result)
+    ).join("\n") || undefined;
+    return remember({
+      operation: op, label, context, before: fieldText(items),
+      after: fieldText(next) ?? ("keepText" in op.field && op.field.keepText ? text : undefined),
+    }, items);
+  }
+  if (node?.type !== "table") throw new Error("Missing table for review.");
+  return tableEdit(op, node);
+}
+
+export function describeEdit(
+  op: DocxOp, model: DocModel, after: DocModel, result: Step["result"]
+): DocxProposalEdit {
+  const ref = "block" in op ? op.block : "before" in op || "after" in op ? op.before ?? op.after : undefined;
+  const story = ref ? storyOfBlock(ref) : undefined;
+  const index = ref && (story || isExtraOp(op)) ? indexDocxBlocks(model, story) : undefined;
+  const target = ref && index ? findDocxBlock(index, ref) : undefined;
+  const edit = isExtraOp(op)
+    ? describeExtra(op, model, after, result, target, index)
+    : describeStandard(op, model, index);
+  if (target?.story) edit.context = summary(locationText(target.story.location), edit.context);
+  return edit;
+}
+
+function describeStandard(
+  op: Exclude<DocxOp, ExtraOp>, model: DocModel, scoped?: DocxBlockIndex
+): DocxProposalEdit {
   if (op.op === "insertAtOffset") {
     return {
       operation: op,
@@ -88,7 +404,7 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
       after: op.rows.map((row) => row.join(" | ")).join("\n"),
     };
   }
-  const index = indexDocxBlocks(model);
+  const index = scoped ?? indexDocxBlocks(model);
   const target = findDocxBlock(index, op.block);
   const node = target?.node;
   const text = node?.type === "paragraph" ? paragraphText(node) : undefined;
@@ -111,16 +427,6 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
       after: [text, second].join(op.text ?? ""),
     };
   }
-  const properties = (values: object) =>
-    Object.entries(values)
-      .filter(([, v]) => v !== undefined)
-      .map(
-        ([name, value]) =>
-          name.replace(/[A-Z]/g, (c) => " " + c.toLowerCase()) +
-          " " +
-          (typeof value === "boolean" ? (value ? "on" : "off") : value)
-      )
-      .join(" · ");
   if (op.op === "addComment")
     return { operation: op, label: "Add comment", context: op.find ?? text, after: op.text };
   if (op.op === "formatText") {
@@ -156,10 +462,9 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
       before: new Set(fills).size === 1 ? fills[0] : "Mixed",
       after: op.backgroundColor,
     };
-    shadingReview.set(edit, JSON.stringify(cells.map(({ cell, row, column }, i) =>
+    return remember(edit, cells.map(({ cell, row, column }, i) =>
       [row, column, cell.nodes[0]?.blockId, fills[i]]
-    )));
-    return edit;
+    ));
   }
   if (op.op === "editTable") {
     const label = {
@@ -189,19 +494,11 @@ export function describeEdit(op: DocxOp, model: DocModel): DocxProposalEdit {
     };
   }
   if (op.op === "deleteBlock") {
-    if (node?.type === "table") {
-      const contents = index.entries.flatMap((entry) =>
-        entry.bodyIndex === target?.bodyIndex && entry.node.type === "paragraph"
-          ? [paragraphText(entry.node)]
-          : []
-      );
-      return {
-        operation: op,
-        label: "Delete table",
-        before: contents.join("\n"),
-      };
-    }
-    return { operation: op, label: "Delete paragraph", before: text };
+    return remember({
+      operation: op,
+      label: node?.type === "table" ? "Delete table" : "Delete paragraph",
+      before: node && visibleText(node),
+    }, node);
   }
   if (op.op === "setText") {
     return {
@@ -252,6 +549,8 @@ export interface DocxProposal {
   subscribe(listener: () => void): () => void;
   /** Every edit proposed so far, in a form that can be stored and replayed. */
   readonly ops: readonly DocxOp[];
+  /** True when export must omit this proposal until the user accepts it. */
+  readonly requiresAcceptance?: boolean;
   /** The document as it would be with the edits applied. */
   readonly preview: DocModel;
   /** Blocks the edits change, create or remove. */
@@ -289,8 +588,10 @@ function closed(): DocxOpError {
  * about what an edit may drop, so what it shows is what accepting would do.
  */
 export function createDocxProposal(session: DocxAgentSession): DocxProposal {
-  const options: DocxApplyOpsOptions =
-    session.allowLoss === undefined ? {} : { allowLoss: session.allowLoss };
+  const options: DocxApplyOpsOptions = {
+    allowLoss: session.allowLoss,
+    get basePackage() { return session.getPackage?.(); },
+  };
   let status: DocxProposal["status"] = "open";
   let ops: DocxOp[] = [];
   let baseRevision = session.getRevision();
@@ -326,8 +627,8 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
   const rebase = (updateReview = false): DocxProposalResult => {
     const live = session.getModel();
     const edits: DocxProposalEdit[] = [];
-    const outcome = applyDocxOpsWithSteps(live, ops, options, (op, before) =>
-      edits.push(describeEdit(op, before))
+    const outcome = applyDocxOpsWithSteps(live, ops, options, (...step) =>
+      edits.push(describeEdit(...step))
     );
     if (!outcome.ok) {
       return {
@@ -391,6 +692,9 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
     get ops() {
       return ops;
     },
+    get requiresAcceptance() {
+      return status === "open" && requiresAcceptance(ops);
+    },
     get preview() {
       return preview;
     },
@@ -421,7 +725,7 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
             ? {}
             : { onRefusal: addOptions.onRefusal }),
         },
-        (op, before) => edits.push(describeEdit(op, before))
+        (...step) => edits.push(describeEdit(...step))
       );
       if (!outcome.ok) {
         return { ok: false, error: outcome.error };
@@ -473,7 +777,7 @@ export function createDocxProposal(session: DocxAgentSession): DocxProposal {
           session.getModel(),
           kept,
           options,
-          (op, before) => actual.push(describeEdit(op, before))
+          (...step) => actual.push(describeEdit(...step))
         );
         const revision = session.getRevision();
         if (!checked.ok) return { ok: false, revision, error: checked.error };

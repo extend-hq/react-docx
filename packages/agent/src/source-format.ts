@@ -17,11 +17,13 @@ import type { DocxOp } from "./types";
 
 type Value = string | number | boolean | undefined;
 type Attributes = Record<string, Value>;
-type Changes = Record<string, Attributes | null>;
+export type PropertyChanges = Record<string, Attributes | null | ((child?: Element) => string)>;
+type Changes = PropertyChanges;
 const order = {
   rPr: "rStyle rFonts b bCs i iCs caps smallCaps strike dstrike outline shadow emboss imprint noProof snapToGrid vanish webHidden color spacing w kern position sz szCs highlight u effect bdr shd fitText vertAlign rtl cs em lang eastAsianLayout specVanish oMath rPrChange",
   pPr: "pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr suppressLineNumbers pBdr shd tabs suppressAutoHyphens kinsoku wordWrap overflowPunct topLinePunct autoSpaceDE autoSpaceDN bidi adjustRightInd snapToGrid spacing ind contextualSpacing mirrorIndents suppressOverlap jc textDirection textAlignment textboxTightWrap outlineLvl divId cnfStyle rPr sectPr pPrChange",
   numPr: "ilvl numId numberingChange ins",
+  pBdr: "top left bottom right between bar",
 };
 const propertyOrder = Object.fromEntries(
   Object.entries(order).map(([key, names]) => [key, names.split(" ").map((name) => "w:" + name)])
@@ -43,7 +45,7 @@ function attributes(tag: string, changes: Attributes) {
 }
 
 /** Edit direct properties only. Old properties within a revision are immutable. */
-function properties(
+export function properties(
   tree: Tree,
   parent: Element | undefined,
   kind: keyof typeof order,
@@ -64,6 +66,7 @@ function properties(
         : undefined;
     if (edits === null) return "";
     if (edits === undefined) return child ? tree.raw(child) : "";
+    if (typeof edits === "function") return edits(child);
     if (tag === "w:numPr" && numbering)
       return properties(tree, child, "numPr", {
         ilvl: { val: numbering.ilvl },
@@ -201,7 +204,7 @@ function paragraphChanges(op: Extract<DocxOp, { op: "setParagraphStyle" }>, styl
   return changes;
 }
 
-function replaceProperties(tree: Tree, parent: Element, prior: Element | undefined, props: string) {
+export function replaceProperties(tree: Tree, parent: Element, prior: Element | undefined, props: string) {
   if (!prior) return inside(parent, props + tree.inner(parent));
   const xml = tree.raw(parent);
   return xml.slice(0, prior.start - parent.start) + props + xml.slice(prior.end - parent.start);
@@ -296,7 +299,7 @@ function formatRange(
 }
 
 function remapBookmarks(before: ParagraphNode, after: ParagraphNode) {
-  const bookmarks = (before as { bookmarks?: { childIndex: number }[] }).bookmarks;
+  const bookmarks = before.bookmarks;
   if (!bookmarks || before.children.length === after.children.length) return;
   let i = 0;
   const boundaries = [0];

@@ -16,7 +16,10 @@ import {
   wasmBuildDocModelFromPackageSync,
   wasmModelToDocumentXmlSync,
 } from "@extend-ai/react-docx-wasm";
-import { deletedTableCells } from "./blocks";
+import { deletedTableCells, indexDocxBlocks, sideStories, storyBlockId, type DocxStorySource } from "./blocks";
+import { updateStory } from "./stories";
+import { packageForStory, partForStory, storyModel } from "./review-stories";
+import { requiresAcceptance } from "./tracking-policy";
 import { currentParagraphXml } from "@extend-ai/react-docx-editor-ops";
 import { prepareModelForSerialization } from "@extend-ai/react-docx-serializer";
 import { applyDocxOpsWithSteps } from "./apply";
@@ -24,11 +27,12 @@ import { revertDocxBlocks } from "./diff";
 import {
   xmlTree,
   markBlock,
-  markParagraphBreak,
+  markBlockBreaks,
   revisedParagraph,
   reviseTable,
   revisionWriter,
   type RevisionAuthor,
+  type Writer,
 } from "./revision-xml";
 import { describeEdit, matchesReview, type DocxProposal } from "./proposal";
 import type { DocxBlockId, DocxLossPolicy, DocxOp } from "./types";
@@ -62,7 +66,7 @@ function bodyOf(xml: string, model: DocModel) {
   return { tree, body, blocks };
 }
 
-function restoreIds(parsed: DocNode, source: DocNode): DocNode {
+function restoreIds(parsed: DocNode, source: DocNode, writer: Writer): DocNode {
   parsed.blockId = source.blockId;
   if (parsed.type === "table" && source.type === "table") {
     const deleted = deletedTableCells(parsed);
@@ -77,9 +81,10 @@ function restoreIds(parsed: DocNode, source: DocNode): DocNode {
           return;
         }
         while (hidden?.[r]?.has(column)) column++;
-        const nodes = source.rows[r]?.cells[column++]?.nodes;
+        const current = source.rows[r]?.cells[column++];
+        const nodes = current && (writer.cellBlocks.get(current) ?? current.nodes);
         cell.nodes.forEach((child, i) => {
-          if (nodes?.[i]) restoreIds(child, nodes[i]!);
+          if (nodes?.[i]) restoreIds(child, nodes[i]!, writer);
         });
       });
     });
@@ -129,6 +134,68 @@ function retainedBodyEdits(before: DocModel, after: DocModel, source?: string) {
   return { oldXml: source, newXml: source.slice(0, start) + current.join("") + source.slice(start + body.length) };
 }
 
+function markStory(
+  before: DocModel, after: DocModel, original: DocNode[], target: DocxStorySource,
+  base: OoxmlPackage | undefined, writer: Writer
+) {
+  const document = after.metadata.sourcePartNames?.document ?? "word/document.xml";
+  const pkg = packageForStory(base, document, partForStory(after, target));
+  return markBlocks(
+    storyModel(before, original), storyModel(after, target.nodes), pkg, writer
+  ).nodes;
+}
+
+/** All stories share one revision id space, including changes from earlier authors. */
+function* revisionSources(model: DocModel, base?: OoxmlPackage) {
+  function* sources(nodes: DocNode[]): Generator<string> {
+    for (const node of nodes) {
+      if (node.sourceXml) yield node.sourceXml;
+      else if (node.type === "table") {
+        for (const row of node.rows) for (const cell of row.cells) yield* sources(cell.nodes);
+      }
+    }
+  }
+  yield* sources(model.nodes);
+  if (model.metadata.sectionPropertiesXml) yield model.metadata.sectionPropertiesXml;
+  for (const story of sideStories(model)) yield* sources(story.nodes);
+  if (base) for (const part of base.parts.values()) yield part.content;
+}
+
+function boxes(model: DocModel) {
+  const boxes = new Map<string, DocxStorySource>();
+  for (const { story } of indexDocxBlocks(model, "textBox").entries) {
+    if (story) boxes.set(story.key, story);
+  }
+  return boxes;
+}
+
+/** Project the text revisions inside a drawing, keeping the containing run unchanged in the diff. */
+function reviseTextBoxes(
+  before: DocModel, after: DocModel, base: OoxmlPackage | undefined, writer: Writer
+) {
+  let previous = boxes(before);
+  if (!previous.size) return { before, after };
+  let current = boxes(after);
+  const changed = [...previous].filter(([key, source]) => {
+    const target = current.get(key);
+    return target && target.nodes !== source.nodes;
+  });
+  for (const [i, [key]] of changed.entries()) {
+    // Updating one box can replace the paragraph that contains another.
+    if (i) {
+      previous = boxes(before);
+      current = boxes(after);
+    }
+    const source = previous.get(key);
+    const target = current.get(key);
+    if (!source || !target) throw new Error("Cannot locate a drawing after tracking a neighbouring change.");
+    const marked = markStory(before, after, source.nodes, target, base, writer);
+    before = updateStory(before, source, marked);
+    after = updateStory(after, target, marked);
+  }
+  return { before, after };
+}
+
 /** Produces a model with Word revision markup without changing either input. */
 function recordDocxRevisions(
   before: DocModel,
@@ -137,6 +204,33 @@ function recordDocxRevisions(
   base?: OoxmlPackage
 ): DocModel {
   if (before === after) return before;
+  const writer = revisionWriter(revisionSources(before, base), author);
+  ({ before, after } = reviseTextBoxes(before, after, base, writer));
+  const part = after.metadata.sourcePartNames?.document ?? "word/document.xml";
+  let marked = before.nodes === after.nodes
+    ? after
+    : markBlocks(before, after, base, writer, retainedBodyEdits(before, after, base?.parts.get(part)?.content));
+  const originals = new Map([...sideStories(before)].map(story =>
+    [storyBlockId(story.location.story, story.key, ""), story.nodes]
+  ));
+  for (const story of sideStories(after)) {
+    if (story.location.story === "footnote" && before.metadata.footnotes === after.metadata.footnotes) continue;
+    if (story.location.story === "endnote" && before.metadata.endnotes === after.metadata.endnotes) continue;
+    const original = originals.get(storyBlockId(story.location.story, story.key, ""));
+    if (!original || original === story.nodes) continue;
+    const revised = markStory(before, after, original, story, base, writer);
+    marked = updateStory(marked, story, revised);
+  }
+  return marked;
+}
+
+function markBlocks(
+  before: DocModel,
+  after: DocModel,
+  base: OoxmlPackage | undefined,
+  writer: Writer,
+  retained?: ReturnType<typeof retainedBodyEdits>
+): DocModel {
   const links = [...new Set([...revisionLinks(before), ...revisionLinks(after)])];
   base = withRevisionLinks(base, after.metadata.sourcePartNames?.document, links);
   const pkg = mapsToWasmPackage(base ?? createMinimalDocxPackage());
@@ -144,20 +238,10 @@ function recordDocxRevisions(
     wasmModelToDocumentXmlSync(prepareModelForSerialization(retainSourceDrawingXml(model, base)), pkg);
   const partName =
     after.metadata.sourcePartNames?.document ?? "word/document.xml";
-  const retained = retainedBodyEdits(before, after, base?.parts.get(partName)?.content);
   const oldXml = retained?.oldXml ?? serialize(before);
   const newXml = retained?.newXml ?? serialize(after);
   const old = bodyOf(oldXml, before),
     next = bodyOf(newXml, after);
-  const writer = revisionWriter(
-    [
-      oldXml,
-      ...Object.values(pkg.parts)
-        .filter((part) => part.name !== partName)
-        .map((part) => part.content),
-    ],
-    author
-  );
   const oldIndex = new Map(before.nodes.map((node, i) => [node.blockId, i]));
   const newIndex = new Map(after.nodes.map((node, i) => [node.blockId, i]));
   const order: {
@@ -211,35 +295,7 @@ function recordDocxRevisions(
   }
   for (; lastOld < before.nodes.length; lastOld++)
     if (!newIndex.has(before.nodes[lastOld]!.blockId)) removed(lastOld);
-  for (let start = 0; start < order.length; ) {
-    const { mark, node } = order[start]!;
-    if (!mark || node.type !== "paragraph") {
-      start++;
-      continue;
-    }
-    let end = start + 1;
-    while (
-      end < order.length &&
-      order[end]!.mark === mark &&
-      order[end]!.node.type === "paragraph"
-    )
-      end++;
-    // A break can merge two paragraphs only when there is a paragraph on its other side.
-    const endsBeforeTableOrEnd = order[end]?.node.type !== "paragraph";
-    const offset =
-      endsBeforeTableOrEnd &&
-      start > 0 &&
-      order[start - 1]!.node.type === "paragraph" &&
-      !order[start - 1]!.mark
-        ? -1
-        : 0;
-    for (let i = start; i < end; i++) {
-      const target = order[i + offset]!;
-      target.xml = markParagraphBreak(target.xml, mark, writer);
-      target.changed = true;
-    }
-    start = end;
-  }
+  markBlockBreaks(order, writer);
   const xml =
     newXml.slice(0, next.body.openEnd) +
     order.map((item) => item.leading + item.xml).join("") +
@@ -253,7 +309,7 @@ function recordDocxRevisions(
       "The tracked document could not preserve its block structure."
     );
   const nodes = order.map((item, i) =>
-    item.changed ? restoreIds(parsed.nodes[i]!, item.node) : item.node
+    item.changed ? restoreIds(parsed.nodes[i]!, item.node, writer) : item.node
   );
   const positions = new Map(
     order.map((item, index) => [item.node.blockId, index])
@@ -272,7 +328,7 @@ function recordDocxRevisions(
 }
 
 function paragraphFormatting(op: DocxOp) {
-  return op.op === "formatText" || op.op === "setParagraphStyle";
+  return op.op === "formatText" || op.op === "setParagraphStyle" || op.op === "applyParagraphStyle";
 }
 
 /** Reapply only properties to the marked text so earlier revisions keep their identities. */
@@ -282,7 +338,7 @@ function recordFormatting(
   author: RevisionAuthor,
   pkg?: OoxmlPackage
 ) {
-  const result = applyDocxOpsWithSteps(marked, ops, {});
+  const result = applyDocxOpsWithSteps(marked, ops, { basePackage: pkg });
   if (!result.ok) throw new Error(result.error.message);
   return recordDocxRevisions(marked, result.model, author, pkg);
 }
@@ -291,13 +347,18 @@ export interface DocxAgentRevisions {
   subscribe(listener: () => void): () => void;
   version(): number;
   readonly pending: boolean;
+  /** Pending proposals that cannot be included in a download until accepted. */
+  readonly requiresAcceptance?: boolean;
   stage(
     proposal: DocxProposal,
     author?: RevisionAuthor,
     policy?: DocxLossPolicy
   ): void;
   clear(): void;
+  /** Ready for export, with pending changes only where native review is possible. */
   project(model: DocModel): DocModel;
+  /** Read-only rendering, including changes that require in-app approval. */
+  preview?(model: DocModel): DocModel;
   workingCopy(model: DocModel, author: RevisionAuthor): DocModel;
   revert?(model: DocModel, base: DocModel, blocks: readonly DocxBlockId[]): DocModel | undefined;
   record(before: DocModel, after: DocModel, author: RevisionAuthor, ops?: readonly DocxOp[]): DocModel;
@@ -329,12 +390,83 @@ export function createDocxAgentRevisions(
   }
   const listeners = new Set<() => void>();
   let version = 0;
-  let cache: { model: DocModel; projected: DocModel } | undefined;
+  const cache = new Map<boolean, { model: DocModel; projected: DocModel }>();
   function notify() {
-    cache = undefined;
+    cache.clear();
     version++;
     for (const listener of [...listeners]) listener();
   }
+  function hasDirectProposals() {
+    for (const proposal of proposals.keys()) {
+      if (requiresAcceptance(proposal.ops)) return true;
+    }
+    return false;
+  }
+
+  function project(model: DocModel, preview: boolean): DocModel {
+    if (!proposals.size) return model;
+    const cached = cache.get(preview);
+    if (cached?.model === model) return cached.projected;
+    const pkg = getPackage?.();
+    let base = model;
+    let clean = model;
+    let author: RevisionAuthor | undefined;
+    let beforeFormatting: DocModel | undefined;
+    let tail: DocxOp[] = [];
+    function flush() {
+      if (author) {
+        base = beforeFormatting && beforeFormatting !== base
+          ? recordFormatting(recordDocxRevisions(base, beforeFormatting, author, pkg), tail, author, pkg)
+          : recordDocxRevisions(base, clean, author, pkg);
+        clean = base;
+      }
+      author = undefined;
+      beforeFormatting = undefined;
+      tail = [];
+    }
+    for (const [proposal, entry] of proposals) {
+      // Keep a proposal atomic. Later edits can depend on earlier direct edits.
+      const direct = requiresAcceptance(proposal.ops);
+      if (direct && !preview) continue;
+      if (direct || (author && (author.author !== entry.author.author ||
+        (entry.explicitDate && author.date !== entry.explicitDate)))) flush();
+      if (!direct) author ??= entry.author;
+      const reviewed = proposal.getSnapshot().edits;
+      let index = 0;
+      let conflict = false;
+      const outcome = applyDocxOpsWithSteps(
+        clean,
+        proposal.ops,
+        { ...entry.policy, basePackage: pkg },
+        (op, before, after, result) => {
+          if (!matchesReview(describeEdit(op, before, after, result), reviewed[index++]!))
+            conflict = true;
+          if (direct) return;
+          if (paragraphFormatting(op)) {
+            beforeFormatting ??= before;
+            tail.push(op);
+          } else {
+            beforeFormatting = undefined;
+            tail = [];
+          }
+        }
+      );
+      if (!outcome.ok)
+        throw new Error(
+          "Cannot include pending edits. " + outcome.error.message
+        );
+      if (conflict)
+        throw new Error(
+          "Pending edits overlap changes to the document. Review or discard the conflicting proposal before downloading."
+        );
+      clean = outcome.model;
+      if (direct) base = clean;
+    }
+    flush();
+    cache.set(preview, { model, projected: base });
+    return base;
+  }
+
   return {
     subscribe(listener) {
       listeners.add(listener);
@@ -383,7 +515,8 @@ export function createDocxAgentRevisions(
       // content first so the remaining breaks and their revision IDs agree.
       const clean = revertDocxBlocks(entry.clean, target, blocks);
       if (clean === entry.clean) return model;
-      if (clean.nodes.length === target.nodes.length && clean.nodes.every((node, i) => node === target.nodes[i])) {
+      if (clean.metadata === target.metadata && clean.nodes.length === target.nodes.length &&
+          clean.nodes.every((node, i) => node === target.nodes[i])) {
         return base;
       }
       const marked = recordDocxRevisions(entry.base, clean, entry.author, getPackage?.());
@@ -391,6 +524,9 @@ export function createDocxAgentRevisions(
       return marked;
     },
     record(before, after, author, ops) {
+      if (ops && requiresAcceptance(ops)) {
+        throw new Error("These edits need approval before they can be added to the document.");
+      }
       const entry = earlier(before, author);
       const base = entry?.base ?? before;
       const stamp = entry?.author ?? {
@@ -404,62 +540,14 @@ export function createDocxAgentRevisions(
       history.set(marked, { base, clean: after, author: stamp });
       return marked;
     },
+    get requiresAcceptance() {
+      return hasDirectProposals();
+    },
     project(model) {
-      if (!proposals.size) return model;
-      if (cache?.model === model) return cache.projected;
-      let base = model;
-      let clean = model;
-      let author: RevisionAuthor | undefined;
-      let beforeFormatting: DocModel | undefined;
-      let tail: DocxOp[] = [];
-      for (const [proposal, entry] of proposals) {
-        if (
-          author &&
-          (author.author !== entry.author.author ||
-            (entry.explicitDate && author.date !== entry.explicitDate))
-        ) {
-          base = recordDocxRevisions(base, clean, author, getPackage?.());
-          clean = base;
-          author = undefined;
-          beforeFormatting = undefined;
-          tail = [];
-        }
-        author ??= entry.author;
-        const reviewed = proposal.getSnapshot().edits;
-        let index = 0;
-        let conflict = false;
-        const outcome = applyDocxOpsWithSteps(
-          clean,
-          proposal.ops,
-          entry.policy,
-          (op, before) => {
-            if (!matchesReview(describeEdit(op, before), reviewed[index++]!))
-              conflict = true;
-            if (paragraphFormatting(op)) {
-              beforeFormatting ??= before;
-              tail.push(op);
-            } else {
-              beforeFormatting = undefined;
-              tail = [];
-            }
-          }
-        );
-        if (!outcome.ok)
-          throw new Error(
-            "Cannot include pending edits: " + outcome.error.message
-          );
-        if (conflict)
-          throw new Error(
-            "Pending edits overlap changes to the document. Review or discard the conflicting proposal before downloading."
-          );
-        clean = outcome.model;
-      }
-      const pkg = getPackage?.();
-      const projected = author && beforeFormatting && beforeFormatting !== base
-        ? recordFormatting(recordDocxRevisions(base, beforeFormatting, author, pkg), tail, author, pkg)
-        : recordDocxRevisions(base, clean, author, pkg);
-      cache = { model, projected };
-      return projected;
+      return project(model, false);
+    },
+    preview(model) {
+      return project(model, hasDirectProposals());
     },
   };
 }

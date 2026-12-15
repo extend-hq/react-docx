@@ -477,6 +477,62 @@ test("shows an imported insertion and its break once without repeating them in t
   await expect(balloons).toHaveCount(0);
 });
 
+test("keeps attached images local and exports them only after approval", async ({ page }) => {
+  const server = await startMockLlmServer({ chunkDelayMs: 0 });
+  try {
+    await page.addInitScript(url => {
+      localStorage.setItem("react-docx-playground.agent.settings", JSON.stringify({
+        harness: "ai-sdk", provider: "openai", trackChanges: true,
+        openaiApi: "responses", baseURLs: { openai: url + "/v1" },
+      }));
+    }, server.url);
+    await page.goto("/");
+    await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+      name: "images.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: smokeDocx(),
+    });
+    const canvas = page.getByTestId("docx-editor-viewer");
+    await expect(canvas).toContainText("Fidelity smoke page one");
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const download = async () => {
+      const event = page.waitForEvent("download");
+      await button("Download").click();
+      const saved = await event;
+      return parseDocx(await readFile((await saved.path())!));
+    };
+    await button("Open agent").click();
+    const picker = page.waitForEvent("filechooser");
+    await button("Attach images").click();
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const name = "local-picture.png";
+    await (await picker).setFiles({ name, mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+    await expect(button("Remove image " + name)).toBeVisible();
+    const composer = page.getByRole("textbox", { name: "Message the assistant" });
+    await composer.fill('image "image-1" at "Fidelity smoke page one"');
+    await expect(button("Send")).toBeDisabled();
+    await expect(page.getByText(/To insert images, enable Propose edits/)).toBeVisible();
+    await button("Propose edits").click();
+    await button("Send").click();
+    const review = page.getByRole("region", { name: "Proposed edits" });
+    await expect(review).toContainText("before downloading");
+    await expect(button("Remove image " + name)).toHaveCount(0);
+    const picture = canvas.locator("[data-docx-image-location]").first();
+    await expect(picture).toBeVisible();
+    const requests = JSON.stringify(server.requests);
+    expect(requests).not.toContain(name);
+    expect(requests).not.toContain(png);
+    expect((await download()).binaryAssets.size).toBe(0);
+    await review.getByRole("button", { name: "Accept", exact: true }).click();
+    await expect(picture).toBeVisible();
+    const saved = await download();
+    expect(saved.parts.get("word/document.xml")!.content).toContain("<w:drawing>");
+    expect([...saved.binaryAssets.values()].map(bytes => Buffer.from(bytes).toString("base64"))).toContain(png);
+  } finally {
+    await server.close();
+  }
+});
+
 for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "google-adk"] as const) {
   test(`inserts at both edges of a split page with ${harness}`, async ({ page }) => {
     const server = await startMockLlmServer({ chunkDelayMs: 0 });
@@ -637,6 +693,9 @@ for (const harness of ["ai-sdk", "openai-sdk", "anthropic-sdk", "langchain", "go
       const pendingXml = (await parseDocx(pending)).parts.get("word/document.xml")!.content;
       expect(pendingXml).toContain("<w:rPrChange ");
       expect(pendingXml).toMatch(/<w:trPr><w:ins /);
+      expect(pendingXml).toContain("<w:tblBorders>");
+      expect(pendingXml).toMatch(/<w:insideH [^>]*w:val="single"/);
+      expect(pendingXml).toMatch(/<w:insideV [^>]*w:val="single"/);
       await review.getByRole("button", { name: "Reject all", exact: true }).click();
       await expect(review).toHaveCount(0);
       await mode.click();
@@ -1018,6 +1077,67 @@ async function selectTextOffsets(
     { startOffset, endOffset }
   );
 }
+
+test("repaginates when rendered body text would cross the physical page edge", async ({ page }) => {
+  const lines = Array.from({ length: 22 }, (_, i) => `Body line ${i + 1}`);
+  const body = lines.map(text => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`).join("");
+  await page.goto("/");
+  await page.addStyleTag({
+    content: "[data-docx-page-body] [data-docx-paragraph-host] { min-height: 52px }",
+  });
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "flow.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, body + "<w:sectPr>")),
+  });
+  const paragraphs = page.locator("[data-docx-page-body] [data-docx-paragraph-host]");
+  await expect(paragraphs.last()).toHaveText(lines.at(-1)!);
+  await expect.poll(() => paragraphs.evaluateAll(elements => elements.filter(element => {
+    const page = element.closest("[data-docx-page-surface]")!;
+    return element.getBoundingClientRect().bottom > page.getBoundingClientRect().bottom + 1;
+  }).length)).toBe(0);
+  await expect(paragraphs).toHaveText(lines);
+  expect(await page.locator("[data-docx-page-surface]").count()).toBeGreaterThan(1);
+});
+
+test("keeps later page boundaries aligned after replacing across sections and pressing Enter", async ({ page }) => {
+  const section = '<w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>';
+  const paragraph = (text: string, end = false) =>
+    `<w:p>${end ? "<w:pPr>" + section + "</w:pPr>" : ""}<w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const body = paragraph("First") + paragraph("Second", true) + paragraph("Third") +
+    paragraph("Fourth") + paragraph("Fifth", true) + paragraph("Sixth");
+  const input = page.locator('input[type="file"][accept*=".doc"]');
+  const load = (buffer: Buffer) => input.setInputFiles({
+    name: "sections.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer,
+  });
+  await page.goto("/");
+  await load(smokeDocx(DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, body + "<w:sectPr>")));
+  const pages = page.locator("[data-docx-page-surface] [data-docx-page-body]");
+  await expect(pages).toHaveCount(3);
+  const paragraphs = pages.locator('[data-docx-paragraph-host][data-docx-paragraph-kind="paragraph"]');
+  await selectTextOffsets(paragraphs.first(), 2, 2);
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Shift+ArrowDown");
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__DOCX_TEST_HOOKS__.getActionState().activeTextRange?.end.location.nodeIndex
+  )).toBe(3);
+  await page.keyboard.type("x");
+  await expect(pages).toHaveCount(2);
+  await expect(pages.first()).toContainText("Fix");
+  await expect(pages.last()).toHaveText("Sixth");
+  await page.keyboard.press("Enter");
+  await expect(pages.first()).toContainText("Fifth");
+  await expect(pages.last()).toHaveText("Sixth");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const bytes = await readFile((await (await download).path())!);
+  await page.reload();
+  await load(bytes);
+  await expect(pages).toHaveCount(2);
+  await expect(pages.first()).toContainText("Fifth");
+  await expect(pages.last()).toHaveText("Sixth");
+});
 
 test("uses the following style only when Enter ends the paragraph", async ({ page }) => {
   const heading = (style: string, text: string) =>

@@ -1221,6 +1221,8 @@ function parseInstruction(instruction) {
 
 function parseEdit(text) {
   let match;
+  if ((match = /^image "([^"]+)" at "([^"]+)"$/i.exec(text)))
+    return { kind: "image", assetId: match[1], anchor: match[2] };
   if ((match = /^comment "([^"]+)" on "([^"]+)"$/i.exec(text)))
     return { kind: "comment", text: match[1], anchor: match[2] };
   if ((match = /^bold\s+"([^"]+)"$/i.exec(text))) return { kind: "bold", anchor: match[1] };
@@ -1278,6 +1280,8 @@ function opFor(edit, blocks) {
     return wanted;
   }
   switch (edit.kind) {
+    case "image":
+      return { op: "insertImage", block: block.id, image: { assetId: edit.assetId } };
     case "comment":
       return { op: "addComment", block: block.id, find: edit.anchor, text: edit.text };
     case "bold":
@@ -1305,6 +1309,8 @@ function describeStep(step) {
   }
   return step.calls.flat().map((edit) => {
     switch (edit.kind) {
+      case "image":
+        return `inserted an image at "${edit.anchor}"`;
       case "comment":
         return `commented on "${edit.anchor}"`;
       case "bold":

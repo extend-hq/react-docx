@@ -47,6 +47,77 @@ async function call(turn: AgentTurnRequest, id: string, name: string, input: unk
 }
 
 describe("playground agent chat", () => {
+  it("names headers and footers in the transcript and can undo their creation", async () => {
+    const { store, chat, respond, replies } = await open();
+    respond.mockImplementationOnce(async turn => {
+      await call(turn, "add", "docx_edit", { ops: [
+        { op: "setHeaderFooter", headerFooter: { type: "header" }, text: "Status" },
+        { op: "setHeaderFooter", headerFooter: { type: "footer" }, text: "Internal" },
+      ] });
+    });
+    await chat.send("Set header and footer", CONFIG, APPLY);
+    const message = replies()[0];
+    expect(message.changes.map(edit => edit.preview)).toEqual(
+      expect.arrayContaining(["Header · Status", "Footer · Internal"])
+    );
+    expect(chat.revert(message.id)).toBe(true);
+    expect(store.getModel().metadata.headerSections).toHaveLength(0);
+    expect(store.getModel().metadata.footerSections).toHaveLength(0);
+    expect(bodyTexts(store.getModel())).toEqual(["Alpha", "Bravo"]);
+  });
+
+  it("offers local images by ID in attachment order for a single message", async () => {
+    const { store, chat, respond, replies } = await open();
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const names = ["private-1.png", "private-2.png"];
+    await chat.attachImages(names.map(name => new File([Buffer.from(png, "base64")], name)));
+    expect(chat.getState().images?.map(image => image.status)).toEqual(["ready", "ready"]);
+    expect(JSON.stringify(chat.getState())).not.toContain(png);
+    await chat.send("Insert", CONFIG, { ...APPLY, trackChanges: true });
+    await chat.send("Insert", CONFIG, { ...APPLY, readOnly: true });
+    expect(respond).not.toHaveBeenCalled();
+    const input = {
+      ops: [{ op: "insertImage", block: idAt(store.getModel(), 0), image: { assetId: "image-2" } }],
+    };
+    respond.mockImplementationOnce(async turn => {
+      expect(turn.context).toContain("image-1, image-2");
+      expect(JSON.stringify(turn)).not.toMatch(/private-[12]/);
+      expect(JSON.stringify(turn)).not.toContain(png);
+      expect((await call(turn, "add", "docx_edit", input)).isError).toBeFalsy();
+    });
+    await chat.send("Insert the second image", CONFIG, APPLY);
+    expect(chat.getState().images).toBeUndefined();
+    expect(chat.getState().messages[0]).toMatchObject({ imageNames: names });
+    expect(replies()[0].status).toBe("done");
+    expect(JSON.stringify(replies()[0].parts)).not.toContain(png);
+    expect(store.getModel().nodes[0]).toMatchObject({ children: [{ type: "text" }, { type: "image" }] });
+    await chat.send("Next", CONFIG, APPLY);
+    const next = respond.mock.calls[1]![0];
+    expect(JSON.stringify(next)).not.toContain("image-2");
+    expect((await next.tools.find(tool => tool.name === "docx_edit")!.execute(input)).isError).toBe(true);
+  });
+
+  it("blocks invalid images and ignores image loads after removal or a document change", async () => {
+    const { store, chat, respond } = await open();
+    await chat.attachImages([new File(["bad"], "invalid.png")]);
+    expect(chat.getState().images?.[0].status).toBe("failed");
+    await chat.send("Insert", CONFIG, APPLY);
+    expect(respond).not.toHaveBeenCalled();
+    chat.removeImage(chat.getState().images![0].id);
+    expect(chat.getState().images).toBeUndefined();
+    const { model } = await loadDocx(p("Replacement"));
+    for (const action of ["remove", "reset", "load"]) {
+      const loading = chat.attachImages([new File(["data"], "pending.png")]);
+      const current = chat.getState().images![0];
+      expect(current.status).toBe("loading");
+      if (action === "remove") chat.removeImage(current.id);
+      if (action === "reset") chat.reset();
+      if (action === "load") store.load(model);
+      await loading;
+      expect(chat.getState().images).toBeUndefined();
+    }
+  });
+
   it("offers one reference to the next turn without exposing its name or changing either document", async () => {
     const { store, chat, respond } = await open();
     const { model } = await loadDocx(p("Earlier text"));

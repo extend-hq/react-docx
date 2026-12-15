@@ -461,6 +461,8 @@ export interface ParagraphCommentRange {
 }
 
 export interface ParagraphNode {
+  /** Imported bookmark positions in the paragraph child list. */
+  bookmarks?: Array<{ childIndex: number; name: string }>;
   reviewContent?: { sourceXml: string; children: ParagraphChildNode[] }[];
   /** Comment anchors of a paragraph without Word source markup. */
   commentRanges?: ParagraphCommentRange[];
@@ -600,6 +602,17 @@ export interface TableStyle {
   styleId?: string;
   /** @internal Imported table-style identity used to detect edits and clears. */
   sourceStyleId?: string;
+  /** @internal Original conditional formatting flags and band sizes. */
+  sourceLook?: {
+    firstRow: boolean;
+    lastRow: boolean;
+    firstCol: boolean;
+    lastCol: boolean;
+    noHBand: boolean;
+    noVBand: boolean;
+    rowBandSize: number;
+    colBandSize: number;
+  };
   widthTwips?: number;
   preferredWidth?: TablePreferredWidth;
   /** @internal */
@@ -756,6 +769,7 @@ export interface NumberingPictureBulletDefinition {
 }
 
 export interface DocumentNoteDefinition {
+  edited?: boolean;
   id: number;
   text: string;
   nodes?: DocNode[];
@@ -828,6 +842,15 @@ export interface DocModel {
     lineSpacingCompatibilityImported?: boolean;
     numberingDefinitions?: NumberingDefinitionSet;
     compatibility?: DocumentCompatibilitySettings;
+    headerFooterEdits?: {
+      partName: string;
+      relationshipId: string;
+      type: "header" | "footer";
+      copyFrom?: string;
+      remove?: boolean;
+    }[];
+    deletedNoteIds?: { footnote?: number[]; endnote?: number[] };
+    commentEdits?: { deletedIds: number[]; editedIds: number[] };
     footnotes?: DocumentNoteDefinition[];
     endnotes?: DocumentNoteDefinition[];
     comments?: DocumentCommentDefinition[];

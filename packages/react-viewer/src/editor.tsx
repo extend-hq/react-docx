@@ -76,6 +76,7 @@ import {
   tableGridColumnBound,
   tableCellBackgroundColor,
   resolveTableGridSkipCount,
+  createTableGridBorders,
   tableRowGridSkipCount,
   type DocModel,
   type DocNode,
@@ -451,8 +452,6 @@ const WORD_TABLE_CELL_FALLBACK_PADDING_PX = {
   left: 4,
 } as const;
 const DEFAULT_UNSPECIFIED_DOCX_FONT_FAMILY = "Times New Roman";
-const MAX_TRAILING_SECTION_TAIL_PARAGRAPHS = 18;
-const MAX_TRAILING_SECTION_TAIL_OVERFLOW_PX = 700;
 const SPLITTABLE_TABLE_ROW_DEEP_CONTENT_NODE_THRESHOLD = 8;
 const PAGE_BREAK_XML_PATTERN = /<w:br\b[^>]*w:type="page"[^>]*\/?>/i;
 const COLUMN_BREAK_XML_PATTERN = /<w:br\b[^>]*w:type="column"[^>]*\/?>/i;
@@ -1854,17 +1853,6 @@ interface SectionColumnLayout {
 }
 
 const DEFAULT_PAGE_NUMBER_START = 1;
-
-function createDefaultEditorTableBorders(): TableBorderSet {
-  return {
-    top: { type: "single", sizeEighthPt: 4, color: "#d1d5db" },
-    right: { type: "single", sizeEighthPt: 4, color: "#d1d5db" },
-    bottom: { type: "single", sizeEighthPt: 4, color: "#d1d5db" },
-    left: { type: "single", sizeEighthPt: 4, color: "#d1d5db" },
-    insideH: { type: "single", sizeEighthPt: 4, color: "#d1d5db" },
-    insideV: { type: "single", sizeEighthPt: 4, color: "#d1d5db" },
-  };
-}
 
 const DEFAULT_TOOLBAR_BORDER_SIZE_EIGHTH_PT = 8;
 const DEFAULT_TOOLBAR_BORDER_COLOR = "#000000";
@@ -6573,29 +6561,6 @@ function paragraphIsAbsoluteFloatingImageAnchorOnly(
   return hasAbsoluteFloatingImage;
 }
 
-function paragraphContainsOnlyAbsoluteFloatingContent(
-  paragraph: ParagraphNode
-): boolean {
-  if (paragraphHasFormField(paragraph)) {
-    return false;
-  }
-
-  let hasAbsoluteFloatingImage = false;
-  for (const child of paragraph.children) {
-    if (child.type === "text") {
-      continue;
-    }
-
-    if (child.type !== "image" || !shouldRenderAbsoluteFloatingImage(child)) {
-      return false;
-    }
-
-    hasAbsoluteFloatingImage = true;
-  }
-
-  return hasAbsoluteFloatingImage;
-}
-
 function paragraphIsBehindTextAbsoluteFloatingImageAnchorOnly(
   paragraph: ParagraphNode
 ): boolean {
@@ -6921,45 +6886,6 @@ function floatingTextBoxVisibleTextFromImage(
   return normalized.length > 0 ? normalized : undefined;
 }
 
-function paragraphVisibleTextIsOnlyAbsoluteFloatingTextBoxContent(
-  paragraph: ParagraphNode
-): boolean {
-  if (!paragraphHasVisibleText(paragraph) || paragraphHasFormField(paragraph)) {
-    return false;
-  }
-
-  const paragraphVisibleText = normalizeFloatingTextBoxComparisonText(
-    paragraph.children
-      .filter((child): child is TextRunNode => child.type === "text")
-      .map((child) => child.text)
-      .join("")
-  );
-  if (!paragraphVisibleText) {
-    return false;
-  }
-
-  const floatingTextBoxTexts = paragraph.children
-    .filter(
-      (child): child is ImageRunNode =>
-        child.type === "image" && shouldRenderAbsoluteFloatingImage(child)
-    )
-    .map((child) => floatingTextBoxVisibleTextFromImage(child))
-    .filter((text): text is string => Boolean(text));
-
-  if (floatingTextBoxTexts.length === 0) {
-    return false;
-  }
-
-  if (floatingTextBoxTexts.includes(paragraphVisibleText)) {
-    return true;
-  }
-
-  return (
-    normalizeFloatingTextBoxComparisonText(floatingTextBoxTexts.join("\n")) ===
-    paragraphVisibleText
-  );
-}
-
 function paragraphHasOnlyWhitespaceText(paragraph: ParagraphNode): boolean {
   if (paragraphHasImage(paragraph) || paragraphHasFormField(paragraph)) {
     return false;
@@ -7084,25 +7010,6 @@ export function resolveLinkedImageWrapperStyle(params: {
   };
 }
 
-function paragraphIsLikelyFullPageCoverArtAnchor(
-  paragraph: ParagraphNode,
-  pageContentWidthPx: number,
-  pageContentHeightPx: number
-): boolean {
-  return (
-    paragraphContainsOnlyAbsoluteFloatingContent(paragraph) &&
-    paragraph.children.some(
-      (child) =>
-        child.type === "image" &&
-        likelyFullPageCoverImageRelativeToContentBox(
-          child,
-          pageContentWidthPx,
-          pageContentHeightPx
-        )
-    )
-  );
-}
-
 function pageAnchoredImageLikelyStartsNearPageTop(
   image: ImageRunNode,
   layout: DocumentLayoutMetrics
@@ -7146,90 +7053,11 @@ function paragraphActsAsPageAnchoredCoverOverlayHost(
   );
 }
 
-function paragraphStartsNormalFlowContent(paragraph: ParagraphNode): boolean {
-  if (!paragraphHasVisibleText(paragraph)) {
-    return false;
-  }
-
-  if (paragraphVisibleTextIsOnlyAbsoluteFloatingTextBoxContent(paragraph)) {
-    return false;
-  }
-
-  return !paragraph.children.some(
-    (child) =>
-      child.type === "image" && shouldRenderAbsoluteFloatingImage(child)
-  );
-}
-
-function paragraphParticipatesInLeadingCoverLayout(
-  model: DocModel,
-  nodeIndex: number,
-  pageContentWidthPx: number,
-  pageContentHeightPx: number
-): boolean {
-  let sawLikelyCoverArtAnchor = false;
-  for (let probeIndex = 0; probeIndex <= nodeIndex; probeIndex += 1) {
-    const probeNode = model.nodes[probeIndex];
-    if (!probeNode || probeNode.type !== "paragraph") {
-      return false;
-    }
-
-    if (paragraphStartsNormalFlowContent(probeNode)) {
-      return false;
-    }
-
-    if (
-      paragraphIsLikelyFullPageCoverArtAnchor(
-        probeNode,
-        pageContentWidthPx,
-        pageContentHeightPx
-      )
-    ) {
-      sawLikelyCoverArtAnchor = true;
-    }
-  }
-
-  return sawLikelyCoverArtAnchor;
-}
-
 function fullPageCoverImageRenderKey(
   nodeIndex: number,
   childIndex: number
 ): string {
   return `${nodeIndex}:${childIndex}`;
-}
-
-function paragraphActsAsLeadingCoverLayoutOverlay(
-  model: DocModel,
-  nodeIndex: number,
-  paragraph: ParagraphNode,
-  pageContentWidthPx: number,
-  pageContentHeightPx: number
-): boolean {
-  if (
-    !paragraphParticipatesInLeadingCoverLayout(
-      model,
-      nodeIndex,
-      pageContentWidthPx,
-      pageContentHeightPx
-    ) ||
-    paragraphIsLikelyFullPageCoverArtAnchor(
-      paragraph,
-      pageContentWidthPx,
-      pageContentHeightPx
-    ) ||
-    (paragraphHasVisibleText(paragraph) &&
-      !paragraphVisibleTextIsOnlyAbsoluteFloatingTextBoxContent(paragraph)) ||
-    paragraphHasFormField(paragraph)
-  ) {
-    return false;
-  }
-
-  return paragraph.children.every(
-    (child) =>
-      child.type === "text" ||
-      (child.type === "image" && shouldRenderAbsoluteFloatingImage(child))
-  );
 }
 
 function fullPageCoverAbsoluteFloatingImageStyle(
@@ -11541,8 +11369,6 @@ function collectDocxSectionStartPageBreakNodeIndexes(
 }
 
 function documentWithDefaultTabLayout(model: DocModel): DocModel {
-  // Keep body tab reflow on the established path while section-tail pagination
-  // can retain overflowing paragraphs. Header and footer layout stays independent.
   return documentWithDefaultTabLayoutContext(
     model,
     collectDocxSectionStartPageBreakNodeIndexes(model).size === 0
@@ -11576,180 +11402,6 @@ function computeDocxSectionStartPageBreakNodeIndexes(
   }
 
   return breaks;
-}
-
-function buildNextHardBreakStartNodeIndexLookup(
-  nodeCount: number,
-  hardBreakStartNodeIndexes: Set<number>
-): number[] {
-  const nextBreakStartNodeIndexes = new Array<number>(nodeCount).fill(-1);
-  let nextBreakStartNodeIndex = -1;
-
-  for (let nodeIndex = nodeCount - 1; nodeIndex >= 0; nodeIndex -= 1) {
-    nextBreakStartNodeIndexes[nodeIndex] = nextBreakStartNodeIndex;
-    if (hardBreakStartNodeIndexes.has(nodeIndex)) {
-      nextBreakStartNodeIndex = nodeIndex;
-    }
-  }
-
-  return nextBreakStartNodeIndexes;
-}
-
-function paragraphIsSimpleTrailingSectionTailCandidate(
-  paragraph: ParagraphNode
-): boolean {
-  if (
-    !paragraphHasVisibleText(paragraph) ||
-    paragraphHasImage(paragraph) ||
-    paragraphHasFormField(paragraph) ||
-    paragraphHasExplicitPageBreak(paragraph) ||
-    paragraphHasPageBreakBefore(paragraph) ||
-    paragraphStartsWithLastRenderedPageBreak(paragraph) ||
-    sectionBreakAfterParagraphStartsNewPage(paragraph)
-  ) {
-    return false;
-  }
-
-  return true;
-}
-
-function shouldKeepTrailingSectionTailOnCurrentPage(
-  model: DocModel,
-  startNodeIndex: number,
-  pageConsumedHeightPx: number,
-  previousParagraphAfterPx: number,
-  pageContentWidthPx: number,
-  pageContentHeightPx: number,
-  hardBreakStartNodeIndexes: Set<number>,
-  sectionStartPageBreakNodeIndexes: Set<number>,
-  nextHardBreakStartNodeIndexByNodeIndex: number[],
-  estimateNodeHeightPx: (
-    nodeIndex: number,
-    node: DocModel["nodes"][number],
-    pageContentWidthPx: number
-  ) => number,
-  resolveNodeBeforeSpacingPx: (
-    nodeIndex: number,
-    paragraph: ParagraphNode,
-    consumedHeightPx: number
-  ) => number,
-  resolveNodeAfterSpacingPx: (
-    nodeIndex: number,
-    paragraph: ParagraphNode
-  ) => number
-): boolean {
-  if (pageConsumedHeightPx <= 0 || startNodeIndex <= 0) {
-    return false;
-  }
-
-  const nextHardBreakStartNodeIndex =
-    nextHardBreakStartNodeIndexByNodeIndex[startNodeIndex] ?? -1;
-  if (
-    nextHardBreakStartNodeIndex <= startNodeIndex ||
-    !hardBreakStartNodeIndexes.has(nextHardBreakStartNodeIndex) ||
-    !sectionStartPageBreakNodeIndexes.has(nextHardBreakStartNodeIndex)
-  ) {
-    return false;
-  }
-
-  const remainingHeightPx = pageContentHeightPx - pageConsumedHeightPx;
-
-  let tailConsumedHeightPx = 0;
-  let tailPreviousParagraphAfterPx = previousParagraphAfterPx;
-  let substantiveParagraphCount = 0;
-
-  for (
-    let nodeIndex = startNodeIndex;
-    nodeIndex < nextHardBreakStartNodeIndex;
-    nodeIndex += 1
-  ) {
-    const node = model.nodes[nodeIndex];
-    if (
-      node.type === "paragraph" &&
-      paragraphIsStructuralSectionBreakSpacer(node)
-    ) {
-      tailPreviousParagraphAfterPx = 0;
-      continue;
-    }
-    if (
-      node.type === "paragraph" &&
-      paragraphActsAsLeadingCoverLayoutOverlay(
-        model,
-        nodeIndex,
-        node,
-        pageContentWidthPx,
-        pageContentHeightPx
-      )
-    ) {
-      return false;
-    }
-    if (
-      node.type === "paragraph" &&
-      paragraphActsAsDecorativeBehindTextBackgroundOverlay(node)
-    ) {
-      return false;
-    }
-    if (
-      node.type === "paragraph" &&
-      paragraphCollapsesIntoPreviousParagraph(node, model.nodes[nodeIndex - 1])
-    ) {
-      continue;
-    }
-    if (node.type !== "paragraph") {
-      return false;
-    }
-    if (!paragraphIsSimpleTrailingSectionTailCandidate(node)) {
-      return false;
-    }
-
-    substantiveParagraphCount += 1;
-    if (substantiveParagraphCount > MAX_TRAILING_SECTION_TAIL_PARAGRAPHS) {
-      return false;
-    }
-
-    const directBeforeSpacingPx = paragraphBeforeSpacingPx(node);
-    const directAfterSpacingPx = paragraphAfterSpacingPx(node);
-    const nodeBeforeSpacingPx = resolveNodeBeforeSpacingPx(
-      nodeIndex,
-      node,
-      pageConsumedHeightPx + tailConsumedHeightPx
-    );
-    const nodeAfterSpacingPx = resolveNodeAfterSpacingPx(nodeIndex, node);
-    const rawNodeHeightPx = Math.max(
-      1,
-      estimateNodeHeightPx(nodeIndex, node, pageContentWidthPx) -
-        directBeforeSpacingPx -
-        directAfterSpacingPx +
-        nodeBeforeSpacingPx +
-        nodeAfterSpacingPx
-    );
-    const collapsedMarginPx =
-      pageConsumedHeightPx + tailConsumedHeightPx > 0
-        ? nodeBeforeSpacingPx - paragraphMarginContribution(
-            tailPreviousParagraphAfterPx,
-            nodeBeforeSpacingPx
-          )
-        : 0;
-    const effectiveNodeHeightPx = Math.max(
-      1,
-      rawNodeHeightPx - collapsedMarginPx
-    );
-    tailConsumedHeightPx += effectiveNodeHeightPx;
-    if (tailConsumedHeightPx - remainingHeightPx > MAX_TRAILING_SECTION_TAIL_OVERFLOW_PX) {
-      return false;
-    }
-    tailPreviousParagraphAfterPx = nodeAfterSpacingPx;
-  }
-
-  if (substantiveParagraphCount === 0) {
-    return false;
-  }
-
-  const overflowPx = tailConsumedHeightPx - remainingHeightPx;
-  return (
-    overflowPx > PAGE_OVERFLOW_TOLERANCE_PX &&
-    overflowPx <= MAX_TRAILING_SECTION_TAIL_OVERFLOW_PX
-  );
 }
 
 function paragraphDominantFontSizePt(
@@ -15157,13 +14809,6 @@ function collectDocxEstimatedOverflowBreakStartNodeIndexes(
   const metricsBySection = paginationMetricsBySection?.length
     ? paginationMetricsBySection
     : [fallbackMetrics];
-  const sectionStartPageBreakNodeIndexes =
-    collectDocxSectionStartPageBreakNodeIndexes(model);
-  const nextHardBreakStartNodeIndexByNodeIndex =
-    buildNextHardBreakStartNodeIndexLookup(
-      model.nodes.length,
-      hardBreakStartNodeIndexes
-    );
 
   let pageConsumedHeightPx = 0;
   let previousParagraphAfterPx = 0;
@@ -15406,43 +15051,9 @@ function collectDocxEstimatedOverflowBreakStartNodeIndexes(
         ? nodeAfterSpacingPx
         : 0)
     );
-    const canKeepTrailingSectionTailOnCurrentPage =
-      shouldKeepTrailingSectionTailOnCurrentPage(
-        model,
-        nodeIndex,
-        pageConsumedHeightPx,
-        previousParagraphAfterPx,
-        nodeMetrics.pageContentWidthPx,
-        currentPageContentHeightPx,
-        hardBreakStartNodeIndexes,
-        sectionStartPageBreakNodeIndexes,
-        nextHardBreakStartNodeIndexByNodeIndex,
-        (_candidateNodeIndex, candidateNode, candidatePageContentWidthPx) =>
-          estimateDocNodeHeightPx(
-            candidateNode,
-            candidatePageContentWidthPx,
-            numberingDefinitions,
-            nodeMetrics.docGridLinePitchPx, typography
-          ),
-        (candidateNodeIndex, candidateParagraph, consumedHeightPx) =>
-          effectiveParagraphBeforeSpacingPx(
-            model,
-            candidateNodeIndex,
-            candidateParagraph,
-            consumedHeightPx,
-            suppressSpacingBeforeAfterPageBreak
-          ),
-        (candidateNodeIndex, candidateParagraph) =>
-          effectiveParagraphAfterSpacingPx(
-            model,
-            candidateNodeIndex,
-            candidateParagraph
-          )
-      );
     if (
       pageConsumedHeightPx > 0 &&
-      requiredFitHeightPx > remainingHeightPx + PAGE_OVERFLOW_TOLERANCE_PX &&
-      !canKeepTrailingSectionTailOnCurrentPage
+      requiredFitHeightPx > remainingHeightPx + PAGE_OVERFLOW_TOLERANCE_PX
     ) {
       breaks.add(nodeIndex);
       pageConsumedHeightPx = 0;
@@ -16677,11 +16288,6 @@ export function buildDocumentPageNodeSegments(
     options?.precomputedNumberingLabels ?? buildParagraphNumberingLabels(model);
   const sectionStartPageBreakNodeIndexes =
     collectDocxSectionStartPageBreakNodeIndexes(model);
-  const nextHardBreakStartNodeIndexByNodeIndex =
-    buildNextHardBreakStartNodeIndexLookup(
-      model.nodes.length,
-      hardBreakStartNodeIndexes
-    );
   const estimatedRowHeightsByTableNodeIndex = new Map<number, number[]>();
   const measuredPageContentHeightsPxByPageIndex =
     options?.measuredPageContentHeightsPxByPageIndex;
@@ -17637,43 +17243,9 @@ export function buildDocumentPageNodeSegments(
         1,
         requiredHeightPx - (node.style?.keepNext === true ? 0 : afterSpacingPx)
       );
-      const canKeepTrailingSectionTailOnCurrentPage =
-        shouldKeepTrailingSectionTailOnCurrentPage(
-          model,
-          nodeIndex,
-          pageConsumedHeightPx,
-          previousParagraphAfterPx,
-          nodeMetrics.pageContentWidthPx,
-          currentPageContentHeightPx,
-          hardBreakStartNodeIndexes,
-          sectionStartPageBreakNodeIndexes,
-          nextHardBreakStartNodeIndexByNodeIndex,
-          (_candidateNodeIndex, candidateNode, candidatePageContentWidthPx) =>
-            estimateDocNodeHeightPx(
-              candidateNode,
-              candidatePageContentWidthPx,
-              numberingDefinitions,
-              nodeMetrics.docGridLinePitchPx, typography
-            ),
-          (candidateNodeIndex, candidateParagraph, consumedHeightPx) =>
-            effectiveParagraphBeforeSpacingPx(
-              model,
-              candidateNodeIndex,
-              candidateParagraph,
-              consumedHeightPx,
-              shouldSuppressSpacingAtPageBreaks
-            ),
-          (candidateNodeIndex, candidateParagraph) =>
-            effectiveParagraphAfterSpacingPx(
-              model,
-              candidateNodeIndex,
-              candidateParagraph
-            )
-        );
       if (
         pageConsumedHeightPx > 0 &&
-        requiredFitHeightPx > remainingHeightPx + pageOverflowTolerancePx &&
-        !canKeepTrailingSectionTailOnCurrentPage
+        requiredFitHeightPx > remainingHeightPx + pageOverflowTolerancePx
       ) {
         startNextPage();
         pageConsumedHeightPx = 0;
@@ -25546,6 +25118,32 @@ function updateEditedRowGridWidth(
   };
 }
 
+function updateSectionsAfterParagraphEdit(
+  model: DocModel,
+  startIndex: number,
+  endIndex: number,
+  newEndIndex: number
+): void {
+  const sections = model.metadata.sections;
+  if (!sections?.some(section => section.startNodeIndex > startIndex)) return;
+
+  // The last paragraph mark survives a replacement. Its section owns the
+  // merged text, starting where the first affected section used to start.
+  const updated: typeof sections = [];
+  for (const section of sections) {
+    const index = section.startNodeIndex;
+    if (index <= startIndex) {
+      updated.push(section);
+    } else if (index <= endIndex) {
+      const first = updated.pop();
+      updated.push({ ...section, startNodeIndex: first?.startNodeIndex ?? 0 });
+    } else {
+      updated.push({ ...section, startNodeIndex: index + newEndIndex - endIndex });
+    }
+  }
+  model.metadata = { ...model.metadata, sections: updated };
+}
+
 function paragraphMarkPropertiesFromTemplate(
   template?: ParagraphNode,
   preserveSource = false
@@ -33157,6 +32755,7 @@ export function useDocxEditor(
                 ],
               },
             ];
+            updateSectionsAfterParagraphEdit(next, 0, current.nodes.length - 1, 0);
             collapsedLocation = {
               kind: "paragraph",
               nodeIndex: 0,
@@ -33328,6 +32927,7 @@ export function useDocxEditor(
             const removeCount = removeEndIndex - removeStartIndex + 1;
             if (removeCount > 0) {
               next.nodes.splice(removeStartIndex, removeCount);
+              updateSectionsAfterParagraphEdit(next, removeStartIndex - 1, removeEndIndex, removeStartIndex - 1);
               compactedRemovedParagraphs = true;
             }
           } else if (
@@ -34440,6 +34040,7 @@ export function useDocxEditor(
             },
           ],
         });
+        updateSectionsAfterParagraphEdit(next, targetLocation.nodeIndex, targetLocation.nodeIndex, insertionIndex);
         insertedParagraphResult = {
           paragraphIndex: insertionIndex,
           caretOffset: insertedCaretOffset,
@@ -34650,14 +34251,8 @@ export function useDocxEditor(
         }
         if (containingTable) {
           containingTable.sourceXml = undefined;
-        } else if (next.metadata.sections?.some(section => section.startNodeIndex > targetParagraphIndex)) {
-          const delta = caretParagraphIndex - endIndex;
-          const sections = next.metadata.sections
-            .filter(section => section.startNodeIndex <= targetParagraphIndex || section.startNodeIndex >= endIndex)
-            .map(section => section.startNodeIndex > targetParagraphIndex
-              ? { ...section, startNodeIndex: section.startNodeIndex + delta }
-              : section);
-          next.metadata = { ...next.metadata, sections };
+        } else {
+          updateSectionsAfterParagraphEdit(next, targetParagraphIndex, endIndex, caretParagraphIndex);
         }
 
         splitResult = {
@@ -34708,7 +34303,7 @@ export function useDocxEditor(
           type: "table",
           blockId: allocateBlockId(),
           style: {
-            borders: createDefaultEditorTableBorders(),
+            borders: createTableGridBorders(),
           },
           rows: [
             {
@@ -36708,6 +36303,7 @@ export function useDocxEditor(
 
     return {
       agentRevisions,
+      getPackage: () => revisionPackage.current,
       getModel: () => canonicalEditorStateRef.current.model,
       getRevision: () => storeRevisionRef.current,
       getReadOnlyReason: () =>
@@ -40386,7 +39982,7 @@ export function DocxEditorViewer({
   const preview = React.useMemo(() => {
     if (hidePreview) return { model: liveEditor.model };
     try {
-      return { model: revisions?.project(liveEditor.model) ?? liveEditor.model };
+      return { model: revisions?.preview?.(liveEditor.model) ?? revisions?.project(liveEditor.model) ?? liveEditor.model };
     } catch (error) {
       return { model: liveEditor.model, error: error instanceof Error ? error.message : String(error) };
     }
@@ -41709,6 +41305,17 @@ export function DocxEditorViewer({
   if (!textEditPaginationMemo.current)
     textEditPaginationMemo.current = createTextEditPaginationMemo();
 
+  const [overflowLimits, setOverflowLimits] = React.useState<{
+    nodes: DocModel["nodes"];
+    context: string;
+    heights: number[];
+  }>();
+  const pageTextHeightLimits =
+    overflowLimits?.nodes === editor.model.nodes &&
+    overflowLimits.context === paginationMeasurementContextSignature
+      ? overflowLimits.heights
+      : undefined;
+
   const pageSegmentationPlan = React.useMemo<{
     pages: DocumentPageNodeSegment[][];
     useMeasuredPageContentHeightsForRender: boolean;
@@ -41742,6 +41349,7 @@ export function DocxEditorViewer({
             allowParagraphLineSplitting: true,
             suppressSpacingBeforeAfterPageBreak,
             pageOverflowTolerancePx: 0,
+            measuredPageContentHeightsPxByPageIndex: pageTextHeightLimits,
             precomputedTableRowHeightsByNodeIndex: precomputedPaginationMetrics.tableRowHeightsByNodeIndex,
             precomputedNumberingLabels: paragraphNumberingLabels,
           }
@@ -41812,8 +41420,15 @@ export function DocxEditorViewer({
           paginationSectionMetrics,
           editor.model.metadata.numberingDefinitions,
           editor.model.metadata.footnotes ?? [],
-          (pageContentHeightsOverride) =>
-            buildPagesWithHeights(pageContentHeightsOverride)
+          (pageContentHeightsOverride) => {
+            // Footnotes can further reduce available space, never restore
+            // space already ruled out by measured text at the page edge.
+            pageTextHeightLimits?.forEach((limit, index) => {
+              if (pageContentHeightsOverride && index < pageContentHeightsOverride.length)
+                pageContentHeightsOverride[index] = Math.min(pageContentHeightsOverride[index], limit);
+            });
+            return buildPagesWithHeights(pageContentHeightsOverride);
+          }
         );
       }
     );
@@ -41840,6 +41455,18 @@ export function DocxEditorViewer({
         paginationOptions?.strictLastRenderedParagraphStartBreaks ?? false
       );
     };
+    // A cached page count cannot justify placing text outside the sheet.
+    if (pageTextHeightLimits) {
+      const heights = measuredPageContentHeightsPxForPagination?.slice() ?? [];
+      pageTextHeightLimits.forEach((limit, index) => {
+        heights[index] = Math.min(heights[index] ?? Infinity, limit);
+      });
+      return {
+        pages: buildEstimatedPagesForInputs(tableMeasuredRowHeightsForPagination, heights, false),
+        useMeasuredPageContentHeightsForRender: true,
+        renderMeasuredPageContentHeightsPxByPageIndex: heights,
+      };
+    }
     const storedDocumentPageCount = editor.model.metadata.documentPageCount;
     const hardBreakCount = collectDocxHardPageBreakStartNodeIndexes(
       editor.model
@@ -42340,6 +41967,7 @@ export function DocxEditorViewer({
     dropCapMovePreview,
     disableMeasuredImportPagination,
     hasMeasuredBodyFooterOverlap,
+    pageTextHeightLimits,
     measuredPageContentHeightByIndex,
     measuredPageContentValidationByIndex,
     measuredParagraphOuterHeightsPxByNodeIndex,
@@ -43811,6 +43439,47 @@ export function DocxEditorViewer({
     visiblePageEndIndex,
     visiblePageStartIndex,
   ]);
+  React.useEffect(() => {
+    if (editor.isImporting || floatingMovePreview || dropCapMovePreview || typeof window === "undefined") return;
+    const frame = window.requestAnimationFrame(() => {
+      const zoom = resolveViewerMeasurementZoomScale(viewerRootRef.current, 1);
+      let heights: number[] | undefined;
+      for (const index of visiblePageIndexes) {
+        const page = pageElementsRef.current.get(index);
+        const body = pageBodyElementsRef.current.get(index);
+        if (!page || !body || page.scrollHeight <= page.clientHeight + 1) continue;
+        const sheet = page.getBoundingClientRect();
+        const readRect = createClippedBodyRectReader(body);
+        let bottom = sheet.bottom;
+        for (const host of body.querySelectorAll<HTMLElement>("[data-docx-paragraph-host]")) {
+          if (host.getBoundingClientRect().bottom <= bottom || !host.textContent?.trim() ||
+              host.closest(`[data-docx-image-location], [${PAGE_CONTENT_MEASUREMENT_IGNORE_ATTRIBUTE}="true"]`)) continue;
+          const rect = readRect(host);
+          if (rect.width && rect.height) bottom = Math.max(bottom, rect.bottom);
+        }
+        if (bottom <= sheet.bottom + zoom) continue;
+        const layout = pageSectionInfoByIndex[index]?.layout ?? documentLayout;
+        const available = layout.pageHeightPx - layout.marginsPx.top - layout.marginsPx.bottom;
+        const previous = pageTextHeightLimits?.[index] ?? available;
+        const excess = Math.ceil((bottom - sheet.bottom) / zoom);
+        const limit = Math.max(120, Math.floor(
+          Math.min(available - layout.marginsPx.bottom, previous) - excess
+        ));
+        if (limit >= previous) continue;
+        heights ??= pageTextHeightLimits?.slice() ?? [];
+        heights[index] = limit;
+      }
+      if (heights) setOverflowLimits({
+        nodes: editor.model.nodes, context: paginationMeasurementContextSignature, heights,
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [
+    editor.isImporting, editor.model.nodes, paginationMeasurementContextSignature,
+    pageTextHeightLimits, visiblePageIndexes, pageSectionInfoByIndex, documentLayout,
+    pageNodeSegmentsByPage, paginationMeasurementEpoch, resolveViewerMeasurementZoomScale,
+    floatingMovePreview, dropCapMovePreview,
+  ]);
   const pageStackVirtualSpacers = React.useMemo(() => {
     const pageWrapperWidthPxForIndex = (pageIndex: number): number => {
       const pageLayout =
@@ -43920,6 +43589,9 @@ export function DocxEditorViewer({
           )
         );
         const previousHeightPx = next.get(node.blockId);
+        // A paragraph moving between unequal columns can alternate between
+        // two heights. Keep the larger measurement during overflow recovery.
+        if (pageTextHeightLimits && previousHeightPx !== undefined && outerHeightPx < previousHeightPx) return;
         // 1px hysteresis: zoom-division rounding must not oscillate
         // measurements and churn pagination.
         if (
@@ -43938,6 +43610,7 @@ export function DocxEditorViewer({
     editor.isImporting,
     editor.documentLoadNonce,
     editor.model.nodes,
+    pageTextHeightLimits,
     pageNodeSegmentIdentityKeysByPage,
     paginationMeasurementEpoch,
     resolveViewerMeasurementZoomScale,

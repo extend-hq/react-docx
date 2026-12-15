@@ -1,8 +1,12 @@
 import { formattingSummary, layoutSummary } from "./format";
+import { drawingKind } from "./drawing-preview";
+import { describeFields, type DocxFieldView } from "./field-ops";
 import { pendingTextInsertions } from "@extend-ai/react-docx-editor-ops";
 import type {
   DocModel,
   HeadingLevel,
+  ImageRunNode,
+  TableBorderSet,
   TableNode,
   TableRowNode,
 } from "@extend-ai/react-docx-doc-model";
@@ -12,19 +16,49 @@ import {
   indexDocxBlocks,
   isStaleDocxBlockId,
   shortDocxBlockId,
+  storyOfBlock,
   deletedTableCells,
   type DocxBlockEntry,
   type DocxBlockIndex,
+  type DocxStory,
+  type DocxStoryLocation,
 } from "./blocks";
 import {
   protectedKindsInParagraph,
   protectedKindsInTableFrame,
 } from "./protect";
 import { foldForMatching, occurrencesOf, paragraphText } from "./text";
+import { tableLook } from "./table-ops";
 import { cellBackground } from "./table-shading";
 import type { DocxBlockId, DocxLossPolicy, DocxProtectedKind } from "./types";
 
-export interface DocxBlockView {
+function describeBorders(borders?: TableBorderSet) {
+  if (!borders) return;
+  const groups = new Map<string, string[]>();
+  for (const [edge, line] of Object.entries(borders)) {
+    if (!line) continue;
+    const detail = [line.type, line.sizeEighthPt == null ? undefined : line.sizeEighthPt / 8 + "pt", line.color]
+      .filter(Boolean).join("/");
+    const edges = groups.get(detail) ?? [];
+    edges.push(edge);
+    groups.set(detail, edges);
+  }
+  return Array.from(groups, ([line, edges]) => edges.join(",") + ":" + line).join(" ") || undefined;
+}
+
+export interface DocxPictureView {
+  index: number;
+  kind: string;
+  alt?: string;
+  widthPx?: number;
+  heightPx?: number;
+  wrap: string;
+  crop?: ImageRunNode["crop"];
+  chartData?: ImageRunNode["chartData"];
+  shape?: string;
+}
+
+export interface DocxBlockView extends Partial<DocxStoryLocation> {
   /** The block's id in its short form. */
   id: DocxBlockId;
   type: "paragraph" | "table";
@@ -47,11 +81,16 @@ export interface DocxBlockView {
   /** For a block inside a table: the table and the cell, counted from 1. */
   cell?: { table: DocxBlockId; row: number; column: number };
   images?: number;
+  pictures?: DocxPictureView[];
+  fields?: DocxFieldView[];
+  noteReferences?: { kind: "footnote" | "endnote"; id: number }[];
   /** Why this paragraph's text cannot be changed, when it cannot. */
   locked?: DocxProtectedKind[];
 }
 
 export interface DocxReadOptions extends DocxLossPolicy {
+  /** Defaults to the body. Shared parts appear just once. */
+  story?: DocxStory;
   /** Start at a block id or resume from a previous result's next cursor. */
   from?: DocxBlockId;
   /** Stop after about this many characters. Default 24000. */
@@ -70,7 +109,7 @@ export interface DocxReadResult {
   text: string;
   blocks: DocxBlockView[];
   /**
-   * Number of paragraphs and tables in the document body. Paragraphs inside
+   * Number of paragraphs and tables in the selected stories. Paragraphs inside
    * table cells are not counted, though a read lists them.
    */
   total: number;
@@ -79,12 +118,13 @@ export interface DocxReadResult {
 }
 
 export interface DocxFindOptions {
+  story?: DocxStory;
   caseSensitive?: boolean;
   /** Most matches to return. Default 50. */
   limit?: number;
 }
 
-export interface DocxFindMatch {
+export interface DocxFindMatch extends Partial<DocxStoryLocation> {
   block: DocxBlockId;
   cell?: DocxBlockView["cell"];
   continues?: DocxBlockId;
@@ -99,7 +139,7 @@ export interface DocxFindMatch {
 
 export interface DocxFindResult {
   matches: DocxFindMatch[];
-  /** Matches in the whole document, which may be more than were returned. */
+  /** Matches throughout the selected stories, which may be more than were returned. */
   total: number;
 }
 
@@ -151,11 +191,13 @@ function describeBlock(
   index: DocxBlockIndex,
   entry: DocxBlockEntry,
   options: DocxApplyOpsOptions,
-  frameIsProtected: (bodyIndex: number) => boolean
+  frameIsProtected: (table: TableNode) => boolean,
+  details = false
 ): DocxBlockView {
   const view: DocxBlockView = {
     id: shortDocxBlockId(index, entry.id),
     type: entry.node.type,
+    ...entry.story?.location,
   };
   if (entry.parent) {
     view.cell = cellLocation(index, entry.parent);
@@ -178,22 +220,43 @@ function describeBlock(
   if (paragraph.style?.numbering?.numId) {
     view.listLevel = paragraph.style.numbering.ilvl + 1;
   }
-  const images = paragraph.children.filter(
-    (child) => child.type === "image"
-  ).length;
-  if (images > 0) {
-    view.images = images;
+  for (const child of paragraph.children) {
+    if (child.type === "text" && child.noteReference) {
+      (view.noteReferences ??= []).push({ ...child.noteReference });
+    }
+    if (child.type !== "image") continue;
+    view.images = (view.images ?? 0) + 1;
+    if (!details) continue;
+    const pictures = view.pictures ??= [];
+    const { alt, widthPx, heightPx, chartData, floating } = child;
+    const crop = child.crop ?? child.presentation?.sourceRectangle;
+    const wrap = floating?.wrapType === "none"
+      ? floating.behindDocument ? "behindText" : "inFrontOfText"
+      : floating?.wrapType ?? "inline";
+    const kind = drawingKind(child) ?? child.semanticKind ?? "picture";
+    const shape = kind === "shape" && child.sourceXml?.match(/<a:prstGeom\b[^>]*\bprst=["']([^"']+)["']/)?.[1];
+    pictures.push({
+      index: pictures.length + 1, kind, alt, widthPx, heightPx,
+      wrap, ...(crop && Object.keys(crop).length && { crop: { ...crop } }),
+      ...(chartData && { chartData: structuredClone(chartData) }), ...(shape && { shape }),
+    });
+  }
+  if (details) {
+    const fields = describeFields(paragraph);
+    if (fields.length) view.fields = fields;
   }
   // Trying an edit on every paragraph would be wasteful: only the ones that
   // hold something worth protecting can turn out to be locked.
+  const owner = (entry.story?.nodes ?? model.nodes)[entry.bodyIndex];
   const worthChecking =
     protectedKindsInParagraph(paragraph).length > 0 ||
     paragraph.children.some(
       (child) => child.type === "text" && child.fieldInstruction !== undefined
     ) ||
-    (entry.cellPath !== undefined && frameIsProtected(entry.bodyIndex));
+    (entry.cellPath !== undefined && owner?.type === "table" && frameIsProtected(owner));
   if (worthChecking) {
-    const locked = textEditBlockers(model, index, entry, options);
+    const context = entry.story ? { ...model, nodes: entry.story.nodes } : model;
+    const locked = textEditBlockers(context, index, entry, options);
     if (locked.length > 0) {
       view.locked = locked;
     } else if (options.allowLoss !== "all" && !options.allowLoss?.includes("trackedChange") &&
@@ -204,8 +267,30 @@ function describeBlock(
   return view;
 }
 
-function renderBlock(view: DocxBlockView, depth: number, includeTable = false): string {
+function describePicture({ chartData, ...picture }: DocxPictureView): string {
+  const series = chartData?.series.slice(0, 5).map(({ name, chartType, points }) => {
+    const sample = points.slice(0, 20);
+    return {
+      name, chartType,
+      categories: sample.map(point => point.categories?.[0]?.label ?? point.x),
+      values: sample.map(point => point.value ?? point.y),
+      ...(sample.length < points.length && { totalPoints: points.length }),
+    };
+  });
+  return JSON.stringify({
+    ...picture, title: chartData?.title, series,
+    ...(chartData && chartData.series.length > 5 && { totalSeries: chartData.series.length }),
+  });
+}
+
+function renderBlock(view: DocxBlockView, depth: number, includeTable = false, detailLimit = 0): string {
   const tags: string[] = [];
+  if (view.story) tags.push("story=" + view.story);
+  if (view.sections) tags.push("sections=" + view.sections.join(","));
+  else if (view.section) tags.push("section=" + view.section);
+  if (view.variant) tags.push("variant=" + view.variant);
+  if (view.noteId !== undefined) tags.push("noteId=" + view.noteId);
+  for (const ref of view.noteReferences ?? []) tags.push(ref.kind + "=" + ref.id);
   if (view.cell && includeTable) tags.push("table=" + view.cell.table);
   if (view.type === "table") {
     tags.push(`table ${view.rows}x${view.columns}`);
@@ -229,6 +314,26 @@ function renderBlock(view: DocxBlockView, depth: number, includeTable = false): 
   if (view.locked) {
     tags.push(`locked:${view.locked.join(",")}`);
   }
+  if (detailLimit > 0) {
+    const add = (tag: string) => {
+      if (tag.length > detailLimit) {
+        tags.push(tag.slice(0, detailLimit - 1) + "…");
+        return false;
+      }
+      tags.push(tag);
+      detailLimit -= tag.length + 1;
+      return detailLimit > 0;
+    };
+    for (const picture of view.pictures ?? []) {
+      if (!add("image=" + describePicture(picture))) {
+        detailLimit = 0;
+        break;
+      }
+    }
+    for (const field of view.fields ?? []) {
+      if (detailLimit < 1 || !add("field=" + JSON.stringify(field))) break;
+    }
+  }
   const position = view.cell ? `r${view.cell.row}c${view.cell.column} ` : "";
   const label = `${"  ".repeat(depth)}${position}[${[view.id, ...tags].join(" ")}]`;
   if (view.preview) return label + " " + JSON.stringify(view.preview);
@@ -240,15 +345,21 @@ export function renderDocxBlocks(
   model: DocModel,
   ids: readonly DocxBlockId[],
   options: DocxApplyOpsOptions = {},
-  index = indexDocxBlocks(model)
+  supplied?: DocxBlockIndex
 ): string[] {
   const lines: string[] = [];
+  const index = supplied ?? indexDocxBlocks(model, ids.some(storyOfBlock) ? "all" : "body");
+  let extended: DocxBlockIndex | undefined;
   for (const id of ids) {
-    const entry = findDocxBlock(index, id);
+    let entry = findDocxBlock(extended ?? index, id);
+    if (!entry && supplied && !extended && storyOfBlock(id)) {
+      extended = indexDocxBlocks(model, "all");
+      entry = findDocxBlock(extended, id);
+    }
     if (entry) {
       lines.push(
         renderBlock(
-          describeBlock(model, index, entry, options, () => false),
+          describeBlock(model, extended ?? index, entry, options, () => false),
           0
         )
       );
@@ -258,7 +369,7 @@ export function renderDocxBlocks(
 }
 
 /**
- * The document as a model reads it: every paragraph and table of the body in
+ * The document as a model reads it: every paragraph and table in
  * order, each with the id an edit names it by. Empty paragraphs and cells are
  * included, because they are things an edit may want to fill.
  *
@@ -273,16 +384,16 @@ export function readDocx(
     throw new RangeError("The block limit must be a positive integer.");
   if (options.tables && (options.outline || ranges))
     throw new RangeError("Use tables separately from outline or page.");
-  const index = indexDocxBlocks(model);
-  const frames = new Map<number, boolean>();
+  if (ranges && options.story && options.story !== "body")
+    throw new RangeError("Only the document body can be read by page.");
+  const index = indexDocxBlocks(model, options.story);
+  const frames = new Map<TableNode, boolean>();
   const links = tableLinks(model, index);
-  const frameIsProtected = (bodyIndex: number): boolean => {
-    let known = frames.get(bodyIndex);
+  const frameIsProtected = (node: TableNode): boolean => {
+    let known = frames.get(node);
     if (known === undefined) {
-      const node = model.nodes[bodyIndex];
-      known =
-        node?.type === "table" && protectedKindsInTableFrame(node).length > 0;
-      frames.set(bodyIndex, known);
+      known = protectedKindsInTableFrame(node).length > 0;
+      frames.set(node, known);
     }
     return known;
   };
@@ -340,7 +451,7 @@ export function readDocx(
       next = shortDocxBlockId(index, entry.id);
       break;
     }
-    const view = describeBlock(model, index, entry, options, frameIsProtected);
+    const view = describeBlock(model, index, entry, options, frameIsProtected, options.formatting);
     const includeTable = !!view.cell && !shownTables.has(view.cell.table);
     if (view.cell) shownTables.add(view.cell.table);
     if (view.type === "table") shownTables.add(view.id);
@@ -363,14 +474,35 @@ export function readDocx(
       throw new RangeError("The read cursor or layout is outside the page text.");
     }
     if (view.text !== undefined) view.text = view.text.slice(startOffset, range?.end);
-    if (options.formatting && entry.node.type === "paragraph") {
+    if (options.formatting) {
       const p = entry.node;
       const parent = entry.parent;
       const owner = parent && index.byId.get(parent.table)?.node;
       const column = entry.depth === 1 ? entry.cellPath?.cellIndex : parent?.cellIndex;
-      const styles = {
+      const row = owner?.type === "table" && parent ? owner.rows[parent.rowIndex] : undefined;
+      const cell = column !== undefined ? row?.cells[column]?.style : undefined;
+      const styles = p.type === "table" ? {
+        styleId: p.style?.styleId,
+        alignment: p.style?.alignment,
+        layout: p.style?.layout,
+        widthTwips: p.style?.widthTwips,
+        borders: describeBorders(p.style?.borders),
+        look: JSON.stringify(tableLook(p.style)),
+        cellSpacingTwips: p.style?.cellSpacingTwips,
+        cellMarginTwips: JSON.stringify(p.style?.cellMarginTwips),
+        columnWidthsTwips: p.style?.columnWidthsTwips,
+      } : {
         cellFill: owner?.type === "table" && parent && column !== undefined
           ? cellBackground(owner, parent.rowIndex, column) : undefined,
+        cellBorders: describeBorders(cell?.borders),
+        cellMarginTwips: JSON.stringify(cell?.marginTwips),
+        rowHeightTwips: row?.style?.heightTwips,
+        isHeader: row?.style?.isHeader,
+        gridSpan: cell?.gridSpan,
+        rowSpan: cell?.rowSpan,
+        vMergeContinuation: cell?.vMergeContinuation,
+        cellVerticalAlign: cell?.verticalAlign,
+        styleId: p.style?.styleId,
         align: p.style?.align,
         ...layoutSummary(model, p),
         ...formattingSummary(p, startOffset, range?.end),
@@ -383,7 +515,8 @@ export function readDocx(
       if (label && limit > 8)
         view.formatting = label.length > limit ? label.slice(0, limit - 1) + "…" : label;
     }
-    let line = renderBlock(view, depth, includeTable);
+    const detailLimit = options.formatting ? Math.min(4000, Math.floor(budget / 2)) : 0;
+    let line = renderBlock(view, depth, includeTable, detailLimit);
     if (blocks.length > 0 && used + line.length > budget) {
       next = view.id;
       break;
@@ -399,7 +532,7 @@ export function readDocx(
         }
         if (end < view.text.length) next = `@${startOffset + end}:${view.id}`;
         view.text = view.text.slice(0, end);
-        line = renderBlock(view, depth, includeTable);
+        line = renderBlock(view, depth, includeTable, detailLimit);
       }
     }
     if (range) {
@@ -415,7 +548,9 @@ export function readDocx(
   return {
     text: lines.join("\n"),
     blocks,
-    total: model.nodes.length,
+    total: options.story && options.story !== "body"
+      ? index.entries.reduce((n, entry) => n + Number(entry.depth === 0), 0)
+      : model.nodes.length,
     ...(next === undefined ? {} : { next }),
   };
 }
@@ -431,7 +566,7 @@ function foldCase(value: string): string {
 }
 
 /**
- * Finds text in the body's paragraphs. Each match comes back as the exact text
+ * Finds text in the selected stories. Each match comes back as the exact text
  * the document holds, with the block and occurrence an edit needs to name it.
  */
 export function findInDocx(
@@ -445,7 +580,7 @@ export function findInDocx(
       : foldCase(foldForMatching(value));
   const needle = fold(query);
   const limit = options.limit ?? DEFAULT_FIND_LIMIT;
-  const index = indexDocxBlocks(model);
+  const index = indexDocxBlocks(model, options.story);
   const matches: DocxFindMatch[] = [];
   const links = tableLinks(model, index);
   let total = 0;
@@ -469,6 +604,7 @@ export function findInDocx(
       const contextEnd = Math.min(text.length, end + CONTEXT_CHARS);
       matches.push({
         block: shortDocxBlockId(index, entry.id),
+        ...entry.story?.location,
         ...(entry.parent && { cell: cellLocation(index, entry.parent), ...links.get(entry.parent.table) }),
         text: matched,
         occurrence:

@@ -1,4 +1,17 @@
-import type { TableNode, TableRowNode } from "./types";
+import type { TableBorderSet, TableBorderStyle, TableNode, TableRowNode } from "./types";
+
+export function createTableGridBorders(
+  line: TableBorderStyle = { type: "single", sizeEighthPt: 4, color: "#d1d5db" }
+): TableBorderSet {
+  return {
+    top: { ...line },
+    right: { ...line },
+    bottom: { ...line },
+    left: { ...line },
+    insideH: { ...line },
+    insideV: { ...line },
+  };
+}
 
 /** The parent grid bounds skipped-column counts without changing their source values. */
 export function tableGridColumnBound(table: Pick<TableNode, "style" | "rows">): number {

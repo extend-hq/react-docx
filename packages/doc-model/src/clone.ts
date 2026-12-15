@@ -204,6 +204,7 @@ function cloneParagraph(paragraph: ParagraphNode): ParagraphNode {
     sourceParagraphMarkPropertiesXml: paragraph.sourceParagraphMarkPropertiesXml,
     paragraphMarkDeleted: paragraph.paragraphMarkDeleted,
     sourceXml: paragraph.sourceXml,
+    bookmarks: paragraph.bookmarks?.map((bookmark) => ({ ...bookmark })),
     commentRanges: paragraph.commentRanges?.map((range) => ({ ...range })),
     reviewContent: paragraph.reviewContent?.map((fragment) => ({
       sourceXml: fragment.sourceXml,
@@ -416,6 +417,7 @@ function cloneTable(table: TableNode): TableNode {
       ? {
           styleId: table.style.styleId,
           sourceStyleId: table.style.sourceStyleId,
+          sourceLook: table.style.sourceLook ? { ...table.style.sourceLook } : undefined,
           widthTwips: table.style.widthTwips,
           preferredWidth: cloneTablePreferredWidth(table.style.preferredWidth),
           sourceWidth: cloneTableWidthSource(table.style.sourceWidth),
@@ -556,6 +558,15 @@ export function cloneDocModel(model: DocModel): DocModel {
       compatibility: model.metadata.compatibility
         ? { ...model.metadata.compatibility }
         : undefined,
+      headerFooterEdits: model.metadata.headerFooterEdits?.map(edit => ({ ...edit })),
+      deletedNoteIds: model.metadata.deletedNoteIds && {
+        footnote: model.metadata.deletedNoteIds.footnote?.slice(),
+        endnote: model.metadata.deletedNoteIds.endnote?.slice(),
+      },
+      commentEdits: model.metadata.commentEdits && {
+        deletedIds: [...model.metadata.commentEdits.deletedIds],
+        editedIds: [...model.metadata.commentEdits.editedIds],
+      },
       footnotes: model.metadata.footnotes?.map((note) => ({
         ...note,
         nodes: note.nodes?.map(cloneDocNode),

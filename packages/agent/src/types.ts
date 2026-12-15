@@ -17,12 +17,12 @@ import type {
 
 /**
  * A paragraph or table, named by the `blockId` it carries in the model. These
- * are the ids `extractDocumentBlocks` reports, so a citation, a highlight and
- * an edit all name a block the same way.
+ * are the ids reported by the read and find tools. Outside the body the id
+ * also identifies the containing story.
  *
  * Where an id is taken in, its short form is accepted too. That is what a
- * model is shown: a tag for this copy of the file and the block's place in
- * it, such as "7f2/12". Results and events always carry the full id.
+ * model is shown, with a tag identifying the current copy of the document.
+ * Results and events always carry the full id.
  */
 export type DocxBlockId = string;
 
@@ -56,6 +56,7 @@ export interface DocxNewParagraph {
 }
 
 export type DocxOp =
+  | import("./extra-ops").ExtraOp
   | ({ op: "splitParagraph"; ids?: DocxBlockId[] } & DocxTextTarget)
   | { op: "joinParagraphs"; block: DocxBlockId; next: DocxBlockId; text?: string }
   | ({ op: "formatText"; style: DocxTextStyle } & DocxBlockTarget)
@@ -73,6 +74,7 @@ export type DocxOp =
       before?: DocxBlockId;
       after?: DocxBlockId;
       rows: string[][];
+      table?: import("./table-ops").TableSettings;
       ids?: DocxBlockId[];
     }
   | {
@@ -275,6 +277,9 @@ export interface DocxViewContext {
 }
 
 export interface DocxAgentSession {
+  /** Model including native revisions for review discovery. */
+  getReviewModel?(): DocModel;
+  getPackage?(): import("@extend-ai/react-docx-ooxml-core").OoxmlPackage | undefined;
   /**
    * The loss this session's edits are allowed to cause. Reads use it too, so
    * that a block is shown as locked exactly when an edit to it would be

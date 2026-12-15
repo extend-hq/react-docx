@@ -1,8 +1,8 @@
+import { formatNewTable, parseTableSettings } from "./table-ops";
 import {
   allocateBlockId,
   type DocModel,
   type DocNode,
-  type DocumentSection,
   type HeadingLevel,
   type ParagraphAlignment,
   type ParagraphNode,
@@ -22,10 +22,10 @@ import {
 } from "@extend-ai/react-docx-editor-ops";
 import {
   findDocxBlock,
-  isStaleDocxBlockId,
   indexDocxBlocks,
   paragraphAtCellPath,
   shortDocxBlockId,
+  storyOfBlock,
   type DocxBlockEntry,
   type DocxBlockIndex,
 } from "./blocks";
@@ -37,18 +37,28 @@ import {
   protectedTableContents,
   withoutAllowed,
 } from "./protect";
+import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
+import { applyExtra, OP_NAMES, isExtraOp, isExtraName, parseExtra } from "./extra-ops";
+import { runCellOp } from "./cell-blocks";
+import { guardNoteReferences } from "./note-ops";
+import { addAnchoredComment } from "./review-ops";
+import { runStoryOp, updateStory } from "./stories";
+import {
+  allocateIds, blockId, documentText, invalid, isRecord, OpFailure, parseQuote, quoteTarget,
+  refuseLoss, requireBlock, requireBodyBlock, requireParagraph, shiftSections, unchanged,
+  withBody, type Step,
+} from "./op-core";
 import { changeLayout, formatRuns, paragraphLayout, textStyle } from "./format";
 import { formatSource } from "./source-format";
 import { splitParagraphSource } from "./split-paragraph";
 import { replaceNestedTable, shadeTable } from "./table-shading";
-import { anchoredChildren, locateQuote, paragraphText } from "./text";
+import { anchoredChildren, paragraphText } from "./text";
 import type {
   DocxBlockId,
   DocxLossPolicy,
   DocxNewParagraph,
   DocxOp,
   DocxOpError,
-  DocxOpErrorCode,
   DocxOpResult,
   DocxProtectedKind,
   DocxRefusalMode,
@@ -56,6 +66,7 @@ import type {
 
 export interface DocxApplyOpsOptions extends DocxLossPolicy {
   onRefusal?: DocxRefusalMode;
+  basePackage?: OoxmlPackage;
 }
 
 /** A run of body blocks added or taken away, for remapping a caret. */
@@ -81,98 +92,8 @@ export type DocxApplyOpsResult =
     }
   | { ok: false; error: DocxOpError };
 
-class OpFailure extends Error {
-  constructor(
-    readonly code: DocxOpErrorCode,
-    message: string,
-    readonly detail: Pick<DocxOpError, "block" | "protected" | "insertions" | "replacement"> = {}
-  ) {
-    super(message);
-  }
-}
-
-interface Step {
-  model: DocModel;
-  result: Omit<DocxOpResult, "index">;
-  rewritten?: DocxBlockId[];
-  bodyEdit?: DocxBodyEdit;
-}
-
-export const OP_NAMES = [
-  "replaceText",
-  "setText",
-  "insertParagraphs",
-  "deleteBlock",
-  "setParagraphStyle",
-  "formatText",
-  "insertTable",
-  "editTable",
-  "formatTableCells",
-  "addComment",
-  "splitParagraph",
-  "joinParagraphs",
-] as const;
+export { OP_NAMES } from "./extra-ops";
 const ALIGNMENTS = ["left", "center", "right", "justify"] as const;
-const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
-const MESSAGE_TEXT_LIMIT = 240;
-
-function invalid(message: string): OpFailure {
-  return new OpFailure("invalid_op", message);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function quoted(text: string): string {
-  return JSON.stringify(
-    text.length > MESSAGE_TEXT_LIMIT
-      ? `${text.slice(0, MESSAGE_TEXT_LIMIT)}…`
-      : text
-  );
-}
-
-function blockId(
-  source: Record<string, unknown>,
-  key: string,
-  required: true
-): string;
-function blockId(
-  source: Record<string, unknown>,
-  key: string,
-  required: false
-): string | undefined;
-function blockId(
-  source: Record<string, unknown>,
-  key: string,
-  required: boolean
-): string | undefined {
-  const value = source[key];
-  if ((value === undefined || value === null) && !required) {
-    return undefined;
-  }
-  if (typeof value !== "string" || value.length === 0) {
-    throw invalid(
-      `"${key}" must be a block id, copied from a read or find result.`
-    );
-  }
-  return value;
-}
-
-function documentText(source: Record<string, unknown>, key: string): string {
-  const value = source[key];
-  if (typeof value !== "string") {
-    throw invalid(`"${key}" must be a string.`);
-  }
-  const text = value.replace(/\r\n?/g, "\n");
-  if (CONTROL_CHARACTERS.test(text)) {
-    throw invalid(
-      `"${key}" contains control characters, which a document cannot hold.`
-    );
-  }
-  return text;
-}
-
 function headingLevel(value: unknown): HeadingLevel {
   if (
     typeof value !== "number" ||
@@ -209,33 +130,12 @@ function newParagraphSpec(value: unknown): DocxNewParagraph {
   };
 }
 
-function parseQuote(value: Record<string, unknown>) {
-  const find = documentText(value, "find");
-  if (!find) {
-    throw invalid(
-      '"find" must quote the text to replace. To fill an empty paragraph use setText.'
-    );
-  }
-  const occurrence = value.occurrence;
-  if (
-    occurrence !== undefined &&
-    occurrence !== null &&
-    (typeof occurrence !== "number" || !Number.isInteger(occurrence) || occurrence < 1)
-  ) {
-    throw invalid('"occurrence" must be a whole number, starting at 1.');
-  }
-  return {
-    block: blockId(value, "block", true),
-    find,
-    ...(typeof occurrence === "number" ? { occurrence } : {}),
-  };
-}
-
 /** Checks an op that may have come straight from a model. */
 function parseOp(value: unknown): DocxOp {
   if (!isRecord(value)) {
     throw invalid('Each edit must be an object with an "op" field.');
   }
+  if (isExtraName(value.op)) return parseExtra(value, value.op);
   switch (value.op) {
     case "insertAtOffset": {
       if (
@@ -322,7 +222,10 @@ function parseOp(value: unknown): DocxOp {
           rows.some((r) => !Array.isArray(r) || r.length !== columns)
         )
           throw invalid("Supply a rectangular array of rows with 1 to 63 text cells each.");
-        return { op: value.op, before, after, rows: rows.map((r) => r.map(cell)), ...pinned };
+        return {
+          op: value.op, before, after, rows: rows.map((r) => r.map(cell)), ...pinned,
+          ...(value.table != null && { table: parseTableSettings(value.table) }),
+        };
       }
       const { action, index, values } = value;
       if (
@@ -425,56 +328,6 @@ function parseOp(value: unknown): DocxOp {
         `Unknown op ${JSON.stringify(value.op)}. Use one of ${OP_NAMES.join(", ")}.`
       );
   }
-}
-
-function requireBlock(index: DocxBlockIndex, ref: DocxBlockId): DocxBlockEntry {
-  const entry = findDocxBlock(index, ref);
-  if (!entry) {
-    throw new OpFailure(
-      "block_not_found",
-      isStaleDocxBlockId(index, ref)
-        ? `No block has the id ${JSON.stringify(ref)}. It was given out for an earlier copy of this document, and ids do not carry over from one copy to the next. Read the document again and use the ids from that read.`
-        : `No block has the id ${JSON.stringify(ref)}. Ids come from the read and find tools. Only blocks in the document body can be edited, and a deleted block's id is gone.`,
-      { block: ref }
-    );
-  }
-  return entry;
-}
-
-function requireParagraph(
-  index: DocxBlockIndex,
-  ref: DocxBlockId
-): DocxBlockEntry & { node: ParagraphNode } {
-  const entry = requireBlock(index, ref);
-  if (entry.node.type !== "paragraph") {
-    throw new OpFailure(
-      "unsupported_target",
-      `${shortDocxBlockId(index, entry.id)} is a table. Name a paragraph inside one of its cells; the read tool lists them.`,
-      { block: entry.id }
-    );
-  }
-  return entry as DocxBlockEntry & { node: ParagraphNode };
-}
-
-function refuseLoss(
-  kinds: readonly DocxProtectedKind[],
-  options: DocxApplyOpsOptions,
-  index: DocxBlockIndex,
-  entry: DocxBlockEntry
-): void {
-  const blocked = withoutAllowed(kinds, options.allowLoss);
-  if (blocked.length === 0) {
-    return;
-  }
-  throw new OpFailure(
-    "protected_content",
-    `Changing ${shortDocxBlockId(index, entry.id)} would remove ${describeProtectedKinds(blocked)} from the document, so the edit was refused. Leave this block as it is, and tell the user it was not changed and why.`,
-    { block: entry.id, protected: blocked }
-  );
-}
-
-function unchanged(op: DocxOp["op"], model: DocModel): Step {
-  return { model, result: { op, changed: [], created: [], removed: [] } };
 }
 
 function editText(
@@ -607,44 +460,6 @@ function editText(
   };
 }
 
-function quoteTarget(
-  model: DocModel,
-  op: { block: string; find?: string; occurrence?: number },
-  index = indexDocxBlocks(model)
-) {
-  const entry = requireParagraph(index, op.block);
-  const name = shortDocxBlockId(index, entry.id);
-  const text = paragraphText(entry.node);
-  if (op.find === undefined)
-    return { index, entry, text, located: { start: 0, end: text.length } };
-  const located = locateQuote(text, op.find, op.occurrence);
-  if (!located.ok) {
-    if (located.code === "text_ambiguous") {
-      throw new OpFailure(
-        "text_ambiguous",
-        `The text ${quoted(op.find)} occurs ${
-          located.count
-        } times in ${name}. Quote more of the text around it so that it matches once, or pass "occurrence" (1 to ${
-          located.count
-        }).`,
-        { block: entry.id }
-      );
-    }
-    throw new OpFailure(
-      "text_not_found",
-      located.count > 0
-        ? `The text ${quoted(op.find)} occurs only ${located.count} time${
-            located.count === 1 ? "" : "s"
-          } in ${name}, so there is no occurrence ${op.occurrence}.`
-        : `The text ${quoted(op.find)} is not in ${name}, whose text is now ${quoted(
-            text
-          )}. Quote from that.`,
-      { block: entry.id }
-    );
-  }
-  return { index, entry, text, located };
-}
-
 function replaceText(
   model: DocModel,
   op: Extract<DocxOp, { op: "replaceText" }>,
@@ -679,7 +494,7 @@ export function acceptDocxTextInsertion(
   block: DocxBlockId,
   expected: { id: string; author?: string; text: string }
 ): DocModel | undefined {
-  const entry = findDocxBlock(indexDocxBlocks(model), block);
+  const entry = findDocxBlock(indexDocxBlocks(model, storyOfBlock(block)), block);
   if (entry?.node.type !== "paragraph" || !entry.node.sourceXml) return;
   const paragraph = entry.node;
   const matches = pendingTextInsertions(paragraph).filter(item => item.id === expected.id);
@@ -688,15 +503,24 @@ export function acceptDocxTextInsertion(
   const xml = paragraph.sourceXml!;
   const { start, openEnd, closeStart, end } = match.element;
   const updated = { ...paragraph, sourceXml: xml.slice(0, start) + xml.slice(openEnd, closeStart) + xml.slice(end) };
+  const owner = entry.story ? { ...model, nodes: entry.story.nodes } : model;
+  let nodes: DocNode[];
   if (entry.cellPath) {
     const { rowIndex, cellIndex } = entry.cellPath;
-    const next = replaceTableCellParagraph(model, entry.bodyIndex, rowIndex, cellIndex, paragraph, updated);
-    if (next === model || !next.nodes[entry.bodyIndex]?.sourceXml) return;
-    return next;
+    const next = replaceTableCellParagraph(owner, entry.bodyIndex, rowIndex, cellIndex, paragraph, updated);
+    if (next === owner || !next.nodes[entry.bodyIndex]?.sourceXml) return;
+    nodes = next.nodes;
+  } else {
+    nodes = owner.nodes.slice();
+    nodes[entry.bodyIndex] = updated;
   }
-  const nodes = model.nodes.slice();
-  nodes[entry.bodyIndex] = updated;
-  return { ...model, nodes };
+  if (!entry.story) return { ...model, nodes };
+  try {
+    return updateStory(model, entry.story, nodes);
+  } catch (error) {
+    if (!(error instanceof OpFailure)) throw error;
+    return;
+  }
 }
 
 function clonePlain<T>(value: T): T {
@@ -1013,54 +837,6 @@ function newParagraph(
   };
 }
 
-/**
- * Sections are recorded by the index of their first block. A section that
- * starts exactly where blocks are added keeps its start, so the new blocks
- * join it: that is where they land in the saved file too, after the previous
- * section's closing paragraph.
- */
-function shiftSections(
-  model: DocModel,
-  position: number,
-  delta: number
-): DocumentSection[] | undefined {
-  const sections = model.metadata.sections;
-  if (!sections?.some((section) => section.startNodeIndex > position)) {
-    return sections;
-  }
-  return sections.map((section) =>
-    section.startNodeIndex > position
-      ? { ...section, startNodeIndex: section.startNodeIndex + delta }
-      : section
-  );
-}
-
-function withBody(
-  model: DocModel,
-  nodes: DocNode[],
-  sections: DocumentSection[] | undefined
-): DocModel {
-  return sections === model.metadata.sections
-    ? { ...model, nodes }
-    : { ...model, nodes, metadata: { ...model.metadata, sections } };
-}
-
-function requireBodyBlock(
-  index: DocxBlockIndex,
-  ref: DocxBlockId,
-  refusal: string
-): DocxBlockEntry {
-  const entry = requireBlock(index, ref);
-  if (entry.depth > 0) {
-    throw new OpFailure(
-      "unsupported_target",
-      `${shortDocxBlockId(index, entry.id)} is inside a table. ${refusal}`,
-      { block: entry.id }
-    );
-  }
-  return entry;
-}
-
 function insertParagraphs(
   model: DocModel,
   op: Extract<DocxOp, { op: "insertParagraphs" }>,
@@ -1074,7 +850,7 @@ function insertParagraphs(
       : requireBodyBlock(
           index,
           anchorRef,
-          "Paragraphs cannot be added inside table cells yet."
+          "Cannot place paragraphs at this cell boundary."
         );
   const position = !anchor
     ? model.nodes.length
@@ -1089,25 +865,9 @@ function insertParagraphs(
     op.before === undefined
   );
 
-  const taken = op.ids?.find(
-    (id, at) => findDocxBlock(index, id) || op.ids!.indexOf(id) !== at
-  );
-  if (taken !== undefined) {
-    throw invalid(`The id ${JSON.stringify(taken)} already names a block.`);
-  }
-  // A document rebuilt from a stored list of edits holds ids this process has
-  // not counted past yet, so a new id is checked against the ones in use.
-  const used = new Set<DocxBlockId>(op.ids);
-  const freshId = (): DocxBlockId => {
-    let id = allocateBlockId();
-    while (index.byId.has(id) || used.has(id)) {
-      id = allocateBlockId();
-    }
-    used.add(id);
-    return id;
-  };
+  const ids = allocateIds(index, op.paragraphs.length, op.ids);
   const created = op.paragraphs.map((spec, at) =>
-    newParagraph(model, look, spec, op.ids?.[at] ?? freshId(), spacing)
+    newParagraph(model, look, spec, ids[at]!, spacing)
   );
 
   const nodes = [
@@ -1195,7 +955,7 @@ function deleteBlock(
   const entry = requireBodyBlock(
     index,
     op.block,
-    "Blocks inside tables cannot be deleted yet; to empty a paragraph, set its text to an empty string."
+    "To empty a cell, set its final paragraph to an empty string."
   );
   const name = shortDocxBlockId(index, entry.id);
   const position = entry.bodyIndex;
@@ -1254,7 +1014,7 @@ function splitParagraph(
   if (!located.start || entry.depth)
     throw new OpFailure(
       "unsupported_target",
-      "Quote the beginning of the second part inside a body paragraph."
+      "Quote the beginning of the second part inside a paragraph."
     );
   const result = insertAtOffset(
     model,
@@ -1393,7 +1153,7 @@ function formatText(
 function addComment(model: DocModel, op: Extract<DocxOp, { op: "addComment" }>): Step {
   const { entry, located } = quoteTarget(model, op);
   const result =
-    !entry.depth &&
+    !entry.depth && !model.metadata.commentEdits?.deletedIds.length &&
     createParagraphComment(model, {
       nodeIndex: entry.bodyIndex,
       startOffset: located.start,
@@ -1402,11 +1162,7 @@ function addComment(model: DocModel, op: Extract<DocxOp, { op: "addComment" }>):
       author: op.author ?? "Assistant",
     });
   if (!result || !result.ok)
-    throw new OpFailure(
-      "unsupported_target",
-      "Comments need a nonempty range in an unannotated body paragraph with simple text runs.",
-      { block: entry.id }
-    );
+    return addAnchoredComment(model, entry, located, op.text, op.author ?? "Assistant");
   return {
     model: result.model,
     result: { op: op.op, changed: [entry.id], created: [], removed: [] },
@@ -1459,17 +1215,11 @@ function tableEdit(
       ? requireBodyBlock(index, ref, "Use a body block to place a table.").bodyIndex +
         (op.after ? 1 : 0)
       : nodes.length;
-    const table: TableNode = {
+    const table = formatNewTable({
       type: "table",
       blockId: id(),
-      style: {
-        layout: "autofit",
-        columnWidthsTwips: Array(op.rows[0]!.length).fill(
-          Math.floor(8640 / op.rows[0]!.length)
-        ),
-      },
       rows: op.rows.map((row) => ({ type: "table-row", cells: row.map((v) => cell(v)) })),
-    };
+    }, op.table, model, options);
     if (op.ids && op.ids.length !== created.length)
       throw invalid("Unexpected table block ids.");
     nodes.splice(position, 0, table);
@@ -1479,7 +1229,7 @@ function tableEdit(
       bodyEdit: { index: position, inserted: 1, removed: 0 },
     };
   }
-  const entry = requireBodyBlock(index, op.block, "Only top-level tables can be resized.");
+  const entry = requireBodyBlock(index, op.block, "Cannot locate the selected nested table in its cell.");
   const table = entry.node;
   if (table.type !== "table")
     throw new OpFailure("unsupported_target", "Give the table id, not a paragraph id.");
@@ -1614,6 +1364,23 @@ function runOp(
   options: DocxApplyOpsOptions,
   batch: { spacing?: ParagraphStyle["spacing"]; textIndex?: DocxBlockIndex }
 ): Step {
+  const localBody = (local: DocModel, edit: DocxOp) => runBody(local, edit, options, {});
+  const localStory = (local: DocModel, edit: DocxOp) =>
+    runCellOp(local, edit, options, localBody) ?? localBody(local, edit);
+  const step = runStoryOp(model, op, options, localStory) ?? runCellOp(model, op, options, localBody);
+  if (step) {
+    batch.textIndex = undefined;
+    return step;
+  }
+  return runBody(model, op, options, batch);
+}
+
+function runBody(
+  model: DocModel,
+  op: DocxOp,
+  options: DocxApplyOpsOptions,
+  batch: { spacing?: ParagraphStyle["spacing"]; textIndex?: DocxBlockIndex }
+): Step {
   if (op.op === "replaceText" || op.op === "setText") {
     // Text edits keep body positions stable. A cell edit may replace a whole
     // table and invalidate the entries for its other paragraphs.
@@ -1629,6 +1396,7 @@ function runOp(
     return step;
   }
   batch.textIndex = undefined;
+  if (isExtraOp(op)) return applyExtra(model, op, options);
   switch (op.op) {
     case "formatTableCells": {
       const index = indexDocxBlocks(model);
@@ -1688,7 +1456,7 @@ export function applyDocxOpsWithSteps(
   model: DocModel,
   ops: readonly unknown[],
   options: DocxApplyOpsOptions,
-  onStep?: (op: DocxOp, before: DocModel) => void
+  onStep?: (op: DocxOp, before: DocModel, after: DocModel, result: Step["result"]) => void
 ): DocxApplyOpsResult {
   if (!Array.isArray(ops)) {
     return {
@@ -1707,33 +1475,53 @@ export function applyDocxOpsWithSteps(
   const bodyEdits: DocxBodyEdit[] = [];
   const refused: DocxOpError[] = [];
   // A skipped deletion must not leave a second table beside the protected one.
-  const replacements = new Map<number, string>();
+  const hasTableInsert = ops.some(op => isRecord(op) &&
+    (op.op === "insertTable" || op.op === "insertHtml" || op.op === "insertOoxml"));
+  const replacements = new Map<DocNode[], Map<number, string>>();
   let initial: DocxBlockIndex | undefined;
-  if (options.onRefusal === "skip" && ops.some(op => isRecord(op) && op.op === "insertTable")) {
-    initial = indexDocxBlocks(model);
+  const siblings = (entry: DocxBlockEntry) => {
+    if (!entry.parent) return entry.story?.nodes ?? model.nodes;
+    const { table, rowIndex } = entry.parent;
+    const parent = initial?.byId.get(table)?.node;
+    return parent?.type === "table"
+      ? parent.rows[rowIndex]?.cells.find(cell => cell.nodes.includes(entry.node))?.nodes
+      : undefined;
+  };
+  if (options.onRefusal === "skip" && hasTableInsert && ops.some(op => isRecord(op) && op.op === "deleteBlock")) {
+    initial = indexDocxBlocks(model, "all");
     for (const op of ops) {
       if (!isRecord(op) || op.op !== "deleteBlock" || typeof op.block !== "string") continue;
       const entry = findDocxBlock(initial, op.block);
-      if (entry?.node.type === "table" && withoutAllowed(protectedTableContents(entry.node), options.allowLoss).length) {
-        replacements.set(entry.bodyIndex, entry.id);
-        replacements.set(entry.bodyIndex + 1, entry.id);
-      }
+      if (entry?.node.type !== "table" || !withoutAllowed(protectedTableContents(entry.node), options.allowLoss).length) continue;
+      const nodes = siblings(entry);
+      if (!nodes) continue;
+      const position = entry.parent ? nodes.indexOf(entry.node) : entry.bodyIndex;
+      const blocked = replacements.get(nodes) ?? new Map<number, string>();
+      blocked.set(position, entry.id);
+      blocked.set(position + 1, entry.id);
+      replacements.set(nodes, blocked);
     }
   }
   for (let at = 0; at < ops.length; at += 1) {
     try {
       const op = parseOp(ops[at]);
-      if (op.op === "insertTable" && initial && replacements.size) {
+      if (initial && replacements.size && (op.op === "insertTable" ||
+        (op.op === "insertHtml" && /<table\b/i.test(op.rich.html)) ||
+        (op.op === "insertOoxml" && /<w:tbl\b/.test(op.rich.ooxml)))) {
         const ref = op.before ?? op.after;
         const anchor = ref ? findDocxBlock(initial, ref) : undefined;
-        const position = anchor ? anchor.bodyIndex + (op.after ? 1 : 0) : model.nodes.length;
-        const block = (!ref || anchor) && replacements.get(position);
+        const nodes = anchor ? siblings(anchor) : !ref ? model.nodes : undefined;
+        const position = anchor && nodes
+          ? (anchor.parent ? nodes.indexOf(anchor.node) : anchor.bodyIndex) + (op.after ? 1 : 0)
+          : model.nodes.length;
+        const block = nodes && replacements.get(nodes)?.get(position);
         if (block) {
           throw new OpFailure("protected_content", "Cannot replace a protected table. Edit the text in its existing cells.", { block });
         }
       }
       const step = runOp(current, op, options, batch);
-      onStep?.(op, current);
+      guardNoteReferences(current, step);
+      onStep?.(op, current, step.model, step.result);
       current = step.model;
       results.push({ index: at, ...step.result });
       for (const id of [
@@ -1744,6 +1532,7 @@ export function applyDocxOpsWithSteps(
         touched.add(id);
       }
       step.rewritten?.forEach((id) => rewritten.add(id));
+      if (step.bodyEdits) bodyEdits.push(...step.bodyEdits);
       if (step.bodyEdit) {
         bodyEdits.push(step.bodyEdit);
       }

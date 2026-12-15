@@ -6,7 +6,7 @@ import type { DocxProposal } from "@extend-ai/react-docx/agent";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 
-function renderReview(review: DocxProposalReviewRenderProps) {
+function renderReview(review: DocxProposalReviewRenderProps, requiresAcceptance?: boolean) {
   const total = review.edits.length;
   const all = review.selected.length === total;
   return (
@@ -17,6 +17,11 @@ function renderReview(review: DocxProposalReviewRenderProps) {
       <h3 className="border-b px-3 py-2 font-medium">
         {total === 1 ? "Proposed edit" : `${total} proposed edits`}
       </h3>
+      {requiresAcceptance && (
+        <p className="px-3 pt-2 text-xs text-muted-foreground">
+          Accept the edits you want to include before downloading this document.
+        </p>
+      )}
       <ul className="max-h-72 divide-y overflow-y-auto overscroll-contain">
         {review.edits.map((edit, index) => (
           <li className="flex items-start gap-2 px-3 py-2" key={index}>
@@ -91,7 +96,7 @@ export function ProposalCard({
     <DocxProposalReview
       proposal={proposal}
       readOnly={readOnly}
-      renderReview={renderReview}
+      renderReview={review => renderReview(review, proposal.requiresAcceptance)}
     />
   );
 }

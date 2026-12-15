@@ -34,7 +34,22 @@ function document(nodes: ParagraphNode[], sections: [number, string][]): DocMode
   };
 }
 
-describe("leading empty section pagination", () => {
+describe("section pagination", () => {
+  it("moves paragraphs that no longer fit before a next-page section", () => {
+    const lines = Array.from({ length: 7 }, (_, index): ParagraphNode => ({
+      ...paragraph(String(index)),
+      style: { spacing: { beforeTwips: 0, afterTwips: 0, lineTwips: 300, lineRule: "exact" } },
+    }));
+    const model = document(
+      [...lines, paragraph("", sectionProperties()), paragraph("Next section")],
+      [[0, sectionProperties()], [8, sectionProperties("nextPage")]],
+    );
+    const indexes = (height: number) => buildDocumentPageNodeSegments(model, height, 624)
+      .map(page => page.map(segment => segment.nodeIndex));
+    expect(indexes(140)).toEqual([[0, 1, 2, 3, 4, 5, 6], [8]]);
+    expect(indexes(128)).toEqual([[0, 1, 2, 3, 4, 5], [6], [8]]);
+  });
+
   it.each([
     { type: undefined, indexes: [[0], [1]] },
     { type: "nextPage", indexes: [[0], [1]] },

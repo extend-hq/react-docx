@@ -41,7 +41,7 @@ if (import.meta.hot) {
 /** Nothing has been said in it and nothing is running. */
 function isUnused(chat: AgentChat): boolean {
   const state = chat.getState();
-  return !state.running && state.messages.length === 0;
+  return !state.running && !state.reference && !state.images?.length && state.messages.length === 0;
 }
 
 export function agentChatFor(store: DocxDocumentStore): AgentChat {

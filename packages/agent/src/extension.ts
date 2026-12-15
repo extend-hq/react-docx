@@ -2,7 +2,7 @@ import { initWasm } from "@extend-ai/react-docx-wasm";
 import { createLiveEdits, type DocxStreamText, type DocxToolStreamEvent, type LiveEdits } from "./live-edit";
 import { createDocxProposal, type DocxProposal } from "./proposal";
 import { acceptDocxTextInsertion, applyDocxOps } from "./apply";
-import { findDocxBlock, indexDocxBlocks } from "./blocks";
+import { findDocxBlock, indexDocxBlocks, storyOfBlock } from "./blocks";
 import { paragraphText } from "./text";
 import type { DocxOpError } from "./types";
 import { createDocxSession, type DocxSessionOptions } from "./session";
@@ -70,7 +70,7 @@ export function resolveDocxInsertionConflict(
   const { block, insertions, replacement } = conflict;
   if (!insertions.length || replacement.before === replacement.after) return;
   const current = store.getModel();
-  const entry = findDocxBlock(indexDocxBlocks(current), block);
+  const entry = findDocxBlock(indexDocxBlocks(current, storyOfBlock(block)), block);
   if (entry?.node.type !== "paragraph" || paragraphText(entry.node) !== replacement.before) return;
   const op = { op: "setText", block: entry.id, text: replacement.after } as const;
   const retry = applyDocxOps(current, [op]);
@@ -138,7 +138,10 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
     },
   }, key === undefined ? undefined : reviews.get(store)?.get(key));
   const live = options.streaming && edits === "apply" && !options.trackChanges
-    ? createLiveEdits({ store, session, operations: options.operations, commentAuthor, tools: kit.tools, onText: options.onStreamText })
+    ? createLiveEdits({
+        store, session, operations: options.operations, commentAuthor,
+        imageAssets: options.imageAssets, tools: kit.tools, onText: options.onStreamText,
+      })
     : undefined;
   const turn = createToolTurn();
   const settle = () => {
@@ -160,7 +163,7 @@ export function createDocxAgent(store: DocxDocumentStore, options: DocxAgentOpti
     ...kit,
     ...bound,
     instructions: kit.instructions + (edits !== "apply" ? "" : options.trackChanges
-      ? "\nDirect edits are recorded as Word revisions."
+      ? "\nTrack Changes is on. Supported edits are recorded as Word revisions. Review actions update existing changes or comments."
       : "\nDirect edits are untracked. If asked for redlines or tracked changes, ask the user to enable proposals or change tracking before editing."),
     ...(live ? {
       stream: {

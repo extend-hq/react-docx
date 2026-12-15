@@ -1,11 +1,13 @@
 import type { DocModel, DocNode, ImageRunNode } from "./types";
 import { normalizeDocModel } from "./normalize";
+import { scanBalancedXml } from "./xml";
 import { mapsToWasmPackage, wasmBuildDocModelFromPackageSync } from "@extend-ai/react-docx-wasm";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 
 interface CachedDrawing {
   owner: string;
   paragraphXml: string;
+  paragraphId?: string;
   image: ImageRunNode;
 }
 
@@ -20,7 +22,7 @@ function* cachedDrawings(model: DocModel): Generator<CachedDrawing> {
         for (const image of node.children) {
           if (image.type === "image" && image.paintBounds && image.sourceXml &&
               node.sourceXml.includes(image.sourceXml)) {
-            yield { owner, paragraphXml: node.sourceXml, image };
+            yield { owner, paragraphXml: node.sourceXml, paragraphId: node.blockId, image };
           }
         }
       }
@@ -52,20 +54,52 @@ function sameProjection(left: unknown, right: unknown): boolean {
   );
 }
 
-type DrawingIndex = Map<string, Map<string, ImageRunNode[]>>;
+interface StoryIndex {
+  byParagraph: Map<string, ImageRunNode[]>;
+  byId: Map<string, ImageRunNode>;
+}
+
+type DrawingIndex = Map<string, StoryIndex>;
 const sourceDrawings = new WeakMap<OoxmlPackage, DrawingIndex>();
+
+function drawingPath({ image, paragraphId }: CachedDrawing): string | undefined {
+  if (paragraphId?.startsWith("docx:") && image.blockId?.startsWith(paragraphId + "/child/"))
+    return image.blockId.replace(/^docx:[^/]+\//, "");
+}
 
 function indexDrawings(pkg: OoxmlPackage): DrawingIndex {
   const index: DrawingIndex = new Map();
   const model = normalizeDocModel(wasmBuildDocModelFromPackageSync(mapsToWasmPackage(pkg)) as DocModel);
-  for (const { owner, paragraphXml, image } of cachedDrawings(model)) {
-    const story = index.get(owner) ?? new Map<string, ImageRunNode[]>();
+  for (const drawing of cachedDrawings(model)) {
+    const { owner, paragraphXml, image } = drawing;
+    const story = index.get(owner) ?? { byParagraph: new Map(), byId: new Map() };
     index.set(owner, story);
-    const drawings = story.get(paragraphXml) ?? [];
+    const drawings = story.byParagraph.get(paragraphXml) ?? [];
     drawings.push(image);
-    story.set(paragraphXml, drawings);
+    story.byParagraph.set(paragraphXml, drawings);
+    const path = drawingPath(drawing);
+    if (path) story.byId.set(path, image);
   }
   return index;
+}
+
+// A neighboring run may have changed. Retain the original drawing only if its
+// imported identity, full projection and unambiguous live markup still agree.
+function retainsDrawing(story: StoryIndex | undefined, drawing: CachedDrawing): boolean {
+  if (!story) return false;
+  const { paragraphXml, image } = drawing;
+  if (story.byParagraph.get(paragraphXml)?.some(original => sameProjection(original, image))) return true;
+  const path = drawingPath(drawing);
+  if (!path || !sameProjection(story.byId.get(path), image)) return false;
+  const source = image.sourceXml!;
+  const start = paragraphXml.indexOf(source);
+  if (start < 0 || start !== paragraphXml.lastIndexOf(source)) return false;
+  const scan = scanBalancedXml(paragraphXml);
+  if (scan.malformed || scan.elements[0]?.tagName !== "w:p") return false;
+  const element = scan.elements.find(el => el.start === start && el.end === start + source.length);
+  if (!element) return false;
+  const run = element.tagName === "w:r" ? element : scan.elements.find(el => el.start === element.parentStart);
+  return run?.tagName === "w:r" && run.parentStart === scan.elements[0].start;
 }
 
 // A retained paragraph emits its original drawing XML. Its preview's paint
@@ -79,9 +113,7 @@ export function retainSourceDrawingXml(model: DocModel, pkg?: OoxmlPackage): Doc
     index = indexDrawings(pkg);
     sourceDrawings.set(pkg, index);
   }
-  const retained = drawings.map(({ owner, paragraphXml, image }) =>
-    index.get(owner)?.get(paragraphXml)?.some(original => sameProjection(original, image))
-  );
+  const retained = drawings.map(drawing => retainsDrawing(index.get(drawing.owner), drawing));
   if (!retained.some(Boolean)) return model;
 
   const snapshot = structuredClone(model);

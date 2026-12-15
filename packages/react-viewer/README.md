@@ -118,23 +118,36 @@ async function turn(prompt: string) {
 
 `runTurn` represents your harness. Pass the model the instructions and JSON Schema tools, then forward each completed call with its original ID and parsed arguments. Results include text `content`, optional `structuredContent`, and `isError` for failures. Harnesses that accept executable tools can use `agent.tools` directly.
 
-Create a fresh agent each turn on the same store. Choose `edits: "propose"` for human review, `"apply"` for immediate changes (the default), or `"off"` for read-only access. Call `await store.getDocxBytes()` to export, including any pending suggestions as Word revisions.
+Create a fresh agent each turn on the same store. Choose `edits: "propose"` for human review, `"apply"` for immediate changes (the default), or `"off"` for read-only access. Call `await store.getDocxBytes()` to export. Check [which proposals require acceptance before export](#reviewing-proposed-edits).
 
 ### Editing operations
 
-Batch operations in one `docx_edit({ ops })` call. Use block IDs from `docx_read` or `docx_find`. To inspect styling, pass `formatting: true` to `docx_read`. The additional tags count toward the read limit. A property marked `mixed` varies within the paragraph. Formatting-only calls report status and refusals without repeating unchanged text. The host still receives per-operation results and touched IDs in `structuredContent`.
+Use `docx_read` or `docx_find` to get block IDs, then send `docx_edit({ ops })`. IDs belong to the open document. Read again after reopening. Operations run in order. Check `isError` and `structuredContent.refused` because a batch can succeed in part.
+
+Both read and find default to the body, including table cells. To target another part of the document, set `story` to `"header"`, `"footer"`, `"footnote"`, `"endnote"` or `"textBox"`. Use `"all"` for a document-wide search. Pass the returned ID unchanged as `block`, `before` or `after`. The ID selects the story for editing. An insertion without an anchor appends to the body.
+
+| What to inspect | Tool input |
+| --- | --- |
+| Header wording across sections | `docx_find({ story: "header", query: "Draft" })` |
+| A footer's styles, pictures and fields | `docx_read({ story: "footer", formatting: true })` |
+| Footnote text and numeric note IDs | `docx_read({ story: "footnote" })` |
+| Available paragraph style names and IDs | `docx_read({ styles: true })` |
+| Section layout and page numbering | `docx_read({ pageSetup: true })` |
+| Existing Word review items | `docx_read({ comments: true })` or `docx_read({ revisions: true })` |
+
+Use `formatting: true` to include styling and object details in the read text and `structuredContent.blocks`. A property marked `mixed` varies within the paragraph. Additional tags count toward the read limit. The `pictures` array numbers images and drawings together, starting at one in each paragraph. The `fields` array does the same for fields, bookmarks and controls. Read again after inserting or removing items.
+
+#### Text, formatting and rich content
 
 | Operation | What it changes |
 | --- | --- |
 | `replaceText`, `setText` | Replace a quote or rewrite an entire paragraph, including text in table cells. |
-| `insertParagraphs`, `deleteBlock` | Insert paragraphs before or after a body block, or remove a paragraph or table. |
-| `splitParagraph`, `joinParagraphs` | Split before a quote, or join adjacent body paragraphs by `block` and `next`. Optional `text` separates the joined runs. The first paragraph supplies the paragraph style. |
+| `insertParagraphs`, `deleteBlock` | Insert paragraphs before or after a block, or remove a paragraph or table. |
+| `splitParagraph`, `joinParagraphs` | Split before a quote, or join adjacent paragraphs in the same story by `block` and `next`. Optional `text` separates the joined runs. The first paragraph supplies the paragraph style. |
 | `formatText` | Apply a partial `style` to a quote or whole paragraph. Supports fonts, size, emphasis, caps, character spacing, color, highlight, superscript, subscript and hyperlinks. |
 | `setParagraphStyle` | Set `heading`, `align` or `layout`. Layout covers spacing, indents, background, lists, page breaks before a paragraph, and keeping lines or paragraphs together. |
-| `insertTable` | Insert rectangular `rows` of text cells before or after a body block. Omit both anchors to append. |
-| `editTable` | Use the table ID with `insertRow`, `deleteRow`, `insertColumn` or `deleteColumn`. The one-based `index` selects the position. Insert at count plus one to append. Optional `values` supplies one string per new cell. |
-| `formatTableCells` | Shade full cells with the table ID, `range` and `backgroundColor` (`#RRGGBB` or `"none"` to clear). This preserves text highlights and paragraph backgrounds. Formatted reads show cell shading as `cellFill`. |
-| `addComment` | Anchor a Word comment to a quote or an entire simple body paragraph. The host controls the author through `commentAuthor`, which defaults to `trackChanges.author` or `Assistant`. |
+| `applyParagraphStyle` | Apply an existing `paragraph.styleId`, replace `paragraph.tabStops` or update individual `paragraph.borders`. Tab positions use twips. Pass an empty array to reset direct tab stops. |
+| `insertHtml`, `insertOoxml` | Convert `rich.html` or `rich.ooxml` into editable paragraphs, runs and simple rectangular tables. HTML also supports headings and simple lists. The schema describes the supported markup. Unsupported elements, embedded resources and relationships are refused. |
 
 ```ts
 const agent = createDocxAgent(store, {
@@ -151,27 +164,130 @@ await agent.callTool("docx_edit", {
 });
 ```
 
-Use one operation per contiguous fill. Ranges use the one-based positions shown in reads. Use `"all"` for a whole table, `"r1"` for a row, `"c2"` for a column, or `"r1c2"` for a cell. Two endpoints form an inclusive range such as `"r2:r5"`, `"c1:c3"` or `"r2c1:r5c3"`. A cell with an existing pending property revision requires review before its shading can change.
-
-```ts
-await agent.callTool("docx_edit", {
-  ops: [{ op: "formatTableCells", block: tableId, range: "r1", backgroundColor: "#C6EFCE" }],
-});
-```
-
-Omit `operations` to expose every operation. An empty array disables writing. Restricting operations also removes unused schema fields and descriptions. Restricted calls are checked before execution, including streaming previews. Page insertion requires `insertParagraphs`. A batch containing a disabled operation is refused as a whole. Within an allowed batch, check `structuredContent.refused` for individual errors.
+Omit `operations` to expose every operation. An empty array disables writing. Restricting operations also removes unused schema fields and descriptions. Restricted calls are checked before execution, including streaming previews. Page insertion requires `insertParagraphs`. A batch containing a disabled operation is refused as a whole.
 
 Use `occurrence` to disambiguate repeated quotes. Style keys you omit keep their current values. Clear emphasis with `false`, a highlight with `"none"`, a raised or lowered baseline with `"baseline"`, and a link with `""`. Use `layout.list` with `"bullet"`, `"decimal"` or `"none"`. List levels start at zero. A negative `firstLinePt` creates a hanging indent.
 
 `formatText` and `setParagraphStyle` can format bookmarked paragraphs and visible tracked insertions in place, including paragraphs inside tables. Deleted content stays untouched. A text replacement lock still permits formatting when the editor can preserve the original markup. For a page-wide highlight, target each visible body paragraph and cell paragraph returned by the page read. Use the visible quote for a paragraph that spans pages.
 
-The operations target the document body. Resizing requires a rectangular table without merged cells, nested tables or pending structural revisions. Comment creation requires an unannotated source paragraph with simple runs. The tools refuse edits that would discard protected markup under the default loss policy. New structural or formatting edits appear when the tool call completes.
+#### Tables
+
+Use the table ID for structure and formatting. Use a cell paragraph's ID to edit its text, split or join paragraphs within the cell, or insert paragraphs and nested tables. Each cell must end with a paragraph. To empty the last one, use `setText` with `text: ""`.
+
+Ranges use the one-based positions shown in reads. Use `"all"` for a whole table, `"r1"` for a row, `"c2"` for a column, or `"r1c2"` for a cell. Two endpoints form an inclusive range such as `"r2:r5"`, `"c1:c3"` or `"r2c1:r5c3"`.
+
+| Operation | What it changes |
+| --- | --- |
+| `insertTable` | Insert rectangular `rows` of text cells before or after a block. New tables default to a full-width grid with half-point borders. Use `table` to override the defaults. |
+| `editTable` | Use `action` with `insertRow`, `deleteRow`, `insertColumn` or `deleteColumn`. The one-based `index` selects the position. Insert at count plus one to append. Optional `values` supplies one string per new cell. |
+| `formatTableCells` | Shade a `range` with `backgroundColor` (`#RRGGBB` or `"none"` to clear). Formatted reads show this as `cellFill`. |
+| `formatTable`, `formatTableRows`, `formatTableColumns` | Use `table` for alignment, width, margins, borders and layout. Include `range` for row height, repeated headers, row splitting or column widths. There are 20 twips per point. |
+| `setTableCellStyle` | Set vertical alignment, text direction, wrapping, margins or borders for a `range` using `table`. |
+| `mergeTableCells`, `splitTableCell` | Merge a rectangle of unmerged cells in reading order. Select one cell to unmerge, or specify `table.rows` or `table.columns` to subdivide an ordinary cell. Content stays in the first cell. |
+
+`formatTableColumns` uses physical grid columns and sets a fixed layout. Specify one `table.widthTwips` for each selected column or an ordered array of `table.columnWidthsTwips`.
+
+```ts
+await agent.callTool("docx_edit", {
+  ops: [
+    { op: "formatTable", block: tableId, table: {
+      borders: { all: { type: "single", sizeEighthPt: 4, color: "#334155" } },
+    } },
+    { op: "formatTableCells", block: tableId, range: "r1", backgroundColor: "#C6EFCE" },
+  ],
+});
+```
+
+A formatted read with `{ tables: true, formatting: true }` shows grid lines and cell border overrides. Use `table.borders.all` for a full grid, or specify individual `top`, `right`, `bottom`, `left`, `insideH` and `insideV` lines. Individual lines override `all`. The line weight is in eighths of a point. Set `type` to `"none"` to remove a line. Use `setTableCellStyle` to change borders on selected cells.
+
+To apply a named style from the open document, read `docx_read` with `{ tableStyles: true }` and pass a returned ID as `table.styleId`. Set it to `"none"` to clear the style. Directly formatted cells keep their overrides. Toggle a style’s conditional formatting with `table.look` using `firstRow`, `lastRow`, `firstColumn`, `lastColumn`, `bandedRows` and `bandedColumns`.
+
+Inserting or deleting rows and columns requires a rectangular table without merged cells, nested tables or pending structural revisions. A cell with a pending property revision requires review before its shading can change. The default loss policy refuses edits that would discard protected markup.
+
+#### Headers, footers, sections and notes
+
+To edit a phrase in an existing header, find it with `story: "header"` and use `replaceText` with that paragraph's ID. A shared header appears once. Editing it affects all linked sections. To stop inheriting a previous section's header, use `setHeaderFooter` with `headerFooter.action: "unlink"` and a **body** block in the target section. Read the header again and check which later sections still inherit it.
+
+| Operation | What it changes |
+| --- | --- |
+| `setHeaderFooter` | Set `headerFooter.type` to `"header"` or `"footer"`, and `variant` to `"default"`, `"first"` or `"even"`. Actions include `set` (replace that variant), `append`, `remove`, `link`, `unlink` and `configure`. The first section is the default. Different first pages apply per section. Even and odd pages apply document-wide. |
+| `setPageSetup` | Use `pageSetup` for paper size, orientation, margins, column widths or page numbering. Dimensions are in points. Supply a body block in the target section. Add `pageSetup.allSections: true` to apply the settings throughout the document. |
+| `insertBreak`, `removeBreak` | Set `pageSetup.breakType` to `"line"`, `"page"` or `"column"` at a UTF-16 `offset`, or `"section"` after a body paragraph. Removing a section break keeps the following section's layout. |
+| `insertNote`, `deleteNote` | Use `note.kind` (`"footnote"` or `"endnote"`) and `text` to add a reference after `find` or at paragraph end. Edit note text by its story block ID. To remove a note and its references, pass `note.kind` and `note.id` from the story's `noteId`. |
+
+Append a centered page counter to the first section's default footer. The tokens create live fields.
+
+```ts
+const agent = createDocxAgent(store, { operations: ["setHeaderFooter"] });
+await agent.callTool("docx_edit", {
+  ops: [{
+    op: "setHeaderFooter",
+    headerFooter: { type: "footer", action: "append", align: "center" },
+    text: "Page {PAGE} of {NUMPAGES}",
+  }],
+});
+```
+
+#### Pictures, drawings and charts
+
+Pass images through `imageAssets` to give the model a choice of IDs while keeping image bytes out of the tool schema. This function inserts a logo into an existing header paragraph and returns the edited DOCX.
+
+```ts
+import { createDocxAgent, openDocxAgentDocument, readDocx } from "@extend-ai/react-docx/agent";
+
+export async function addLogo(bytes: Uint8Array, dataBase64: string) {
+  const store = await openDocxAgentDocument(bytes);
+  const { blocks } = readDocx(store.getModel(), { story: "header" });
+  const header = blocks.find(b => b.type === "paragraph" && !b.cell);
+  if (!header) throw new Error("Expected a header paragraph.");
+
+  const agent = createDocxAgent(store, {
+    operations: ["insertImage"],
+    imageAssets: { logo: { dataBase64, alt: "Logo" } },
+  });
+  const result = await agent.callTool("docx_edit", {
+    ops: [{
+      op: "insertImage",
+      block: header.id,
+      image: { assetId: "logo", widthPx: 96, placement: "before" },
+    }],
+  });
+  if (result.isError) throw new Error(JSON.stringify(result.content));
+  return store.getDocxBytes();
+}
+```
+
+| Operation | What it changes |
+| --- | --- |
+| `insertImage`, `replaceImage`, `deleteImage` | Supply `image.assetId` or `image.dataBase64` to insert or replace a PNG, JPEG, GIF or BMP up to 16 MiB. Insert after a quote or at paragraph end by default. Use `image.index` from `pictures` to replace or delete. |
+| `moveImage` | Move `image.index` from `block` to the paragraph named by `next` in the same story. An optional `find` targets a quote in the destination. Set `image.placement` to `"before"` to place it before the quote. |
+| `resizeImage`, `formatImage` | Supply `image.index` and `widthPx` or `heightPx` to preserve proportions, or both to change them. `formatImage` also supports alt text, wrapping, position and crop fractions such as `crop: { leftFraction: 0.1 }`. |
+| `insertDrawing`, `replaceDrawing`, `deleteDrawing` | Set `drawing.kind` to `"textBox"`, `"shape"`, `"chart"` or `"equation"`. Replace with a complete drawing at `drawing.index`, or delete by index alone. Edit the wording in an existing text box through its story. |
+| `formatDrawing` | Target `drawing.index` to change the frame size, wrapping, position or alt text. Supported ungrouped shapes also accept fill, stroke and rotation. |
+
+Deleting or replacing an image or chart may leave unused media or embedded workbook data in the exported package. Use a dedicated redaction process for sensitive content.
+
+For a chart, pass `drawing.chart` with `chartType`, `categories` and `series` of `{ name, values }`. Supported types are column, bar, line, pie, area and doughnut. Equations accept Unicode math, scripts, fractions and square roots. The tool schema lists available shape presets. Notes and text boxes reject new media or hyperlink relationships.
+
+#### Fields, forms and Word review
+
+| Operation | What it changes |
+| --- | --- |
+| `insertField`, `editField`, `deleteField` | Set `field.code` for page counts, dates, a `TOC`, a cross-reference such as `REF` with `field.name`, or another supported instruction. Optional `text` supplies a cached result. Update fields in Word to recalculate generated content. |
+| `addBookmark`, `deleteBookmark` | Use `field.name` to bookmark a quote or paragraph. Removing a bookmark keeps its text. |
+| `insertControl`, `editControl`, `deleteControl` | Set `field.kind` to `"text"`, `"richText"`, `"checkbox"`, `"dropdown"` or `"date"`. Provide a value in `text`, checkbox state in `field.checked` or choices in `field.options`. |
+| `addComment` | Anchor a Word comment to a quote or nonempty body paragraph, including one inside a table cell. The host controls comment and reply authors through `commentAuthor`, which defaults to `trackChanges.author` or `Assistant`. |
+| `review` | Use `review.action` with `review.revisionId` to `accept` or `reject` a change, or use `acceptAll` or `rejectAll` without an ID. With a numeric `review.commentId`, use `reply`, `edit`, `resolve`, `reopen` or `delete`. Replies and edits take top-level `text`. Replying reopens a resolved thread. Deleting its root also removes replies. |
+
+For fields and controls, insertion with `find` replaces the quote by default. Use `field.position` to place it before or after the quote instead. Use `field.index` from `fields` for edits and deletions. Set `field.keepText` to `true` to keep the displayed result when removing a field or control.
+
+The `review` operation addresses Word annotations in the document. Copy `id` from the corresponding revision or comment read into `review.revisionId` or `review.commentId`. Use the proposal methods below to decide pending app suggestions. Complex overlaps, section revisions and merged-cell revisions can prevent a bulk decision. Check the tool result before reporting that a review is complete.
 
 ### Reading and streaming
 
 Use `docx_read({ tables: true })` to locate tables by ID, dimensions and a short first-row preview. Pass `limit` to bound the number of blocks in a read or the number of matches in a search. For a single block, use `docx_read({ from: block, limit: 1 })`. Send only the result's text `content` to the model and keep `structuredContent` for the app.
 
-For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block id with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` to continue from the same character boundary. Your harness controls how much conversation history to retain across calls.
+For large documents, start with `docx_read({ outline: true })` or locate a phrase with `docx_find({ query })`, which returns up to 50 matches. Read from a matching block ID with `docx_read({ from })`. Each read has a default budget of 24,000 characters, configurable with `createDocxAgent(store, { readLimit })`. Long paragraphs and table cells can span pages. Pass the result’s `next` cursor back as `from` with the same story and read options to continue. Your harness controls how much conversation history to retain across calls.
 
 With a mounted editor, `docx_read({ page: 2 })` reads body text on the second physical page in the current layout. Each returned paragraph includes its `start` and `end` UTF-16 offsets. For a long page, send the same `page` number with the continuation cursor. The layout covers pages outside the viewport.
 
@@ -213,7 +329,18 @@ For a table translation, edit each visible cell paragraph in place. The read and
 
 Text beside an earlier Word revision is editable. If a replacement would overwrite a pending insertion, the tool returns a refusal with `block`, `insertions` and `replacement`. Show the earlier wording, author and requested replacement to the reviewer. Only after their explicit decision, call `resolveDocxInsertionConflict(store, conflict, options)` from the host. Pass the same `edits` and `trackChanges` settings as the turn. The call returns `undefined` if the change no longer fits. In proposal mode it accepts the earlier insertion immediately and returns the new edit in `proposal` for separate review. Keeping the original requires no call.
 
-Each proposal turn reads and edits the pending wording. `agent.getProposal()` returns the same open review while the store, author metadata, comment author, allowed operations and loss policy match. A follow-up can revise an earlier suggestion. Word receives the changes from the original to the final wording. Accepting the review takes one undo step. Accepting or discarding closes it.
+Each proposal turn reads and edits the pending document. `agent.getProposal()` returns the same open review while the store, author metadata, comment author, allowed operations and loss policy match. A follow-up can revise an earlier suggestion. Accepting the review takes one undo step. Accepting or discarding closes it.
+
+**Check `proposal.requiresAcceptance` before exporting.** If true, the viewer can preview the edits, but the entire proposal stays out of DOCX downloads until accepted. This includes mixed proposals, such as a text replacement and a new picture. Accepted changes become regular document content.
+
+| Edit | Pending proposal export | Direct edits with `trackChanges` |
+| --- | --- | --- |
+| Supported text, formatting, table properties, rich insertions and line, page or column breaks | Word revisions | Word revisions |
+| New comments | Word comments | Word comments |
+| Images, drawings, fields, controls, bookmarks, page setup, section breaks, merging or splitting cells, creating or removing notes, `setHeaderFooter` and new links outside the body | Requires acceptance | Refused when a native revision cannot be recorded |
+| `review` decisions on existing annotations | Requires acceptance | Applies the decision immediately |
+
+To track changes to wording in an existing header, footer, note or text box, target its paragraph ID. Creating the header, footer, note or text box itself needs a proposal or a direct edit with tracking off.
 
 All edits start selected. Use `proposal.setSelected(index, false)` to uncheck an edit. Call `proposal.accept()` to apply the checked edits and discard the rest, or `proposal.discard()` to reject everything. An explicit `proposal.accept({ only: indices })` overrides the checkboxes. Indices are zero-based and each edit runs once in its original order.
 
@@ -242,7 +369,7 @@ Use `renderReview` to provide your own design-system components. The callback re
 />
 ```
 
-Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. By default, the viewer shows proposed text inline with green underlines for insertions and red strikethroughs for deletions. The checkboxes control which edits **Accept selected** applies. Downloads include all pending changes until the review closes. Comments are saved as Word comments and can be managed separately from tracked changes.
+Pass `readOnly` to disable acceptance while the editor is read-only. Apps using another UI framework can subscribe with `proposal.subscribe(listener)`. By default, the viewer shows proposed text revisions inline with green underlines for insertions and red strikethroughs for deletions. Checkboxes control which edits **Accept selected** applies. They leave the pending preview and export unchanged.
 
 Set `trackChanges.author` to choose the name Word displays on insertions and deletions. This works for both pending proposals and tracked direct edits. The default name is `Assistant`.
 
@@ -256,9 +383,9 @@ Direct edits write ordinary content by default. Pass `trackChanges: true` to use
 
 For substantial plain-text rewrites, the agent records the old and new paragraph text as one deletion and one insertion. Smaller edits retain word-level revisions. Word stores changed paragraph breaks separately. In balloon view, pass `groupParagraphMarks` to display a break with its related text. Use `groupTrackedChanges(editor.trackedChanges).length` for the matching review count. Text insertions remain visible inline. Set `showInsertionBalloons` to repeat them in the margin.
 
-In edit mode, clicking into the document returns you to the underlying text while a proposal is pending. The preview returns when you leave the document. Both the editor download and `getDocxBytes()` on a document opened with `openDocxAgentDocument` include pending revisions. If your typing conflicts with a proposal, resolve it in the review controls before downloading.
+In edit mode, clicking into the document returns you to the underlying text while a proposal is pending. The preview returns when you leave the document. The editor download and `getDocxBytes()` follow the same export rules. If typing conflicts with a proposal, resolve the conflict in the review controls before downloading.
 
-For a custom document store, attach `createDocxAgentRevisions(() => originalPackage)` as `store.agentRevisions` and serialize `store.agentRevisions.project(store.getModel())` when saving. Built-in stores handle this automatically. When creating proposals directly with the lower-level primitives, register each open proposal with `store.agentRevisions.stage(proposal)` to include it in the viewer and exports.
+For a custom document store, expose the original package through `store.getPackage` and attach `createDocxAgentRevisions(() => originalPackage)` as `store.agentRevisions`. Use `store.agentRevisions.preview?.(store.getModel())` for display and serialize `store.agentRevisions.project(store.getModel())` when saving. Built-in stores handle this automatically. When creating proposals directly with the lower-level primitives, register each open proposal with `store.agentRevisions.stage(proposal)`.
 
 ## Supported formats
 
@@ -716,7 +843,7 @@ In edit mode, `showTrackedChanges` keeps the document editable with either
 is display-only. Showing markup does not turn on tracking for manual edits.
 Use `mode="read-only"` to disable editing.
 
-Annotation mutations intentionally fail closed. Accept/reject currently
+The viewer hooks have their own review limits. Accept/reject currently
 supports a single top-level, text-only `w:ins` or `w:del`; comment creation
 supports one non-empty plain-text range in a top-level paragraph. Moves,
 formatting revisions, fields, hyperlinks, tables, nested revisions, drawings,

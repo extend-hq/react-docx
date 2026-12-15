@@ -1,5 +1,7 @@
 export * from "./types";
 export * from "./tool";
+export { decodeImageInput } from "./image-input";
+export type { DocxStory } from "./stories";
 export * from "./store";
 export { createDocxAgentRevisions, type DocxAgentRevisions, type DocxRevisionAuthor } from "./revisions";
 export {

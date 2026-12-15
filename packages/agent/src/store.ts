@@ -15,6 +15,7 @@ import type { DocxBlockId, DocxChangeOrigin } from "./types";
  */
 export interface DocxDocumentStore {
   readonly agentRevisions?: DocxAgentRevisions;
+  getPackage?(): OoxmlPackage | undefined;
   getModel(): DocModel;
   /** Increases by one with every change to the model, whoever made it. */
   getRevision(): number;
@@ -208,6 +209,7 @@ export function createDocxMemoryStore(
   const agentRevisions = createDocxAgentRevisions(options.getPackage);
   const store: DocxMemoryStore = {
     agentRevisions,
+    getPackage: options.getPackage,
     getModel: () => current,
     getRevision: () => revision,
     getReadOnlyReason: () => options.readOnlyReason,

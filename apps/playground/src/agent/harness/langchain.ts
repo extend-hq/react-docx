@@ -95,6 +95,7 @@ export function createConversation(): AgentConversation {
         ...(responses
           ? {
               zdrEnabled: true,
+              supportsStrictToolCalling: false,
               modelKwargs: { store: false, include: ["reasoning.encrypted_content"] },
             }
           : {}),

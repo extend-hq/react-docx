@@ -174,6 +174,14 @@ describe("editing tables with earlier Word revisions", () => {
     const model = store.getModel();
     for (const ops of [
       [
+        { op: "insertHtml", after: id, rich: { html: "<table><tr><td>New</td></tr></table>" } },
+        { op: "deleteBlock", block: id },
+      ],
+      [
+        { op: "deleteBlock", block: id },
+        { op: "insertOoxml", before: id, rich: { ooxml: "<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>" } },
+      ],
+      [
         { op: "insertTable", after: id, rows: [["New"]] },
         { op: "deleteBlock", block: id },
       ],

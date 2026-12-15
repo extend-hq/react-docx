@@ -34,6 +34,12 @@ Use `mode="edit"` for editing and `editor.exportDocx()` for export. For a parsed
 
 [Full API and hooks](packages/react-viewer/README.md) · [Agent tools and streaming](packages/react-viewer/README.md#agent-tools-and-streaming) · [Vanilla API](packages/react-viewer/README.md#vanilla-javascript) · [Thumbnails](packages/react-viewer/README.md#thumbnail-only-rendering)
 
+## DOCX agent
+
+Use `@extend-ai/react-docx/agent` on a document in memory or connect it to the live editor. The [editing guide](packages/react-viewer/README.md#editing-operations) covers reading headers, footers, notes and text boxes, inserting images and charts, editing tables and page layout, filling controls and reviewing comments and tracked changes.
+
+Choose immediate edits, human approval or read-only access. [Review and export](packages/react-viewer/README.md#reviewing-proposed-edits) explains which pending changes can be saved as Word revisions and which need approval first.
+
 ## Integration notes
 
 - WASM loads lazily. Configure `setWasmSource` before the first parse/export for custom hosting; see [WASM and Vite setup](packages/react-viewer/README.md#webassembly-asset).
@@ -61,6 +67,7 @@ pnpm test:visual
 | Public viewer, controller and hooks | [packages/react-viewer](packages/react-viewer) |
 | OOXML parts and normalized model | [packages/ooxml-core](packages/ooxml-core), [packages/doc-model](packages/doc-model) |
 | Editing and DOCX export | [packages/editor-ops](packages/editor-ops), [packages/serializer](packages/serializer) |
+| Agent tools and review | [packages/agent](packages/agent) |
 | Pagination and layout | [packages/layout-engine](packages/layout-engine), [packages/layout-core](packages/layout-core) |
 | WASM build and Rust adapter | [packages/wasm](packages/wasm), [crates/docx-wasm](crates/docx-wasm) |
 | Manual and automated validation | [apps/playground](apps/playground), [tests](tests), [Word fidelity harness](docs/word-fidelity-harness.md) |

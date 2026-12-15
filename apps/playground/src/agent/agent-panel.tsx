@@ -16,6 +16,8 @@ import {
   Cancel01Icon,
   Edit02Icon,
   File01Icon,
+  ImageAdd01Icon,
+  Image01Icon,
   MinusSignIcon,
   PencilEdit02Icon,
   PencilIcon,
@@ -58,6 +60,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { AgentSettingsView } from "./agent-settings";
+import { attachmentStatus } from "./chat";
 import type {
   AgentChat,
   AgentChatState,
@@ -152,6 +155,12 @@ const UserRow = React.memo(function UserRow({
               <span className="truncate">{message.referenceName}</span>
             </div>
           )}
+          {message.imageNames?.map((name, index) => (
+            <div key={index} className="flex min-w-0 items-center gap-1 text-xs">
+              <HugeiconsIcon icon={Image01Icon} aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="truncate">{name}</span>
+            </div>
+          ))}
           <BubbleContent className="whitespace-pre-wrap text-[13px]">
             {message.text}
           </BubbleContent>
@@ -839,6 +848,8 @@ function useDocumentSelection(chat: AgentChat): string | undefined {
 function Composer({
   chat,
   reference,
+  images,
+  attachments,
   running,
   ready,
   readOnly,
@@ -851,6 +862,8 @@ function Composer({
 }: {
   chat: AgentChat;
   reference: AgentChatState["reference"];
+  images: AgentChatState["images"];
+  attachments: ReturnType<typeof attachmentStatus>;
   running: boolean;
   ready: boolean;
   readOnly: boolean;
@@ -864,7 +877,8 @@ function Composer({
   const [draft, setDraft] = React.useState("");
   const inputRef = React.useRef<HTMLTextAreaElement>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
-  const waiting = !!reference && reference.status !== "ready";
+  const imageRef = React.useRef<HTMLInputElement>(null);
+  const { notice, waiting } = attachments;
   const selection = useDocumentSelection(chat);
 
   React.useEffect(() => {
@@ -908,10 +922,38 @@ function Composer({
             </Button>
           </InputGroupAddon>
         )}
+        {images?.length ? (
+          <InputGroupAddon align="block-start" className="min-w-0 flex-col items-stretch gap-1">
+            <ul className="max-h-28 overflow-y-auto overscroll-contain text-xs">
+              {images.map(({ id, name, status, error }, index) => (
+                <li key={id} className="flex items-center gap-1.5">
+                  <HugeiconsIcon icon={Image01Icon} aria-hidden="true" className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate" title={name} role="status">
+                    {images.length > 1 && `${index + 1}. `}{status === "loading" ? "Reading…" : name}
+                    {error && <span className="block whitespace-normal text-destructive-foreground" role="alert">{error}</span>}
+                  </span>
+                  <Button type="button" size="icon-xs" variant="ghost" aria-label={`Remove image ${name}`}
+                    onClick={() => chat.removeImage(id)}>
+                    <HugeiconsIcon icon={Cancel01Icon} aria-hidden="true" />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+            {notice && <span role="status" className="text-xs text-muted-foreground">{notice}</span>}
+          </InputGroupAddon>
+        ) : null}
         <InputGroupTextarea
           aria-label="Message the assistant"
           className="max-h-44 overflow-y-auto text-[13px] leading-relaxed [scrollbar-width:thin]"
           onChange={(event) => setDraft(event.target.value)}
+          onPaste={(event) => {
+            if (readOnly || event.clipboardData.getData("text/plain")) return;
+            const files = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));
+            if (files.length) {
+              event.preventDefault();
+              void chat.attachImages(files);
+            }
+          }}
           onKeyDown={(event) => {
             if (
               event.key === "Enter" &&
@@ -958,6 +1000,29 @@ function Composer({
             onClick={() => fileRef.current?.click()}>
             <HugeiconsIcon icon={Attachment02Icon} aria-hidden="true" className="size-4!" />
           </Button>
+          {!readOnly && (
+            <>
+              <input
+                type="file"
+                hidden
+                multiple
+                accept="image/png,image/jpeg,image/gif,image/bmp"
+                aria-label="Attach images to insert"
+                ref={imageRef}
+                onChange={event => {
+                  const files = [...(event.currentTarget.files ?? [])];
+                  event.currentTarget.value = "";
+                  if (files.length) void chat.attachImages(files);
+                  inputRef.current?.focus({ preventScroll: true });
+                }}
+              />
+              <Button type="button" size="icon-xs" variant="ghost" aria-label="Attach images"
+                title="Insert local images. The assistant receives only image IDs."
+                onClick={() => imageRef.current?.click()}>
+                <HugeiconsIcon icon={ImageAdd01Icon} aria-hidden="true" className="size-4!" />
+              </Button>
+            </>
+          )}
           <button
             className={cn(
               "flex h-6 min-w-0 max-w-[46%] items-center gap-1 rounded-md px-1.5 text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
@@ -1104,8 +1169,9 @@ export const AgentPanel = React.memo(function AgentPanel({
     [chat]
   );
 
+  const attachments = attachmentStatus(state, { readOnly, ...settings });
   const send = (prompt: string): boolean => {
-    if (state.reference && state.reference.status !== "ready") return false;
+    if (attachments.waiting) return false;
     if (!ready) {
       setView("settings");
       return false;
@@ -1224,6 +1290,8 @@ export const AgentPanel = React.memo(function AgentPanel({
           <Composer
             chat={chat}
             reference={state.reference}
+            images={state.images}
+            attachments={attachments}
             modelName={modelName}
             onOpenSettings={openSettings}
             onSend={send}

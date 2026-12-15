@@ -470,20 +470,20 @@ describe("applyDocxOps", () => {
     expect(success(applyDocxOps(model, [ops[0]])).refused).toEqual([]);
   });
 
-  it("refuses body operations on individual cell paragraphs", async () => {
+  it("distinguishes cell paragraphs from the table and keeps a final paragraph", async () => {
     const { model } = await loadDocx(TABLE + p("After"));
     const table = model.nodes[0]!;
     if (table.type !== "table") throw new Error("expected a table");
     const cell = table.rows[0]!.cells[0]!.nodes[0]!.blockId!;
 
-    for (const op of [
+    const inserted = success(applyDocxOps(model, [
       { op: "insertParagraphs", after: cell, paragraphs: [{ text: "x" }] },
-      { op: "deleteBlock", block: cell },
-    ]) {
-      const error = failure(applyDocxOps(model, [op]));
-      expect(error.code).toBe("unsupported_target");
-      expect(error.message).toContain("inside a table");
-    }
+    ]));
+    expect(inserted.model.nodes).toHaveLength(2);
+    expect(inserted.bodyEdits).toEqual([]);
+    const error = failure(applyDocxOps(model, [{ op: "deleteBlock", block: cell }]));
+    expect(error.code).toBe("unsupported_target");
+    expect(error.message).toContain("inside a table");
     const wholeTable = failure(
       applyDocxOps(model, [{ op: "setText", block: "body/0", text: "x" }])
     );

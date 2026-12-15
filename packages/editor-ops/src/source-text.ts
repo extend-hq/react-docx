@@ -494,23 +494,23 @@ function countedBookmarks(
   source: ParagraphNode,
   was: number[],
   now: number[]
-): { bookmarks?: unknown } | undefined {
+): Pick<ParagraphNode, "bookmarks"> | undefined {
   if (now.length !== was.length) {
     return undefined;
   }
   if (now.every((count, index) => count === was[index])) {
     return {};
   }
-  const held = (source as { bookmarks?: unknown }).bookmarks;
+  const held = source.bookmarks;
   if (held === undefined) {
     return {};
   }
   if (!Array.isArray(held) || held.length !== was.length) {
     return undefined;
   }
-  const bookmarks: unknown[] = [];
+  const bookmarks: NonNullable<ParagraphNode["bookmarks"]> = [];
   for (let index = 0; index < held.length; index += 1) {
-    const bookmark = held[index] as { childIndex?: unknown } | null;
+    const bookmark = held[index];
     if (
       !bookmark ||
       typeof bookmark !== "object" ||

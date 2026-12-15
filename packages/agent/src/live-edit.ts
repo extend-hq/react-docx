@@ -1,7 +1,7 @@
 import type { AgentToolStreamEvent } from "@extend-ai/agent-core";
 import { diffDocxBlocks, revertDocxBlocks } from "./diff";
 import { applyDocxOps } from "./apply";
-import { findDocxBlock, indexDocxBlocks } from "./blocks";
+import { findDocxBlock, indexDocxBlocks, storyOfBlock } from "./blocks";
 import { locateQuote, paragraphText } from "./text";
 import { changedSpan, countWords, revealWords, streamingTextPrefix, type WordFrame } from "./stream-words";
 import { runDocxEdit, type DocxToolsOptions } from "./tools";
@@ -27,7 +27,7 @@ export interface DocxStreamText {
   text: string;
 }
 
-export interface LiveEditsOptions extends Pick<DocxToolsOptions,"operations"|"commentAuthor"> {
+export interface LiveEditsOptions extends Pick<DocxToolsOptions, "operations" | "commentAuthor" | "imageAssets"> {
   store: DocxDocumentStore;
   session: DocxAgentSession;
   /** The tools `createDocxTools` made, with edits applied directly. */
@@ -265,12 +265,16 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
       // in that table if the preview can no longer be taken out on its own.
       if (call.changes.size && base !== current) {
         const removed = diffDocxBlocks(current, base);
-        const index = indexDocxBlocks(current);
+        const index = indexDocxBlocks(current, safe.some(storyOfBlock) ? "all" : "body");
+        const owner = (id: DocxBlockId) => {
+          const entry = index.byId.get(id);
+          return entry && (entry.story?.nodes ?? current.nodes)[entry.bodyIndex];
+        };
         const affectedTables = new Set([...removed.changed, ...removed.created, ...removed.removed]
-          .filter(id => !safe.includes(id)).map(id => index.byId.get(id)?.bodyIndex));
+          .filter(id => !safe.includes(id)).map(owner));
         for (const id of safe) {
           const entry = index.byId.get(id);
-          if (entry?.depth && affectedTables.has(entry.bodyIndex)) call.conflicts.add(id);
+          if (entry?.depth && affectedTables.has(owner(id))) call.conflicts.add(id);
         }
         if (call.conflicts.size) {
           safe = ids.filter(id => !call.conflicts.has(id));
@@ -392,7 +396,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     // version uses the same formatting and match as the complete edit.
     const source = !shown?.source ? current : current === shown.last ? shown.source
       : revertDocxBlocks(current, shown.source, [shown.block]);
-    const entry = findDocxBlock(indexDocxBlocks(source), ref);
+    const entry = findDocxBlock(indexDocxBlocks(source, storyOfBlock(ref)), ref);
     if (entry?.node.type !== "paragraph") return;
     let start = 0;
     let original = paragraphText(entry.node);
@@ -427,7 +431,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
         return;
       }
     } else {
-      const outcome = applyDocxOps(source, [edit], session.allowLoss === undefined ? {} : { allowLoss: session.allowLoss });
+      const outcome = applyDocxOps(source, [edit], { allowLoss: session.allowLoss, basePackage: store.getPackage?.() });
       if (!outcome.ok || !store.commit(() => outcome.model, applyOptions(call))) {
         frame.pending = false;
         return;
@@ -462,7 +466,7 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
         let original = completeString(partialField(op, "find")) ?? "";
         if (kind === "setText") {
           const ref = completeString(partialField(op, "block"));
-          const entry = ref && findDocxBlock(indexDocxBlocks(shown?.source ?? session.getModel()), ref);
+          const entry = ref && findDocxBlock(indexDocxBlocks(shown?.source ?? session.getModel(), storyOfBlock(ref)), ref);
           if (entry && entry.node.type === "paragraph") original = paragraphText(entry.node);
         }
         const span = changedSpan(original, text.value, text.complete);
@@ -635,7 +639,10 @@ export function createLiveEdits(options: LiveEditsOptions): LiveEdits {
     const { model: made, result } = runDocxEdit(
       base,
       pinned(call, input),
-      {allowLoss: session.allowLoss, operations: options.operations, commentAuthor: options.commentAuthor}
+      {
+        allowLoss: session.allowLoss, basePackage: store.getPackage?.(), operations: options.operations,
+        commentAuthor: options.commentAuthor, imageAssets: options.imageAssets,
+      }
     );
 
     // One step from what is showing to what the edit made.

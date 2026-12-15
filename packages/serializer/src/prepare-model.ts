@@ -5,6 +5,7 @@ import {
   type ParagraphNode,
   type TableNode,
 } from "@extend-ai/react-docx-doc-model";
+import { drawingSourceRun } from "./drawing-parts";
 
 function mapUnchanged<T>(values: T[], transform: (value: T) => T): T[] {
   let result: T[] | undefined;
@@ -20,6 +21,10 @@ function mapUnchanged<T>(values: T[], transform: (value: T) => T): T[] {
 
 function prepareParagraph(paragraph: ParagraphNode): ParagraphNode {
   const children = mapUnchanged(paragraph.children, (child) => {
+    if (!paragraph.sourceXml && child.type === "image") {
+      const run = drawingSourceRun(child);
+      if (run) return run;
+    }
     if (child.type !== "image" || !child.contentNodes) return child;
     const contentNodes = prepareNodes(child.contentNodes);
     return contentNodes === child.contentNodes ? child : { ...child, contentNodes };

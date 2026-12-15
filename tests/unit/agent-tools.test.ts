@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   callAgentTool,
+  createDocxAgent,
   createDocxMemoryStore,
   createDocxSession,
   createDocxTools,
@@ -452,7 +453,7 @@ describe("docx_edit", () => {
   });
 
   it("explains each kind of refusal in words the model can act on", async () => {
-    const { text, tag } = await open();
+    const { text, tag, kit } = await open();
     const refusal = (op: Record<string, unknown>) =>
       text("docx_edit", { ops: [op] });
 
@@ -467,13 +468,14 @@ describe("docx_edit", () => {
     );
     expect(
       await refusal({
-        op: "insertParagraphs",
-        after: `${tag}/4/row/0/cell/0/0`,
-        paragraphs: [{ text: "x" }],
+        op: "deleteBlock",
+        block: `${tag}/4/row/0/cell/0/0`,
       })
-    ).toContain("cannot be added inside table cells yet");
+    ).toContain("Keep a final paragraph inside a table cell");
+    const schema = kit.tools.find(tool => tool.name === "docx_edit")!.inputSchema;
+    const operations = schema.properties!.ops!.items!.properties!.op!.enum!;
     expect(await refusal({ op: "bold", block: `${tag}/1` })).toContain(
-      'Unknown op "bold". Use one of replaceText, setText, insertParagraphs, deleteBlock, setParagraphStyle, formatText, insertTable, editTable, formatTableCells, addComment, splitParagraph, joinParagraphs.'
+      `Unknown op "bold". Use one of ${operations.join(", ")}.`
     );
     expect(await refusal({ op: "deleteBlock", block: `${tag}/42` })).toContain(
       "Ids come from the read and find tools"
@@ -768,5 +770,199 @@ describe("a whole turn, the way a harness runs it", () => {
       {}
     );
     expect(reread.content[0]!.text).toContain("pending-insertion] 1. Term");
+  });
+});
+
+describe("document-wide tools", () => {
+  const dataBase64 = "R0lGODlhAwACAPAAAAAA/wAAACH5BAAAAAAALAAAAAADAAIAAAIChF8AOw==";
+  const imageAssets = { logo: { dataBase64, contentType: "image/gif", alt: "Emblem" } };
+  const imageOp = { op: "insertImage", block: "body/0", image: { assetId: "logo", widthPx: 120 } };
+  const properties = (kit: ReturnType<typeof createDocxTools>) =>
+    kit.tools.find(tool => tool.name === "docx_edit")!.inputSchema.properties!.ops!.items!.properties!;
+
+  it("exposes enabled settings without leaking the assets or wider permissions to another turn", async () => {
+    const { kit, call } = await open(p("Body"), {
+      operations: ["resizeImage", "formatTableRows", "insertHtml"], imageAssets,
+    });
+    const fields = properties(kit);
+    expect(Object.keys(fields).sort()).toEqual(["after", "before", "block", "image", "op", "range", "rich", "table"]);
+    expect(Object.keys(fields.image.properties!).sort()).toEqual(["heightPx", "index", "widthPx"]);
+    expect(fields.table.properties).toHaveProperty("isHeader");
+    expect(fields.table.properties).not.toHaveProperty("widthTwips");
+    expect(Object.keys(fields.rich.properties!)).toEqual(["html"]);
+    expect((await call("docx_edit", { ops: [imageOp] })).isError).toBe(true);
+    const unrestricted = properties((await open(p("Body"))).kit);
+    expect(unrestricted.image.properties).not.toHaveProperty("assetId");
+    expect(unrestricted.image.properties).toHaveProperty("dataBase64");
+    expect(unrestricted.table.properties).toHaveProperty("widthTwips");
+    expect(unrestricted.rich.properties).toHaveProperty("ooxml");
+    expect(Object.keys(unrestricted.note.properties!).sort()).toEqual(["id", "kind", "position"]);
+    const move = properties((await open(p("Body"), { operations: ["moveImage", "deleteNote"] })).kit);
+    expect(move.next).toEqual({ type: "string" });
+    expect(move.image.properties).not.toHaveProperty("dataBase64");
+    expect(Object.keys(move.note.properties!).sort()).toEqual(["id", "kind"]);
+  });
+
+  it("resolves only host-provided IDs, rejects conflicting sources and keeps valid sibling edits", async () => {
+    const { kit, call, session, pkg } = await open(p("Body"), { imageAssets });
+    expect(properties(kit).image.properties!.assetId.enum).toEqual(["logo"]);
+    expect(JSON.stringify(listAgentTools(kit.tools))).not.toContain(dataBase64);
+    const result = await call("docx_edit", { ops: [
+      { ...imageOp, image: { assetId: "toString" } },
+      { ...imageOp, image: { assetId: "logo", dataBase64 } },
+      imageOp,
+    ] });
+    expect(result.structuredContent?.refused).toMatchObject([{ index: 0 }, { index: 1 }]);
+    expect(result.structuredContent?.results).toMatchObject([{ op: "insertImage" }]);
+    expect(JSON.stringify(result)).not.toContain(dataBase64);
+    expect(imageOp.image).toEqual({ assetId: "logo", widthPx: 120 });
+    const read = await call("docx_read", { formatting: true });
+    expect(JSON.stringify(read)).not.toContain(dataBase64);
+    expect(read.structuredContent?.blocks).toMatchObject([{
+      pictures: [{ index: 1, widthPx: 120, heightPx: 80, alt: "Emblem" }],
+    }]);
+    const saved = await reopen(session.getModel(), pkg);
+    expect(saved.pkg.binaryAssets.size).toBe(1);
+  });
+
+  it("previews a supplied picture without exposing the bytes or writing it before approval", async () => {
+    const { kit, call, session, pkg } = await open(p("Body"), { edits: "propose", imageAssets });
+    const result = await call("docx_edit", { ops: [imageOp] });
+    expect(result.structuredContent).toMatchObject({ proposed: true, requiresAcceptance: true });
+    expect(result.content[0]!.text).toContain("until accepted");
+    expect(JSON.stringify(result)).not.toContain(dataBase64);
+    const preview = await call("docx_read", { formatting: true });
+    expect(preview.structuredContent?.blocks).toMatchObject([{ pictures: [{ alt: "Emblem" }] }]);
+    expect((await reopen(session.getModel(), pkg)).pkg.binaryAssets.size).toBe(0);
+    expect(kit.getProposal()?.accept().ok).toBe(true);
+    expect((await reopen(session.getModel(), pkg)).pkg.binaryAssets.size).toBe(1);
+    expect(session.undo()).toBe(true);
+    expect((await reopen(session.getModel(), pkg)).pkg.binaryAssets.size).toBe(0);
+  });
+
+  it("lists paragraph styles with dedicated cursors and no internal formatting metadata", async () => {
+    const { model } = await loadDocx(p("Body"));
+    model.metadata.paragraphStyles = [
+      { id: "base", name: "Body", align: "center" }, { id: "quote", name: "Quotation", basedOnId: "base" },
+    ];
+    const { tools } = createDocxTools(createDocxSession(createDocxMemoryStore(model)));
+    const read = (input: unknown) => callAgentTool(tools, "docx_read", input);
+    const first = await read({ styles: true, limit: 1 });
+    expect(first.structuredContent).toEqual({ styles: [{ id: "base", name: "Body" }], next: "styles:1" });
+    const next = await read({ styles: true, from: first.structuredContent?.next });
+    expect(next.structuredContent).toEqual({ styles: [{ id: "quote", name: "Quotation" }] });
+    for (const from of ["layout:0", "styles:2", "comment:0:0"])
+      expect((await read({ styles: true, from })).isError).toBe(true);
+  });
+
+  it("paginates headers and edits a match without touching identical body text", async () => {
+    const { call, session } = await open(p("Same"));
+    const header = { type: "header" };
+    const setup = await call("docx_edit", { ops: [
+      { op: "setHeaderFooter", headerFooter: header, text: "Same" },
+      { op: "setHeaderFooter", headerFooter: { ...header, action: "append" }, text: "Next" },
+    ] });
+    expect(setup.structuredContent?.refused).toEqual([]);
+    const first = await call("docx_read", { story: "header", limit: 1 });
+    expect(first.structuredContent?.blocks).toMatchObject([{ text: "Same", story: "header", section: 1 }]);
+    expect(first.content[0]!.text).toContain('story: "header"');
+    const second = await call("docx_read", { story: "header", from: first.structuredContent?.next });
+    expect(second.structuredContent?.blocks).toMatchObject([{ text: "Next" }]);
+    const found = await call("docx_find", { story: "header", query: "Same" });
+    expect(found.structuredContent?.matches).toMatchObject([{ story: "header", text: "Same" }]);
+    const [{ block }] = found.structuredContent?.matches as Array<{ block: string }>;
+    const edit = await call("docx_edit", { ops: [{ op: "setText", block, text: "Different" }] });
+    expect(edit.content[0]!.text).toContain("Different");
+    expect(bodyTexts(session.getModel())).toEqual(["Same"]);
+    expect((await call("docx_find", { story: "all", query: "Same" })).structuredContent?.total).toBe(1);
+    for (const input of [{ story: "unknown" }, { story: "header", page: 1 },
+      { story: "all", comments: true }, { revisions: true, pageSetup: true }, { revisions: 1 }])
+      expect((await call("docx_read", input)).isError).toBe(true);
+    expect((await call("docx_find", { query: "Same", story: [] })).isError).toBe(true);
+  });
+
+  it("streams non-body text and rolls back interrupted previews in the same story", async () => {
+    const { call, store, session } = await open(p("Body"));
+    await call("docx_edit", { ops: [
+      { op: "setHeaderFooter", headerFooter: { type: "footer" }, text: "Old" },
+    ] });
+    const read = await call("docx_read", { story: "footer" });
+    const [{ id: block }] = read.structuredContent?.blocks as { id: string }[];
+    const arrivals: string[] = [];
+    const agent = createDocxAgent(store, {
+      streaming: true, onStreamText: part => arrivals.push(part.text),
+    });
+    const stream = agent.stream!;
+    const input = { ops: [{ op: "setText", block, text: "New footer text" }] };
+    stream.handle({ type: "tool-start", id: "a", name: "docx_edit" });
+    stream.handle({ type: "tool-input", id: "a", input });
+    stream.flush();
+    expect(arrivals.join("")).toBe("New footer text");
+    expect(bodyTexts(session.getModel())).toEqual(["Body"]);
+    const footer = () => call("docx_read", { story: "footer" });
+    expect((await footer()).structuredContent?.blocks).toMatchObject([{ text: "New footer text" }]);
+    stream.handle({ type: "tool-abandoned", id: "a" });
+    expect((await footer()).structuredContent?.blocks).toMatchObject([{ text: "Old" }]);
+    stream.settle();
+  });
+
+  it("discovers tracked changes by revision ID and pages through them without splitting Unicode", async () => {
+    const text = "X🙂YZ";
+    const body = '<w:p><w:ins w:id="42" w:author="A"><w:r><w:t>' + text + '</w:t></w:r></w:ins></w:p>';
+    const { call } = await open(body, { readLimit: 2 });
+    const read = (from?: unknown) => call("docx_read", { revisions: true, from });
+    const first = await read();
+    const [entry] = first.structuredContent?.revisions as { id: string; text: string }[];
+    expect(entry).toMatchObject({ text: "X", author: "A", kind: "insertion", scope: "text" });
+    expect(entry.id).toBeTruthy();
+    const second = await read(first.structuredContent?.next);
+    expect(second.structuredContent?.revisions).toMatchObject([{ id: entry.id, text: "🙂" }]);
+    const third = await read(second.structuredContent?.next);
+    expect(third.structuredContent?.revisions).toMatchObject([{ id: entry.id, text: "YZ" }]);
+    expect(third.structuredContent?.next).toBeUndefined();
+    for (const from of ["revision:0:2", "comment:0:0", "revision:1:0"])
+      expect((await read(from)).isError).toBe(true);
+    const reviewed = await call("docx_edit", { ops: [
+      { op: "review", review: { action: "accept", revisionId: entry.id } },
+    ] });
+    expect(reviewed.structuredContent?.refused).toEqual([]);
+    expect((await read()).structuredContent?.total).toBe(0);
+  });
+
+  it("uses the same footer IDs for tracked changes, reads and edits", async () => {
+    const { call, store } = await open(p("Body"));
+    await call("docx_edit", { ops: [
+      { op: "setHeaderFooter", headerFooter: { type: "footer" }, text: "Old" },
+    ] });
+    const read = await call("docx_read", { story: "footer" });
+    const [{ id: block }] = read.structuredContent?.blocks as { id: string }[];
+    const tracked = createDocxAgent(store, { trackChanges: true });
+    const edit = await tracked.callTool("docx_edit", { ops: [{ op: "setText", block, text: "New" }] });
+    expect(edit.structuredContent?.refused).toEqual([]);
+    const result = await tracked.callTool("docx_read", { revisions: true });
+    expect(result.structuredContent?.revisions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ block, story: "footer", section: 1, kind: "insertion", text: "New" }),
+    ]));
+  });
+
+  it("shows the current author's tracked edits and attributes replies to the host's author", async () => {
+    const { call, kit } = await open(p("First"), { commentAuthor: "Host" }, { trackChanges: { author: "Writer" } });
+    const write = (op: Record<string, unknown>) => call("docx_edit", { ops: [op] });
+    expect((await write({ op: "setText", block: "body/0", text: "Second" })).isError).toBeFalsy();
+    const revisions = await call("docx_read", { revisions: true });
+    expect(revisions.structuredContent?.revisions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ text: "Second", kind: "insertion", author: "Writer" }),
+    ]));
+    expect(properties(kit)).not.toHaveProperty("author");
+    expect((await write({ op: "addComment", block: "body/0", text: "Feedback" })).isError).toBeFalsy();
+    const comments = () => call("docx_read", { comments: true });
+    const [comment] = (await comments()).structuredContent?.comments as { id: number }[];
+    const reply = await write({
+      op: "review", review: { action: "reply", commentId: comment.id }, text: "Done", author: "Spoofed",
+    });
+    expect(reply.structuredContent?.refused).toEqual([]);
+    expect((await comments()).structuredContent?.comments).toMatchObject([
+      { text: "Feedback", author: "Host" }, { text: "Done", parentId: comment.id, author: "Host" },
+    ]);
   });
 });

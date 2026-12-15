@@ -206,6 +206,8 @@ function cloneImageRun(run: ImageRunNode): ImageRunNode {
     model3d: run.model3d && structuredClone(run.model3d),
     blockId: run.blockId,
     semanticKind: run.semanticKind,
+    chartData: run.chartData && structuredClone(run.chartData),
+    chartPartName: run.chartPartName,
     mathMl: run.mathMl,
     contentNodes: run.contentNodes?.map(node => node.type === "paragraph" ? cloneParagraphNode(node) : cloneTableNode(node)),
     src: run.src,
