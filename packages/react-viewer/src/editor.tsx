@@ -1,4 +1,4 @@
-import { inlineDrawingEffectExtent, inlineDrawingEffectMargins } from "./inline-drawing-layout";
+import { inlineDrawingEffectExtent, inlineDrawingEffectMargins, rotatedInlineImage } from "./inline-drawing-layout";
 import { textEffectCss, textEffectSvgAttributes } from "./text-effects";
 import { assignProposalColors, groupTrackedChanges, reviewRevisionColor } from "./review-presentation";
 import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed, reviewParagraphRemoved } from "./review-model";
@@ -8742,7 +8742,7 @@ export function buildParagraphPretextLayoutSource(
         startOffset,
         endOffset: combinedText.length,
         style: lastTextStyle,
-        image: child,
+        image: rotatedInlineImage(child),
       });
       continue;
     }
@@ -15011,7 +15011,8 @@ function paragraphAfterSpacingPx(paragraph: ParagraphNode): number {
 }
 
 function paragraphWidowControlEnabled(paragraph: ParagraphNode): boolean {
-  return paragraph.style?.widowControl !== false;
+  // Keeping two lines together would push the second of two tall pictures off the page.
+  return paragraph.style?.widowControl !== false && paragraphHasVisibleText(paragraph);
 }
 
 function paragraphIsOnlyExplicitPageBreak(paragraph: ParagraphNode): boolean {
