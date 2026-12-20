@@ -8,7 +8,6 @@ import {
   type DocxCommentCardRenderProps,
   type DocxEditorController,
   DocxEditorViewer,
-  getDocxEditorStore,
   groupTrackedChanges,
   type DocxSelectedFormField,
   type DocxTableContextMenuActionId,
@@ -99,14 +98,7 @@ import { useSkin } from "./skins/skin";
 import { Glass } from "./skins/glass";
 import { ThemeMenu } from "./skins/theme-menu";
 
-import type { AgentKeys } from "@/agent/settings";
-import type { DocxStreamText } from "@extend-ai/react-docx/agent";
-import { AgentPanel } from "@/agent/agent-panel";
-import { agentChatFor } from "@/agent/use-agent-chat";
-import { createStreamPaint, revealTrackedInsertions } from "@/agent/stream-paint";
-import { AgentToggle } from "@/agent/agent-toggle";
 import { BlockInspector } from "@/components/block-inspector";
-import { ExportTextCopy } from "@/components/export-text-copy";
 import {
   keepSelection,
   RibbonButton,
@@ -161,7 +153,6 @@ import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
-import { useDocxAgentDevHooks } from "@/lib/agent-dev-hooks";
 import { cn } from "@/lib/utils";
 import { createWelcomeDocumentModel, WELCOME_FILE_NAME } from "@/lib/welcome-document";
 
@@ -225,19 +216,6 @@ function CountBadge({ count }: { count: number }): React.JSX.Element {
       {count}
     </span>
   );
-}
-
-function CommentCount({ store, count }: { store: ReturnType<typeof getDocxEditorStore>; count: number }) {
-  const revisions = store.agentRevisions;
-  React.useSyncExternalStore(revisions.subscribe, revisions.version, revisions.version);
-  if (revisions.pending) {
-    try {
-      count = revisions.project(store.getModel()).metadata.comments?.length ?? 0;
-    } catch {
-      // The viewer reports conflicts and continues to show the live document.
-    }
-  }
-  return count ? <CountBadge count={count} /> : null;
 }
 
 function countWordsInText(text: string): number {
@@ -1934,33 +1912,12 @@ function PlaygroundApp(): React.JSX.Element {
     starterModel: WELCOME_DOCUMENT,
     initialFileName: WELCOME_FILE_NAME,
   });
-  useDocxAgentDevHooks(editor);
-  const agentStore = getDocxEditorStore(editor);
   const trackedChangeCount = React.useMemo(
     () => groupTrackedChanges(editor.trackedChanges).length,
     [editor.trackedChanges]
   );
-  const [agentKeys, setAgentKeys] = React.useState<AgentKeys>({
-    anthropic: "",
-    openai: "",
-    google: "",
-  });
-  const changeAgentKey = React.useCallback((provider: keyof AgentKeys, key: string) => {
-    setAgentKeys(current => ({ ...current, [provider]: key }));
-  }, []);
-  const [showAgent, setShowAgent] = React.useState(false);
-  const closeAgent = React.useCallback(() => setShowAgent(false), []);
   const [showBlocks, setShowBlocks] = React.useState(false);
   const blockViewerRootRef = React.useRef<HTMLDivElement>(null);
-  React.useEffect(() => {
-    const root = blockViewerRootRef.current;
-    if (!root) return;
-    const paint = createStreamPaint(root, block => root.querySelectorAll<HTMLElement>(
-      `[data-docx-paragraph-host][data-docx-source-id="${CSS.escape(block)}"]`
-    ));
-    const unsubscribe = agentChatFor(agentStore).onStreamText(paint.add);
-    return () => { unsubscribe(); paint.dispose(); };
-  }, [agentStore]);
   const { documentTheme, setDocumentTheme } = useDocxDocumentTheme(editor);
   const { layout: pageLayout } = useDocxPageLayout(editor);
   const [navigationPaneOpen, setNavigationPaneOpen] = React.useState(false);
@@ -2039,24 +1996,6 @@ function PlaygroundApp(): React.JSX.Element {
     useDocxFormFields(editor);
   const [revisionDisplay, setRevisionDisplay] = React.useState<"balloons" | "inline">("balloons");
   const { showTrackedChanges, setShowTrackedChanges } = useDocxTrackChanges(editor);
-  const trackedStream = React.useRef<{ document: number; seen: Set<string> } | undefined>(undefined);
-  React.useLayoutEffect(() => {
-    const stream = trackedStream.current;
-    const root = blockViewerRootRef.current;
-    if (!stream || stream.document !== editor.documentLoadNonce || !root) return;
-    const added: DocxStreamText[] = [];
-    for (const { revision } of editor.trackedChanges) {
-      if (revision?.kind !== "insertion" || revision.scope !== "text" ||
-          !revision.text || stream.seen.has(revision.id)) continue;
-      stream.seen.add(revision.id);
-      for (const { nodeId, start, end } of revision.sourceRefs) {
-        if (start !== undefined && end === start + revision.text.length) {
-          added.push({ block: nodeId, start, text: revision.text });
-        }
-      }
-    }
-    if (added.length && !showTrackedChanges) return revealTrackedInsertions(root, added);
-  }, [editor.documentLoadNonce, editor.trackedChanges, showTrackedChanges]);
   const { comments, showComments, setShowComments } = useDocxComments(editor);
   const [themeReady, setThemeReady] = React.useState(false);
 
@@ -2107,10 +2046,7 @@ function PlaygroundApp(): React.JSX.Element {
     href: string;
   } | null>(null);
   const [chosenZoom, setZoomPercent] = React.useState<ViewerZoomLevel>();
-  const reviewMargin = showComments || (showTrackedChanges && revisionDisplay === "balloons");
-  const zoomPercent = chosenZoom ?? (showAgent && reviewMargin
-    ? "automatic"
-    : pageLayout.viewportDefaults.zoomPercent);
+  const zoomPercent = chosenZoom ?? pageLayout.viewportDefaults.zoomPercent;
   const [readOnlyRequested, setIsReadOnly] = React.useState(false);
   // OpenDocument files open view-only whatever the toggle says.
   const viewOnlyReason = editor.viewOnlyReason;
@@ -3528,11 +3464,8 @@ function PlaygroundApp(): React.JSX.Element {
           checked={showComments}
           onCheckedChange={setShowComments}
         >
-          <CommentCount store={agentStore} count={comments.length} />
+          {comments.length ? <CountBadge count={comments.length} /> : null}
         </RibbonToggle>
-      </RibbonGroup>
-      <RibbonGroup>
-        <ExportTextCopy store={agentStore} disabled={editor.isImporting || Boolean(viewOnlyReason)} />
       </RibbonGroup>
     </>
   );
@@ -3784,11 +3717,6 @@ function PlaygroundApp(): React.JSX.Element {
               checked={isReadOnly}
               onCheckedChange={setIsReadOnly}
             />
-            <AgentToggle
-              store={agentStore}
-              open={showAgent}
-              onOpenChange={setShowAgent}
-            />
           </div>
         </div>
         <div className="mt-1 flex h-11 items-center overflow-x-auto rounded-lg border bg-background px-2 shadow-xs/5 [scrollbar-width:none]">
@@ -3951,26 +3879,6 @@ function PlaygroundApp(): React.JSX.Element {
 
         {showBlocks ? (
           <BlockInspector model={editor.model} rootRef={blockViewerRootRef} />
-        ) : null}
-        {showAgent ? (
-          <AgentPanel
-            onStartTrackedStream={() => {
-              const stream = {
-                document: editor.documentLoadNonce,
-                seen: new Set(editor.trackedChanges.flatMap(({ revision }) => revision ? [revision.id] : [])),
-              };
-              trackedStream.current = stream;
-              return () => {
-                if (trackedStream.current === stream) trackedStream.current = undefined;
-              };
-            }}
-            keys={agentKeys}
-            onKeyChange={changeAgentKey}
-            store={agentStore}
-            viewerRootRef={blockViewerRootRef}
-            readOnly={isReadOnly}
-            onClose={closeAgent}
-          />
         ) : null}
       </main>
 

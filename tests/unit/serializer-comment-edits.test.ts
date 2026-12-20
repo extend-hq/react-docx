@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { W_NS, loadDocx, reopen } from "./agent-fixtures";
+import { W_NS, loadDocx, reopen } from "./document-fixtures";
 import { modelToDocumentXml } from "@extend-ai/react-docx-serializer";
 
 const body =
