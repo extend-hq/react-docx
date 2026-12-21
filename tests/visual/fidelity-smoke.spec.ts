@@ -438,14 +438,19 @@ test("repaginates when rendered body text would cross the physical page edge", a
     mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     buffer: smokeDocx(DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/, body + "<w:sectPr>")),
   });
-  const paragraphs = page.locator("[data-docx-page-body] [data-docx-paragraph-host]");
-  await expect(paragraphs.last()).toHaveText(lines.at(-1)!);
-  await expect.poll(() => paragraphs.evaluateAll(elements => elements.filter(element => {
-    const page = element.closest("[data-docx-page-surface]")!;
-    return element.getBoundingClientRect().bottom > page.getBoundingClientRect().bottom + 1;
-  }).length)).toBe(0);
-  await expect(paragraphs).toHaveText(lines);
-  expect(await page.locator("[data-docx-page-surface]").count()).toBeGreaterThan(1);
+  const selector = "[data-docx-page-body] [data-docx-paragraph-host]";
+  await expect.poll(() => page.evaluate(selector => {
+    const surfaces = new Set<Element>();
+    const text = Array.from(document.querySelectorAll(selector), element => {
+      const surface = element.closest("[data-docx-page-surface]");
+      if (!surface || element.getBoundingClientRect().bottom > surface.getBoundingClientRect().bottom + 1) {
+        return null;
+      }
+      surfaces.add(surface);
+      return element.textContent;
+    });
+    return surfaces.size > 1 ? text : [];
+  }, selector)).toEqual(lines);
 });
 
 test("keeps later page boundaries aligned after replacing across sections and pressing Enter", async ({ page }) => {
