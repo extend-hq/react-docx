@@ -204,14 +204,19 @@ test("keeps the blinking caret aligned with the active text across line spacing 
   const paragraphs = page.locator("[data-docx-page-surface] [data-docx-paragraph-host]");
   await expect(paragraphs.first()).toHaveText("Body");
   await page.evaluate(() => document.fonts.ready);
-  const checkCaret = async (paragraph: Locator, edge: "Home" | "End") => {
+  const checkCaret = async (paragraph: Locator, edge: "Home" | "End" | "ArrowLeft") => {
     await page.keyboard.press(edge);
     await expect(paragraph.locator("[data-docx-wrapped-caret]")).toBeAttached();
     const errors = await paragraph.evaluate((host, edge) => {
       const caret = host.querySelector("[data-docx-wrapped-caret]")!.getBoundingClientRect();
       const runs = host.querySelectorAll("[data-docx-text-start]");
       const range = document.createRange();
-      range.selectNodeContents(runs[edge === "Home" ? 0 : runs.length - 1]!);
+      const run = runs[edge === "Home" ? 0 : runs.length - 1]!;
+      range.selectNodeContents(run);
+      if (edge === "ArrowLeft") {
+        const last = run.lastChild as Text;
+        range.setEnd(last, last.length - 1);
+      }
       const text = range.getBoundingClientRect();
       return [
         Math.abs(caret.top - text.top),
@@ -233,6 +238,8 @@ test("keeps the blinking caret aligned with the active text across line spacing 
   await expect(page.locator("[data-docx-editor-root]")).toHaveAttribute("data-docx-resolved-zoom", "125");
   await paragraphs.nth(1).click();
   await checkCaret(paragraphs.nth(1), "End");
+  await checkCaret(paragraphs.nth(1), "ArrowLeft");
+  await checkCaret(paragraphs.nth(1), "Home");
 });
 
 test("keeps automatic text lines clear while honoring explicit exact spacing", async ({ page }) => {

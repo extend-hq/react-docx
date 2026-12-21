@@ -1627,6 +1627,34 @@ function resolveDomPositionFromTextOffset(element: HTMLElement, offset: number):
   return { node: element, offset: element.childNodes.length };
 }
 
+// Browser shaping can round glyph advances differently at fractional zoom.
+// Keep navigation in layout coordinates and align only the painted caret.
+function positionWrappedCaret(
+  caret: HTMLSpanElement,
+  fallback: PretextSelectionRect,
+  zoom: number
+): void {
+  const host = caret.parentElement;
+  const run = host?.querySelector<HTMLElement>("[data-docx-caret-offset]");
+  let { left, top, height } = fallback;
+  if (host && run) {
+    const position = resolveDomPositionFromTextOffset(run, Number(run.dataset.docxCaretOffset));
+    const range = run.ownerDocument.createRange();
+    range.setStart(position.node, position.offset);
+    range.collapse(true);
+    const bounds = range.getBoundingClientRect();
+    if (bounds.height > 0) {
+      const origin = host.getBoundingClientRect();
+      left = (bounds.left - origin.left) / zoom;
+      top = (bounds.top - origin.top) / zoom;
+      height = bounds.height / zoom;
+    }
+  }
+  caret.style.left = `${left}px`;
+  caret.style.top = `${top}px`;
+  caret.style.height = `${height}px`;
+}
+
 function setSelectionWithinElementByTextOffsets(
   element: HTMLElement,
   startOffset: number,
@@ -55827,9 +55855,17 @@ export function DocxEditorViewer({
           }
 
           if (activeSession) {
+            const offset = activeSession.selectionEnd;
+            const ownsCaret = caretRect &&
+              inputAnchorRect?.fragment.startOffset === fragment.startOffset &&
+              inputAnchorRect.fragment.endOffset === fragment.endOffset &&
+              offset >= overlapStart && offset <= overlapEnd;
             return (
               <span
                 key={`${keyPrefix}-active-${lineIndex}-${run.key}-${overlapStart}`}
+                data-docx-caret-offset={ownsCaret
+                  ? sanitizeRenderedPretextFragmentText(slice.slice(0, offset - overlapStart)).length
+                  : undefined}
                 data-docx-text-start={pretextBlockTextOffset(source, overlapStart)}
                 data-docx-text-end={pretextBlockTextOffset(source, overlapEnd)}
                 style={textStyle}
@@ -56277,15 +56313,15 @@ export function DocxEditorViewer({
           )}
           {activeSession && caretRect ? (
             <span
+              ref={(element) => {
+                if (element) positionWrappedCaret(element, caretRect, fragmentPaintZoomScale);
+              }}
               data-docx-wrapped-caret="true"
               contentEditable={false}
               {...{ [DOCX_THUMBNAIL_EXCLUDE_ATTRIBUTE]: "true" }}
               style={{
                 position: "absolute",
-                left: caretRect.left,
-                top: caretRect.top,
                 width: Math.max(1, caretRect.width),
-                height: caretRect.height,
                 backgroundColor: "#2563eb",
                 pointerEvents: "none",
                 zIndex: 4,
