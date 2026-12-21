@@ -12,6 +12,7 @@ import {
 } from "../../packages/react-viewer/src/editor";
 import {
   createDocxStoreChangeHub,
+  createDocxProjectionHost,
   remapDocxCursor,
   shiftOffsetThroughTextChange,
   type DocxDocumentStore,
@@ -460,14 +461,14 @@ describe("editor document store", () => {
     const before = store.getModel();
 
     store.commit(setText("b", "Bravo!"), {
-      origin: "agent",
+      origin: "external",
       label: "Tightened wording",
     });
 
     expect(changes).toHaveLength(1);
     expect(changes[0]).toMatchObject({
       revision: 1,
-      origin: "agent",
+      origin: "external",
       label: "Tightened wording",
     });
     expect(changes[0]!.previous).toBe(before);
@@ -486,9 +487,9 @@ describe("editor document store", () => {
   it("undoes a whole group in one step", () => {
     const store = getDocxEditorStore(captureEditor(threeParagraphs()));
 
-    store.commit(setText("a", "A1"), { origin: "agent", group: "turn-1" });
-    store.commit(setText("b", "B1"), { origin: "agent", group: "turn-1" });
-    store.commit(setText("c", "C1"), { origin: "agent", group: "turn-1" });
+    store.commit(setText("a", "A1"), { origin: "external", group: "turn-1" });
+    store.commit(setText("b", "B1"), { origin: "external", group: "turn-1" });
+    store.commit(setText("c", "C1"), { origin: "external", group: "turn-1" });
     expect(texts(store.getModel())).toEqual(["A1", "B1", "C1"]);
 
     expect(store.undo()).toBe(true);
@@ -519,9 +520,9 @@ describe("editor document store", () => {
     const editor = captureEditor(threeParagraphs());
     const store = getDocxEditorStore(editor);
 
-    store.commit(setText("a", "A1"), { origin: "agent", group: "turn-1" });
+    store.commit(setText("a", "A1"), { origin: "external", group: "turn-1" });
     editor.commitParagraphText(1, "Typed by the user");
-    store.commit(setText("c", "C1"), { origin: "agent", group: "turn-1" });
+    store.commit(setText("c", "C1"), { origin: "external", group: "turn-1" });
 
     store.undo();
     expect(texts(store.getModel())).toEqual([
@@ -578,7 +579,7 @@ describe("editor document store", () => {
     editor.setActiveTextRange(caret(2, 3));
 
     store.commit(insertBefore("a", paragraph("new", "Inserted")), {
-      origin: "agent",
+      origin: "external",
     });
 
     // The caret was three characters into "Charlie"; it still is, although
@@ -594,7 +595,7 @@ describe("editor document store", () => {
     const store = getDocxEditorStore(editor);
     editor.setActiveTextRange(caret(2, 7));
 
-    store.commit(setText("c", "Hey Charlie"), { origin: "agent" });
+    store.commit(setText("c", "Hey Charlie"), { origin: "external" });
 
     expect(store.view.getContext().selection).toEqual({
       start: { block: "c", offset: 11 },
@@ -608,10 +609,10 @@ describe("editor document store", () => {
     editor.setActiveTextRange(caret(1, 2));
 
     store.commit(insertBefore("a", paragraph("new", "Inserted")), {
-      origin: "agent",
+      origin: "external",
       group: "turn-1",
     });
-    store.commit(setText("c", "C1"), { origin: "agent", group: "turn-1" });
+    store.commit(setText("c", "C1"), { origin: "external", group: "turn-1" });
     expect(store.view.getContext().selection?.start).toEqual({
       block: "b",
       offset: 2,
@@ -682,5 +683,36 @@ describe("editor document store", () => {
       start: { block: "b", offset: 1 },
       end: { block: "c", offset: 4 },
     });
+  });
+});
+
+describe("document projections", () => {
+  it("separates preview and export and detaches cleanly", () => {
+    const host = createDocxProjectionHost();
+    const source = model([]);
+    const displayed = model([paragraph("a", "Preview")]);
+    const saved = model([paragraph("b", "Export")]);
+    const versions: number[] = [];
+    const unsubscribe = host.subscribe(() => versions.push(host.version()));
+    let changed: (() => void) | undefined;
+    const detach = host.attach({
+      subscribe(listener) {
+        changed = listener;
+        return () => { changed = undefined; };
+      },
+      clear: () => changed?.(),
+      preview: () => displayed,
+      project: () => saved,
+    });
+    expect(host.preview?.(source)).toBe(displayed);
+    expect(host.project(source)).toBe(saved);
+    host.clear();
+    detach();
+    detach();
+    expect(changed).toBeUndefined();
+    expect(host.project(source)).toBe(source);
+    expect(host.preview?.(source)).toBe(source);
+    expect(versions).toEqual([1, 2, 3]);
+    unsubscribe();
   });
 });

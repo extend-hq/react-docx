@@ -1,5 +1,4 @@
 import path from "path";
-import { clippyIdleSprite } from "./clippy-idle-plugin";
 import { existsSync, readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, normalizePath, type Plugin } from "vite";
@@ -15,7 +14,7 @@ const builtViewerDir = `${normalizePath(path.resolve(workspaceRoot, "packages/re
  * packages/react-viewer/dist, so a rebuild has to reload that page. Left to
  * Vite, a rebuild reloads every open page. The React playground runs from
  * source and has nothing to gain from that: it only loses its document, its
- * place in it and its conversation, whenever anyone builds the package.
+ * place in it, whenever anyone builds the package.
  *
  * So a change to the built viewer reloads the vanilla page alone, once the
  * build has stopped writing files.
@@ -48,7 +47,6 @@ const workspaceSourceAliases = {
   "@extend-ai/react-docx": path.resolve(workspaceRoot, "packages/react-viewer/src/index.tsx"),
   "@extend-ai/react-docx-doc-model": path.resolve(workspaceRoot, "packages/doc-model/src/index.ts"),
   "@extend-ai/react-docx-editor-ops": path.resolve(workspaceRoot, "packages/editor-ops/src/index.ts"),
-  "@extend-ai/react-docx-agent": path.resolve(workspaceRoot, "packages/agent/src/index.ts"),
   "@extend-ai/react-docx-layout-core": path.resolve(workspaceRoot, "packages/layout-core/src/index.ts"),
   "@extend-ai/react-docx-layout-engine": path.resolve(workspaceRoot, "packages/layout-engine/src/index.ts"),
   "@extend-ai/react-docx-ooxml-core": path.resolve(workspaceRoot, "packages/ooxml-core/src/index.ts"),
@@ -69,28 +67,8 @@ export default defineConfig({
     },
   },
   worker: { format: "es" },
-  plugins: [clippyIdleSprite(), react(), tsconfigPaths(), tailwindcss(), builtViewerReloadsVanillaOnly()],
+  plugins: [react(), tsconfigPaths(), tailwindcss(), builtViewerReloadsVanillaOnly()],
   optimizeDeps: {
-    // The assistant's SDKs are imported only when a harness is first used.
-    // Named here, they are prepared when the server starts. Found later, they
-    // make Vite reload the page in the middle of the first conversation. That
-    // goes for every path a harness imports from, not only a package's root.
-    include: [
-      "ai",
-      "langchain",
-      "@langchain/core/messages",
-      "@langchain/core/tools",
-      "@langchain/openai",
-      "@google/adk",
-      "@ai-sdk/anthropic",
-      "@ai-sdk/google",
-      "@ai-sdk/openai",
-      "@anthropic-ai/sdk",
-      "clippyjs",
-      "clippyjs/agents/clippy",
-      "openai",
-      "openai/lib/responses/ResponseInputItems",
-    ],
     exclude: [
       ...Object.keys(workspaceSourceAliases),
       "@extend-ai/react-docx/vanilla",
@@ -100,7 +78,6 @@ export default defineConfig({
   resolve: {
     dedupe: ["react", "react-dom"],
     alias: [
-      { find: /^@extend-ai\/react-docx\/agent$/, replacement: path.resolve(workspaceRoot, "packages/react-viewer/src/agent.ts") },
       { find: /^@extend-ai\/react-docx\/vanilla$/, replacement: path.resolve(workspaceRoot, "packages/react-viewer/dist/vanilla.js") },
       { find: /^@extend-ai\/react-docx\/internal$/, replacement: path.resolve(workspaceRoot, "packages/react-viewer/dist/internal.js") },
       { find: "@", replacement: path.resolve(__dirname, "./src") },

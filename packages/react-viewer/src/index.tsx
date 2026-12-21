@@ -1271,5 +1271,4 @@ export { resolveDocxCommentLinks, type DocxCommentLink } from "./editor";
 
 export type { DocxDocumentStore } from "./editor-store";
 
-export { DocxProposalReview, type DocxProposalReviewProps, type DocxProposalReviewRenderProps } from "./proposal-review";
 export { groupTrackedChanges } from "./review-presentation";
