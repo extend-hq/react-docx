@@ -1,5 +1,11 @@
 # @extend-ai/react-docx
 
+## 0.15.6
+
+### Patch Changes
+
+- Use the published `@extend-ai/pages` 0.6.7 parser runtime and update the bundled fallback fonts to Office Fonts 0.2.1.
+
 ## 0.15.5
 
 ### Patch Changes

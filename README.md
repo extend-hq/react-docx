@@ -62,10 +62,10 @@ pnpm test:visual
 | OOXML parts and normalized model | [packages/ooxml-core](packages/ooxml-core), [packages/doc-model](packages/doc-model) |
 | Editing and DOCX export | [packages/editor-ops](packages/editor-ops), [packages/serializer](packages/serializer) |
 | Pagination and layout | [packages/layout-engine](packages/layout-engine), [packages/layout-core](packages/layout-core) |
-| WASM build and Rust adapter | [packages/wasm](packages/wasm), [crates/docx-wasm](crates/docx-wasm) |
+| Parser runtime and loader | [packages/wasm](packages/wasm) |
 | Manual and automated validation | [apps/playground](apps/playground), [tests](tests), [Word fidelity harness](docs/word-fidelity-harness.md) |
 
-Parser fixes belong in [Duke Office](https://github.com/extend-hq/duke-office). Normal JS builds validate the committed WASM; [runtime updates](docs/rust-publishing.md) must include rebuilt bindings, lockfiles, provenance and notices. npm releases use Changesets; Rust and npm versions are independent. See [playground deployment](docs/playground-deployment.md) for build provenance.
+Parser fixes belong in Office Kit, which publishes the parser to npm as [`@extend-ai/pages`](https://www.npmjs.com/package/@extend-ai/pages). Builds copy its WASM into the viewer; see [runtime updates](docs/rust-publishing.md). npm releases use Changesets. See [playground deployment](docs/playground-deployment.md) for build provenance.
 
 ## Visual comparisons
 

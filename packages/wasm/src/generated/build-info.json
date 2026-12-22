@@ -1,13 +1,5 @@
 {
-  "source": "registry",
-  "rustDocxVersion": "0.6.5",
-  "rustDocxWasmVersion": "0.6.5",
-  "rustOfficeArtVersion": "0.3.0",
-  "rustOfficeChartsVersion": "0.4.0",
-  "rustOdfVersion": "0.4.0",
-  "rustSourceSha256": "42bbfe1c61c41cdc440eb5fabae6e4b455fca7d3338cd691ae32bd71a0a93488",
-  "wasmSha256": "7cb0eb90e5995e03b2b218907ca4cf5c074038bc8d0eaf2f78fabe7ecc755f0a",
-  "cargoLockSha256": "3124fd2507fb25a88d0c5f1ec6f92f4eaeee1253626fc3392dcad8d9861a0f48",
-  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
-  "noticesSha256": "8fa990d618dcad3a1fed1c24d40af78819596a0655a66d69b1dd349cf783dfa3"
+  "package": "@extend-ai/pages",
+  "version": "0.6.7",
+  "wasmSha256": "29c4d8aa8eb109383ca3b9c72442449539ad37c016b241ebde00b0dd11f1c161"
 }
