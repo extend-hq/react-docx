@@ -240,8 +240,8 @@ importers:
         version: 3.1.0
     devDependencies:
       '@extend-ai/office-fonts':
-        specifier: https://github.com/extend-hq/rust-office/releases/download/office-fonts-v0.1.0/extend-ai-office-fonts-0.1.0.tgz
-        version: https://github.com/extend-hq/rust-office/releases/download/office-fonts-v0.1.0/extend-ai-office-fonts-0.1.0.tgz
+        specifier: 0.2.1
+        version: 0.2.1
       '@hugeicons/core-free-icons':
         specifier: ^3.1.1
         version: 3.1.1
@@ -269,6 +269,9 @@ importers:
 
   packages/wasm:
     devDependencies:
+      '@extend-ai/pages':
+        specifier: 0.6.7
+        version: 0.6.7
       tsup:
         specifier: ^8.5.0
         version: 8.5.1(jiti@2.6.1)(postcss@8.5.32)(typescript@5.9.3)
@@ -853,9 +856,12 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@extend-ai/office-fonts@https://github.com/extend-hq/rust-office/releases/download/office-fonts-v0.1.0/extend-ai-office-fonts-0.1.0.tgz':
-    resolution: {tarball: https://github.com/extend-hq/rust-office/releases/download/office-fonts-v0.1.0/extend-ai-office-fonts-0.1.0.tgz}
-    version: 0.1.0
+  '@extend-ai/office-fonts@0.2.1':
+    resolution: {integrity: sha512-elfrR+59C1dk6Yue5HtPO2hR9TDFp4DMr6SauC521tUR4Zb8hDtKBUSx5UFOxAEYtzZXo9lxzLpIJ6cyV05PAg==}
+
+  '@extend-ai/pages@0.6.7':
+    resolution: {integrity: sha512-M2MLpftcV/wOHFLVksr1n/sD+pj/FfXvmIZEGgvGWeTtO+iPRlPMirlDrpx6C5A+ud1kFc5ki/8V2SjF0PEtWQ==}
+    engines: {node: '>=20'}
 
   '@floating-ui/core@1.7.4':
     resolution: {integrity: sha512-C3HlIdsBxszvm5McXlB8PeOEWfBhcGBTZGkGlWc2U0KFY5IwG5OQEuQ8rq52DZmcHDlPLd+YFBK+cZcytwIFWg==}
@@ -4867,7 +4873,9 @@ snapshots:
   '@esbuild/win32-x64@0.27.3':
     optional: true
 
-  '@extend-ai/office-fonts@https://github.com/extend-hq/rust-office/releases/download/office-fonts-v0.1.0/extend-ai-office-fonts-0.1.0.tgz': {}
+  '@extend-ai/office-fonts@0.2.1': {}
+
+  '@extend-ai/pages@0.6.7': {}
 
   '@floating-ui/core@1.7.4':
     dependencies:

@@ -3558,7 +3558,7 @@ function PlaygroundApp(): React.JSX.Element {
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-1.5 hover:underline"
-            title={`Rust source ${__DOCX_BUILD__.rustSourceSha256}; WASM ${__DOCX_BUILD__.wasmSha256}`}
+            title={`Parser ${__DOCX_BUILD__.parserVersion}; WASM ${__DOCX_BUILD__.wasmSha256}`}
           >
             <span className="text-muted-foreground">Build</span>
             <span className="font-mono font-medium">
