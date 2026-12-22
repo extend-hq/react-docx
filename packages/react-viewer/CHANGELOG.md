@@ -1,9 +1,18 @@
 # @extend-ai/react-docx
 
-## 0.15.6
+## 0.16.0
+
+### Minor Changes
+
+- Add `getDocxEditorStore(editor)` and the `DocxDocumentStore` type, so code can read, change, undo and export an open document without going through the toolbar. Programmatic changes keep the user's caret, focus and scroll position.
+- Keep the document editable while tracked changes are shown, inline or in balloons. Use `mode="read-only"` to disable editing.
+- Export `groupTrackedChanges` and lower-level document model, source XML and serialization helpers.
 
 ### Patch Changes
 
+- Keep bookmarks, comment anchors, breaks, drawing metadata and table styling when edited documents are saved.
+- Fix pagination after table rows are resized, including rows that cross a page break.
+- Stop the page from moving when typing, undoing an edit, or changing content above the visible area.
 - Use the published `@extend-ai/pages` 0.6.7 parser runtime and update the bundled fallback fonts to Office Fonts 0.2.1.
 
 ## 0.15.5

@@ -5,7 +5,7 @@
 ### Patch Changes
 
 - Updated dependencies
-  - @extend-ai/react-docx@0.15.6
+  - @extend-ai/react-docx@0.16.0
 
 ## 0.0.23
 
