@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type {
-  DocModel,
-  ParagraphNode,
-  TableNode,
-  TextStyle,
+import {
+  formFieldDisplayValue,
+  type DocModel,
+  type ParagraphNode,
+  type TableNode,
+  type TextStyle,
 } from "@extend-ai/react-docx-doc-model";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import {
   createParagraphComment,
+  splitParagraphChildrenAtTextOffsets,
   updateParagraphText,
   updateTableCellParagraphText,
   updateTableCellParagraphTextRecursive,
@@ -897,6 +899,108 @@ describe("typing around content that is not text", () => {
     const bare = { ...model, nodes: [{ ...paragraphAt(model), sourceXml: undefined }, ...model.nodes.slice(1)] };
     expect(kinds(edit(bare, (text) => `${text}!`))).toEqual(["A ", "image", " b ", "form-field", "form-field", " z!"]);
     expect(kinds(edit(bare, (text) => `A ${text}`))).toEqual(["A A ", "image", " b ", "form-field", "form-field", " z"]);
+  });
+
+  const DROPDOWN = '<w:dropDownList><w:listItem w:displayText="Red one" w:value="r"/><w:listItem w:displayText="Blue one" w:value="b"/></w:dropDownList>';
+  const CHECKBOX = '<w14:checkbox xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:checked w14:val="0"/></w14:checkbox>';
+  const DATE = '<w:date w:fullDate="2026-01-02T00:00:00Z"><w:dateFormat w:val="M/d/yyyy"/></w:date>';
+  /** The paragraph with each control's text in brackets, as the editor counts it. */
+  const pieces = (children: ParagraphNode["children"]): string =>
+    children.map((child) =>
+      child.type === "text"
+        ? child.text
+        : child.type === "form-field"
+          ? `[${formFieldDisplayValue(child)}]`
+          : "(image)"
+    ).join("");
+  const typedInto = async (body: string, text: string, bare = false): Promise<string> => {
+    const { model } = await loadDocx(`<w:p>${body}</w:p>` + p("Last"), FOOTNOTES);
+    const first = { ...paragraphAt(model), ...(bare ? { sourceXml: undefined } : undefined) };
+    return pieces(paragraphAt(updateParagraphText({ ...model, nodes: [first, ...model.nodes.slice(1)] }, 0, text)).children);
+  };
+
+  // With the paragraph's own markup and, as after a change of formatting, without.
+  describe.each([[false], [true]])("a form control in the text (written afresh: %s)", (bare) => {
+    it.each([
+      ["a text control", "<w:text/>", "val"],
+      ["a date", DATE, "1/2/2026"],
+      ["a dropdown", DROPDOWN, "Blue one"],
+      ["a checkbox", CHECKBOX, "☐"],
+    ])("keeps its place while text is typed around %s", async (_name, properties, value) => {
+      const body = `${run("Before ")}${control(properties, value)}${run(" after")}`;
+      expect(await typedInto(body, `X Before ${value} after`, bare)).toBe(`X Before [${value}] after`);
+      expect(await typedInto(body, `Before X${value} after`, bare)).toBe(`Before X[${value}] after`);
+      expect(await typedInto(body, `Before ${value}X after`, bare)).toBe(`Before [${value}]X after`);
+      expect(await typedInto(body, `Before ${value} after X`, bare)).toBe(`Before [${value}] after X`);
+    });
+
+    it("takes what is typed inside its text as its value", async () => {
+      const body = `${run("Before ")}${control("<w:text/>", "value")}${run(" after")}`;
+      expect(await typedInto(body, "Before valXue after", bare)).toBe("Before [valXue] after");
+      expect(await typedInto(body, "Before vue after", bare)).toBe("Before [vue] after");
+      const date = `${run("On ")}${control(DATE, "1/2/2026")}${run(" at")}`;
+      expect(await typedInto(date, "On 1/2/2027 at", bare)).toBe("On [1/2/2027] at");
+    });
+
+    it("keeps a choice whole and puts text typed over it beside it, once", async () => {
+      const dropdown = `${run("Pick ")}${control(DROPDOWN, "Blue one")}${run(" now")}`;
+      expect(await typedInto(dropdown, "Pick BluXe one now", bare)).toBe("Pick [Blue one]X now");
+      expect(await typedInto(dropdown, "Pick now", bare)).toBe("Pick [Blue one]now");
+      const checkbox = `${run("Tick ")}${control(CHECKBOX, "☐")}${run(" now")}`;
+      expect(await typedInto(checkbox, "Tick X now", bare)).toBe("Tick [☐]X now");
+      expect(await typedInto(checkbox, "Tick  now", bare)).toBe("Tick [☐] now");
+    });
+
+    it("does not copy its text when a wider edit reaches into it", async () => {
+      const body = `${run("Before ")}${control("<w:text/>", "value")}${run(" after")}`;
+      expect(await typedInto(body, "BeforXue after", bare)).toBe("BeforX[value] after");
+    });
+
+    it("tells text typed beside it from the same text inside it", async () => {
+      const date = `${run("On ")}${control(DATE, "1/2/2026")}${run(" at")}`;
+      expect(await typedInto(date, "On 11/2/2026 at", bare)).toBe("On 1[1/2/2026] at");
+      const text = `${run("On ")}${control("<w:text/>", "val")}${run(" at")}`;
+      expect(await typedInto(text, "On vval at", bare)).toBe("On v[val] at");
+    });
+
+    it("keeps its place among images", async () => {
+      const body = `${run("A ")}${EQUATION}${run(" b ")}${control("<w:text/>", "val")}${run(" z")}`;
+      expect(await typedInto(body, "A  bX val z", bare)).toBe("A (image) bX [val] z");
+      expect(await typedInto(body, "A  b vXal z", bare)).toBe("A (image) b [vXal] z");
+    });
+  });
+
+  it("drops a control's prompt for what is typed, and does not eat into it", async () => {
+    const body = `${run("Name ")}${control("<w:showingPlcHdr/><w:text/>", "Click here")}${run(" end")}`;
+    expect(await typedInto(body, "Name Click hereX end")).toBe("Name [Click here]X end");
+    expect(await typedInto(body, "Name CliXck here end")).toBe("Name [X] end");
+    expect(await typedInto(body, "Name Click her end")).toBe("Name [Click here] end");
+  });
+
+  it("does not raise text typed after a note mark in a paragraph written afresh", async () => {
+    const { model } = await loadDocx(`<w:p>${run("Noted", "<w:i/>")}${NOTE}</w:p>` + p("Last"), FOOTNOTES);
+    const bare = { ...model, nodes: [{ ...paragraphAt(model), sourceXml: undefined }, ...model.nodes.slice(1)] };
+    const children = paragraphAt(edit(bare, (text) => `${text} here`)).children;
+    expect(children.some((child) => child.type === "text" && child.noteReference)).toBe(true);
+    const typed = children.filter((child) => child.type === "text" && child.text.includes("here"));
+    expect(typed).toHaveLength(1);
+    expect(typed[0]!.style).toMatchObject({ italic: true });
+    expect(typed[0]!.style?.verticalAlign).not.toBe("superscript");
+  });
+
+  it("splits a paragraph on the side of a control the caret is on", async () => {
+    const { model } = await loadDocx(
+      `<w:p>${run("Pick ")}${control(DROPDOWN, "Blue one")}${run(" now")}</w:p>` + p("Last")
+    );
+    const text = "Pick Blue one now";
+    const split = (at: number): string[] => {
+      const { beforeChildren, afterChildren } = splitParagraphChildrenAtTextOffsets(paragraphAt(model), text, at, at);
+      return [pieces(beforeChildren), pieces(afterChildren)];
+    };
+    expect(split(2)).toEqual(["Pi", "ck [Blue one] now"]);
+    expect(split("Pick ".length)).toEqual(["Pick ", "[Blue one] now"]);
+    expect(split("Pick Blue one".length)).toEqual(["Pick [Blue one]", " now"]);
+    expect(split(text.length)).toEqual(["Pick [Blue one] now", ""]);
   });
 });
 

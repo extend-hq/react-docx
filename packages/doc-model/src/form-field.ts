@@ -29,6 +29,29 @@ export function resolveFormFieldSourcePreview(
   return hasSource || hasData ? image : undefined;
 }
 
+/**
+ * What a form control shows. This is the control's part of its paragraph's
+ * text: every text offset in the paragraph counts it, on screen and in edits.
+ */
+export function formFieldDisplayValue(field: FormFieldRunNode): string {
+  switch (field.fieldType) {
+    case "checkbox":
+      return field.checked ?? field.widget?.checkbox?.defaultChecked
+        ? field.checkedSymbol ?? "☒"
+        : field.uncheckedSymbol ?? "☐";
+    case "dropdown":
+      return field.options?.find(option =>
+        (option.value ?? option.displayText) === field.value
+      )?.displayText ?? field.value ?? field.options?.[0]?.displayText ?? "";
+    case "date":
+      return field.value || field.placeholder || "";
+    case "text":
+      return field.value || field.widget?.text?.defaultText || field.placeholder || "";
+    default:
+      return field.value ?? "";
+  }
+}
+
 export function invalidateFormFieldSource(
   field: FormFieldRunNode
 ): FormFieldRunNode {

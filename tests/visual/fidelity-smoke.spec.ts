@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
 import { fileURLToPath } from "node:url";
 
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { createZip } from "../unit/helpers/zip";
 
@@ -1764,4 +1764,94 @@ test("typing beside an equation keeps the equation and does not copy it into the
   const savedXml = saved.parts.get("word/document.xml")!.content;
   expect(savedXml).toContain(`So Where </w:t></w:r>${equation}<w:r>`);
   expect(savedXml).toContain("> holds true today</w:t>");
+});
+
+const W_DOCUMENT = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"';
+const typedRun = (text: string, properties = "") =>
+  `<w:r>${properties ? `<w:rPr>${properties}</w:rPr>` : ""}<w:t xml:space="preserve">${text}</w:t></w:r>`;
+
+/** Opens paragraphs to type in; the document has a footnote with the id 2. */
+async function openForTyping(page: Page, name: string, paragraphs: string): Promise<void> {
+  const office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name,
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: Buffer.from(createZip([
+      { name: "[Content_Types].xml", content: CONTENT_TYPES_XML.replace("</Types>", '<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>') },
+      { name: "_rels/.rels", content: ROOT_RELATIONSHIPS_XML },
+      { name: "word/_rels/document.xml.rels", content: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${office}/footnotes" Target="footnotes.xml"/></Relationships>` },
+      { name: "word/footnotes.xml", content: `<w:footnotes ${W_DOCUMENT}><w:footnote w:id="2"><w:p>${typedRun("The note.")}</w:p></w:footnote></w:footnotes>` },
+      { name: "word/document.xml", content: `<w:document ${W_DOCUMENT}><w:body>${paragraphs}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>` },
+    ])),
+  });
+  await page.waitForFunction((file) => (window as any).__DOCX_TEST_HOOKS__?.getSummary?.().fileName === file, name);
+}
+
+async function savedParagraphs(page: Page): Promise<string[]> {
+  const download = page.waitForEvent("download");
+  await page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.exportDocx());
+  const saved = await parseDocx(new Uint8Array(await readFile((await (await download).path())!)).buffer);
+  return saved.parts.get("word/document.xml")!.content.match(/<w:p>.*?<\/w:p>/gs) ?? [];
+}
+
+test("text typed after a footnote mark is not part of the mark", async ({ page }) => {
+  const note = '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="2"/></w:r>';
+  await openForTyping(page, "note.docx", `<w:p>${typedRun("Must comply")}${note}</w:p>`);
+  const paragraph = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Must comply" }).first();
+  const text = () => page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.getParagraphText(0));
+
+  await paragraph.click({ position: { x: 25, y: 8 } });
+  await page.keyboard.press("Home");
+  await page.keyboard.type("We ");
+  await expect.poll(text).toBe("We Must comply");
+  await page.keyboard.press("End");
+  await page.keyboard.type(" now");
+  await expect.poll(text).toBe("We Must comply now");
+  const typed = paragraph.getByText("now", { exact: false }).last();
+  await expect(typed).not.toHaveCSS("vertical-align", "super");
+
+  expect(await savedParagraphs(page)).toEqual([
+    `<w:p>${typedRun("We Must comply")}${note}${typedRun(" now")}</w:p>`,
+  ]);
+});
+
+test("form controls keep their place and their text while the text around them is typed", async ({ page }) => {
+  const control = (properties: string, text: string) =>
+    `<w:sdt><w:sdtPr>${properties}</w:sdtPr><w:sdtContent>${typedRun(text)}</w:sdtContent></w:sdt>`;
+  const controls = [
+    control("<w:text/>", "value"),
+    control('<w:dropDownList><w:listItem w:displayText="Red one" w:value="r"/><w:listItem w:displayText="Blue one" w:value="b"/></w:dropDownList>', "Blue one"),
+    control('<w14:checkbox><w14:checked w14:val="0"/></w14:checkbox>', "☐"),
+  ];
+  await openForTyping(page, "controls.docx", controls.map((each) => `<w:p>${typedRun("Begin ")}${each}${typedRun(" end")}</w:p>`).join(""));
+  const paragraphs = page.locator("[data-docx-paragraph-host]").filter({ hasText: "Begin" });
+  await expect(paragraphs).toHaveCount(3);
+  for (let index = 0; index < 3; index += 1) {
+    const text = () => page.evaluate((at) => (window as any).__DOCX_TEST_HOOKS__.getParagraphText(at), index);
+    await paragraphs.nth(index).click({ position: { x: 15, y: 8 } });
+    await page.keyboard.press("End");
+    await page.keyboard.type("ing");
+    await expect.poll(text).toBe("Begin  ending");
+    await page.keyboard.press("Home");
+    await page.keyboard.type("We ");
+    await expect.poll(text).toBe("We Begin  ending");
+  }
+  expect(await savedParagraphs(page)).toEqual(
+    controls.map((each) => `<w:p>${typedRun("We Begin ")}${each}${typedRun(" ending")}</w:p>`)
+  );
+});
+
+test("a text control keeps the caret while it is typed in", async ({ page }) => {
+  await openForTyping(page, "field.docx", `<w:p>${typedRun("Name ")}<w:sdt><w:sdtPr><w:text/></w:sdtPr><w:sdtContent>${typedRun("value")}</w:sdtContent></w:sdt>${typedRun(" end")}</w:p>`);
+  const input = page.locator('input[data-docx-form-field="true"]').first();
+  await input.click();
+  await input.evaluate((element: HTMLInputElement) => element.setSelectionRange(5, 5));
+  await page.keyboard.type(" one");
+  await expect(input).toHaveValue("value one");
+  await expect(input).toBeFocused();
+  await input.evaluate((element: HTMLInputElement) => element.setSelectionRange(0, 0));
+  await page.keyboard.type("My ");
+  await expect(input).toHaveValue("My value one");
+  expect((await savedParagraphs(page))[0]).toMatch(/Name .*<w:sdtContent>.*My value one.*<\/w:sdtContent>.* end/s);
 });

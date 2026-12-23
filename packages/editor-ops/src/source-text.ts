@@ -1,5 +1,4 @@
 import type {
-  FormFieldRunNode,
   ParagraphChildNode,
   ParagraphNode,
   TextRunNode,
@@ -8,6 +7,7 @@ import type {
 import {
   decodeXmlText,
   escapeXmlText,
+  formFieldDisplayValue,
   scanBalancedXml,
   setXmlAttribute,
   xmlAttribute,
@@ -181,21 +181,28 @@ interface Plan {
   added?: AddedRun;
 }
 
-/** What a form control shows, which is part of the paragraph's text. */
-export function formFieldDisplayValue(field: FormFieldRunNode): string {
-  switch (field.fieldType) {
-    case "checkbox":
-      return field.checked ?? field.widget?.checkbox?.defaultChecked
-        ? field.checkedSymbol ?? "☒"
-        : field.uncheckedSymbol ?? "☐";
-    case "dropdown":
-      return field.value ?? field.options?.[0]?.displayText ?? "";
-    case "date":
-    case "text":
-      return field.value ?? field.widget?.text?.defaultText ?? "";
-    default:
-      return "";
+/**
+ * The same change, described where it stays clear of what may not be changed.
+ * A "1" typed in front of "1/2/2026" reads as well as one typed after its
+ * first character, and only the first of the two leaves the date alone.
+ */
+export function clearOf(
+  touches: (start: number, end: number) => boolean,
+  original: string,
+  text: string,
+  change: { start: number; end: number }
+): { start: number; end: number } {
+  const growth = text.length - original.length;
+  let { start, end } = change;
+  // Never between the two halves of one character.
+  while (touches(start, end) || /^[\udc00-\udfff]/.test(original.slice(start, start + 1))) {
+    if (start === 0 || original[end - 1] !== text[end - 1 + growth]) {
+      return change;
+    }
+    start -= 1;
+    end -= 1;
   }
+  return { start, end };
 }
 
 function shownText(child: ParagraphChildNode): string {
@@ -1207,8 +1214,26 @@ export function editParagraphSourceText(
   ) {
     tail -= 1;
   }
-  const end = original.length - tail;
-  const typed = text.slice(start, text.length - tail);
+  const texts = old.map(shownText);
+  const offsets: number[] = [];
+  let offset = 0;
+  for (const value of texts) {
+    offsets.push(offset);
+    offset += value.length;
+  }
+  const ends = texts.map((value, index) => offsets[index]! + value.length);
+  // Only text that is not kept is changed.
+  const editable = units.map(({ piece }) => piece !== undefined && !piece.kept);
+  const touchesKept = (from: number, to: number): boolean =>
+    texts.some((value, index) =>
+      !editable[index] && value !== "" && offsets[index]! < to && ends[index]! > from);
+  const change = clearOf(touchesKept, original, text, {
+    start,
+    end: original.length - tail,
+  });
+  start = change.start;
+  const end = change.end;
+  const typed = text.slice(start, end + text.length - original.length);
   if (NOT_WRITTEN_AS_TEXT.test(typed)) {
     return undefined;
   }
@@ -1223,18 +1248,7 @@ export function editParagraphSourceText(
     return emptyAll(source, units, target, markup, xml);
   }
 
-  const texts = old.map(shownText);
-  const offsets: number[] = [];
-  let offset = 0;
-  for (const value of texts) {
-    offsets.push(offset);
-    offset += value.length;
-  }
-  const ends = texts.map((value, index) => offsets[index]! + value.length);
-  // Only text that is not kept is changed.
-  const editable = units.map(({ piece }) => piece !== undefined && !piece.kept);
-  if (texts.some((value, index) =>
-    !editable[index] && value !== "" && offsets[index]! < end && ends[index]! > start)) {
+  if (touchesKept(start, end)) {
     return undefined;
   }
   const clamp = (value: number, length: number): number =>
