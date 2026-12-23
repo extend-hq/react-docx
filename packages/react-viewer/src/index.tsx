@@ -12,7 +12,9 @@ import {
   type LayoutRun,
   type LayoutTableBlock,
 } from "@extend-ai/react-docx-layout-engine";
+import { cssFontFamilyList, safeCssColor } from "./css-values";
 import { importDocxBuffer } from "./docx-import";
+import type { DocxTypographyOptions } from "./font-features";
 import type { ParsedDocxDocument } from "./parsed-docx";
 import {
   buildDocumentPageNodeSegments,
@@ -79,6 +81,13 @@ export interface ReactDocxViewerProps {
   document?: ParsedDocxDocument;
   /** Loads deferred embedded fonts when a parsed document is mounted. */
   loadEmbeddedFonts?: boolean;
+  /**
+   * Whether pictures that `file` links to, rather than contains, are loaded from
+   * their addresses. See `parseDocxForViewer`.
+   *
+   * @defaultValue `true`
+   */
+  loadExternalImages?: boolean;
   /** Hard set of zero-based pages to mount. */
   pageIndexes?: readonly number[];
   /**
@@ -133,6 +142,13 @@ export interface UseDocxModelOptions {
    * @defaultValue `"required"`
    */
   useWorker?: boolean | "required";
+  /**
+   * Whether pictures a document links to, rather than contains, are loaded from
+   * their addresses. See `parseDocxForViewer`.
+   *
+   * @defaultValue `true`
+   */
+  loadExternalImages?: boolean;
 }
 
 export interface UseDocxModelState {
@@ -168,11 +184,7 @@ function resolveHighlightColor(value?: string): string | undefined {
     return undefined;
   }
 
-  if (normalized.startsWith("#")) {
-    return normalized;
-  }
-
-  return HIGHLIGHT_TO_CSS[normalized] ?? normalized;
+  return HIGHLIGHT_TO_CSS[normalized] ?? safeCssColor(normalized);
 }
 
 function headingFontSize(level?: HeadingLevel): string | undefined {
@@ -202,7 +214,7 @@ export function useDocxModel(
   file?: ArrayBuffer,
   options: UseDocxModelOptions = {}
 ): UseDocxModelState {
-  const { useWorker = "required" } = options;
+  const { useWorker = "required", loadExternalImages } = options;
   const [state, setState] = React.useState<UseDocxModelState>({
     isLoading: Boolean(file),
   });
@@ -224,6 +236,7 @@ export function useDocxModel(
           signal: abortController.signal,
           transferBuffer: false,
           useWorker,
+          loadExternalImages,
         });
         if (!isCurrent) {
           return;
@@ -252,12 +265,16 @@ export function useDocxModel(
       isCurrent = false;
       abortController.abort();
     };
-  }, [file, useWorker]);
+  }, [file, useWorker, loadExternalImages]);
 
   return state;
 }
 
-function runTextStyle(run: LayoutRun, text?: string): React.CSSProperties {
+function runTextStyle(
+  run: LayoutRun,
+  typography: DocxTypographyOptions | undefined,
+  text?: string
+): React.CSSProperties {
   if (run.kind === "image") {
     return {};
   }
@@ -295,7 +312,10 @@ function runTextStyle(run: LayoutRun, text?: string): React.CSSProperties {
       : hasScriptVerticalAlign
       ? `${SCRIPT_FONT_SCALE}em`
       : undefined,
-    fontFamily: resolveDocxTextFontFamily(text ?? run.text, run.style),
+    fontFamily: cssFontFamilyList(
+      resolveDocxTextFontFamily(text ?? run.text, run.style),
+      typography
+    ),
     verticalAlign,
     whiteSpace: "pre-wrap",
   };
@@ -304,7 +324,8 @@ function runTextStyle(run: LayoutRun, text?: string): React.CSSProperties {
 }
 
 function renderRunText(
-  run: Extract<LayoutRun, { kind: "text" }>
+  run: Extract<LayoutRun, { kind: "text" }>,
+  typography: DocxTypographyOptions | undefined
 ): React.ReactNode {
   const segments = segmentTextByDocxScriptFont(run.text, run.style);
   if (segments.length <= 1) {
@@ -315,7 +336,7 @@ function renderRunText(
     <span
       key={`${run.id}-script-${index}`}
       style={{
-        fontFamily: segment.fontFamily,
+        fontFamily: cssFontFamilyList(segment.fontFamily, typography),
         fontSize: segment.fontSizePt !== undefined
           ? `${segment.fontSizePt * (run.style?.verticalAlign ? SCRIPT_FONT_SCALE : 1)}pt`
           : undefined,
@@ -326,8 +347,11 @@ function renderRunText(
   ));
 }
 
-function linkRunTextStyle(run: LayoutRun): React.CSSProperties {
-  const base = runTextStyle(run);
+function linkRunTextStyle(
+  run: LayoutRun,
+  typography: DocxTypographyOptions | undefined
+): React.CSSProperties {
+  const base = runTextStyle(run, typography);
   const resolvedTextDecoration =
     typeof base.textDecoration === "string" &&
     base.textDecoration.trim().length > 0
@@ -353,10 +377,12 @@ function LayoutCheckbox({
   run,
   block,
   page,
+  typography,
 }: {
   run: LayoutRun;
   block: LayoutParagraphBlock;
   page: LayoutPageFrame;
+  typography: DocxTypographyOptions | undefined;
 }): React.JSX.Element | null {
   const field = run.formField;
   const [failedSource, setFailedSource] = React.useState<string>();
@@ -420,7 +446,7 @@ function LayoutCheckbox({
     id: run.id,
     text: field.fallbackText,
     style: field.style,
-  });
+  }, typography);
 
   return (
     <span
@@ -468,10 +494,14 @@ function LayoutCheckbox({
   );
 }
 
-function renderParagraphRuns(block: LayoutParagraphBlock, page: LayoutPageFrame): React.JSX.Element[] {
+function renderParagraphRuns(
+  block: LayoutParagraphBlock,
+  page: LayoutPageFrame,
+  typography: DocxTypographyOptions | undefined
+): React.JSX.Element[] {
   return block.runs.map((run) => {
     if (run.formField) {
-      return <LayoutCheckbox key={run.id} run={run} block={block} page={page} />;
+      return <LayoutCheckbox key={run.id} run={run} block={block} page={page} typography={typography} />;
     }
     if (run.kind === "image") {
       const renderableImageSrc = resolveRenderableImageSource(run);
@@ -548,7 +578,7 @@ function renderParagraphRuns(block: LayoutParagraphBlock, page: LayoutPageFrame)
       );
     }
 
-    const textStyle = runTextStyle(run);
+    const textStyle = runTextStyle(run, typography);
     if (run.link) {
       return (
         <a
@@ -556,22 +586,26 @@ function renderParagraphRuns(block: LayoutParagraphBlock, page: LayoutPageFrame)
           href={safeHyperlink(run.link)}
           target={run.link.startsWith("#") ? undefined : "_blank"}
           rel={run.link.startsWith("#") ? undefined : "noreferrer noopener"}
-          style={linkRunTextStyle(run)}
+          style={linkRunTextStyle(run, typography)}
         >
-          {renderRunText(run)}
+          {renderRunText(run, typography)}
         </a>
       );
     }
 
     return (
       <span key={run.id} style={textStyle}>
-        {renderRunText(run)}
+        {renderRunText(run, typography)}
       </span>
     );
   });
 }
 
-function renderTable(block: LayoutTableBlock, page: LayoutPageFrame): React.JSX.Element {
+function renderTable(
+  block: LayoutTableBlock,
+  page: LayoutPageFrame,
+  typography: DocxTypographyOptions | undefined
+): React.JSX.Element {
   return (
     <table
       style={{
@@ -610,7 +644,7 @@ function renderTable(block: LayoutTableBlock, page: LayoutPageFrame): React.JSX.
                       fontSize: headingFontSize(paragraph.headingLevel),
                     }}
                   >
-                    {renderParagraphRuns(paragraph, page)}
+                    {renderParagraphRuns(paragraph, page, typography)}
                   </p>
                 ))}
               </td>
@@ -628,9 +662,13 @@ const containerStyle: React.CSSProperties = {
   gap: 16,
 };
 
-function renderBlock(block: LayoutBlock, page: LayoutPageFrame): React.JSX.Element {
+function renderBlock(
+  block: LayoutBlock,
+  page: LayoutPageFrame,
+  typography: DocxTypographyOptions | undefined
+): React.JSX.Element {
   if (block.kind === "table") {
-    return <React.Fragment key={block.id}>{renderTable(block, page)}</React.Fragment>;
+    return <React.Fragment key={block.id}>{renderTable(block, page, typography)}</React.Fragment>;
   }
 
   return (
@@ -645,7 +683,7 @@ function renderBlock(block: LayoutBlock, page: LayoutPageFrame): React.JSX.Eleme
         fontSize: headingFontSize(block.headingLevel),
       }}
     >
-      {renderParagraphRuns(block, page)}
+      {renderParagraphRuns(block, page, typography)}
     </p>
   );
 }
@@ -659,6 +697,7 @@ export function ReactDocxViewer({
   model,
   document,
   loadEmbeddedFonts = true,
+  loadExternalImages,
   pageIndexes,
   className,
   zoom,
@@ -671,7 +710,7 @@ export function ReactDocxViewer({
     model: parsedModel,
     isLoading,
     error,
-  } = useDocxModel(model || document ? undefined : file);
+  } = useDocxModel(model || document ? undefined : file, { loadExternalImages });
   const resolvedModel = model ?? document?.model ?? parsedModel;
   React.useEffect(() => {
     if (document && loadEmbeddedFonts && !document.embeddedFontsLoaded) {
@@ -794,7 +833,7 @@ export function ReactDocxViewer({
               right: pagePadding,
               top: pagePadding,
               bottom: pagePadding,
-            }))}
+            }, resolvedModel.metadata.compatibility))}
           </section>
         )
       )}
@@ -1032,7 +1071,7 @@ export function createDocxThumbnailRenderer(
             width: layout.pageWidthPx,
             height: layout.pageHeightPx,
             ...layout.marginsPx,
-          }))}
+          }, model.metadata.compatibility))}
         </section>
       );
     });

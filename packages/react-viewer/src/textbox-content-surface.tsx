@@ -1,5 +1,5 @@
 import * as React from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderStaticHtml } from "./static-markup";
 
 export type TextBoxPendingDraft = {
   text: string;
@@ -176,5 +176,5 @@ export function TextBoxContentSurface({
   }
   const { children, ...attributes } = props;
   // Keep nested static rendering outside the component that owns the editing hooks.
-  return <EditableSurface {...attributes} markup={renderToStaticMarkup(<>{children}</>)} />;
+  return <EditableSurface {...attributes} markup={renderStaticHtml(children)} />;
 }

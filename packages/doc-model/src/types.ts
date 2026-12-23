@@ -817,6 +817,11 @@ export interface DocumentCompatibilitySettings {
   doNotBreakWrappedTables?: boolean;
   doNotBreakConstrainedForcedTable?: boolean;
   evenAndOddHeaders?: boolean;
+  /**
+   * @internal The names this document's embedded fonts are registered under in
+   * the page, by the lower-case family they stand for.
+   */
+  embeddedFontNames?: Record<string, string>;
 }
 
 export interface DocModel {

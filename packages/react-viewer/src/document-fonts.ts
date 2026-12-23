@@ -7,6 +7,7 @@ import type {
   ParagraphNode,
   TextStyle,
 } from "@extend-ai/react-docx-doc-model";
+import { fontFamilyKey } from "./css-values";
 import { segmentTextByDocxScriptFont } from "./script-fonts";
 
 interface DocumentFontRequest {
@@ -149,12 +150,21 @@ function collectDocumentFontRequests(model: DocModel, images: ImageRunNode[]): D
   return [...requests.values()];
 }
 
-export async function awaitDocumentFonts(model: DocModel): Promise<void> {
+export async function awaitDocumentFonts(
+  model: DocModel,
+  /** Families the document brought itself, which need no Office substitute. */
+  embeddedFamilies: ReadonlySet<string> = new Set()
+): Promise<void> {
   if (typeof document === "undefined" || !document.fonts) return;
   const images: ImageRunNode[] = [];
   const requests = collectDocumentFontRequests(model, images);
   await Promise.allSettled([
-    loadOfficeFonts(document, requests.map(({ family }) => family)),
+    loadOfficeFonts(
+      document,
+      requests
+        .map(({ family }) => family)
+        .filter((family) => !embeddedFamilies.has(fontFamilyKey(family)))
+    ),
     ...images.map(async (image) => {
       const source = image.src;
       if (!source?.startsWith("data:image/svg+xml")) return;

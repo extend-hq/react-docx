@@ -227,6 +227,7 @@ function VanillaViewerRoot({
     document: _document,
     starterModel: _starterModel,
     loadEmbeddedFonts: _loadEmbeddedFonts,
+    loadExternalImages: _loadExternalImages,
     initialFileName: _initialFileName,
     initialStatus: _initialStatus,
     initialDocumentTheme: _initialDocumentTheme,

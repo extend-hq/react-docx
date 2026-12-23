@@ -1,4 +1,8 @@
-import type { DocModel, DocxParseOptions } from "@extend-ai/react-docx-doc-model";
+import {
+  blockExternalImages,
+  type DocModel,
+  type DocxParseOptions
+} from "@extend-ai/react-docx-doc-model";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import {
   canUseConfiguredWasmSourceInWorker,
@@ -17,6 +21,15 @@ export interface DocxImportOptions extends DocxParseOptions {
   signal?: AbortSignal;
   transferBuffer?: boolean;
   useWorker?: boolean | "required";
+  /**
+   * Whether pictures a document links to, rather than contains, are loaded from
+   * their addresses. Loading one tells its server that the document was opened.
+   * Pass `false` for documents from people you do not trust; each linked picture
+   * is then drawn as an empty frame of the same size.
+   *
+   * @defaultValue `true`
+   */
+  loadExternalImages?: boolean;
 }
 
 export interface DocxImportWorkerTimings {
@@ -149,6 +162,17 @@ function performanceNow(): number {
 export async function importDocxBuffer(
   buffer: ArrayBuffer,
   options: DocxImportOptions = {}
+): Promise<DocxImportResult> {
+  const result = await importDocx(buffer, options);
+  if (options.loadExternalImages === false) {
+    blockExternalImages(result.model);
+  }
+  return result;
+}
+
+async function importDocx(
+  buffer: ArrayBuffer,
+  options: DocxImportOptions
 ): Promise<DocxImportResult> {
   if (options.signal?.aborted) {
     throw createAbortError();
