@@ -760,6 +760,34 @@ The caller owns loading and cleanup. Load fonts before creating a standalone
 `createDocxThumbnailRenderer`; after changing fonts, dispose and recreate that
 renderer to refresh its captured pagination.
 
+A font embedded in a DOCX is used only for that document's text. It is
+registered in `document.fonts` under a name unique to the document, so a file
+that embeds a font called "Calibri" does not change Calibri anywhere else on
+your page or in another open document.
+
+## Documents from people you do not trust
+
+A DOCX can link to pictures instead of containing them. They are loaded from
+their addresses by default, which tells the server behind each
+address that the document was opened, and from where. Set `loadExternalImages`
+to `false` to draw an empty frame of the same size instead:
+
+```tsx
+const editor = useDocxEditor({ loadExternalImages: false });
+const { model } = useDocxModel(buffer, { loadExternalImages: false });
+const document = await parseDocxForViewer(file, { loadExternalImages: false });
+const viewer = createDocxViewer(container, { src, loadExternalImages: false });
+```
+
+Pictures stored in the file are drawn either way, and exporting the document
+keeps the links. `useDocxEditor` and the vanilla viewer read the option on each
+import, so a change applies to the next document that is opened.
+
+A Content Security Policy is a useful second layer. With
+`img-src 'self' data: blob:`, the browser refuses outside pictures whatever the
+viewer asks for. Pass `loadEmbeddedFonts: false` as well if you do not want the
+browser to load fonts that come from the file.
+
 ## Thumbnail Hook
 
 The library can expose page thumbnails so you can build your own page strip, mini-map, or navigation UI. Thumbnail painting can render from the live page surface when it is mounted, or from an offscreen one-page surface when viewer virtualization has unmounted that page.

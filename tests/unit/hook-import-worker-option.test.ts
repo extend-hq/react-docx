@@ -200,9 +200,10 @@ describe("useDocxModel useWorker option", () => {
     }
   );
 
-  it("imports again when the mode changes", () => {
+  it("imports again when an option changes", () => {
     const file = new ArrayBuffer(4);
-    expect(modelImport(file).deps).toEqual([file, "required"]);
-    expect(modelImport(file, { useWorker: false }).deps).toEqual([file, false]);
+    expect(modelImport(file).deps).toEqual([file, "required", undefined]);
+    expect(modelImport(file, { useWorker: false }).deps).toEqual([file, false, undefined]);
+    expect(modelImport(file, { loadExternalImages: false }).deps).toEqual([file, "required", false]);
   });
 });
