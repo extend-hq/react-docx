@@ -1732,3 +1732,36 @@ test("keeps the last line after a manual line break in a justified paragraph at 
   await expect(page.getByText("Read-only", { exact: true }).first()).toBeVisible();
   await expectWordSpacing();
 });
+
+test("typing beside an equation keeps the equation and does not copy it into the text", async ({ page }) => {
+  const equation = "<m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath>";
+  const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>
+    <w:p><w:r><w:t xml:space="preserve">Where </w:t></w:r>${equation}<w:r><w:t xml:space="preserve"> holds true</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/></w:sectPr>
+    </w:body></w:document>`;
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "equation.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const paragraph = page.locator("[data-docx-paragraph-host]").filter({ hasText: "holds true" }).first();
+  await expect(paragraph.locator("[role='math']")).toHaveCount(1);
+  const text = () => page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.getParagraphText(0));
+
+  await paragraph.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" today");
+  await expect.poll(text).toBe("Where  holds true today");
+  await page.keyboard.press("Home");
+  await page.keyboard.type("So ");
+  await expect.poll(text).toBe("So Where  holds true today");
+  await expect(paragraph.locator("[role='math']")).toHaveCount(1);
+
+  const download = page.waitForEvent("download");
+  await page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.exportDocx());
+  const saved = await parseDocx(new Uint8Array(await readFile((await (await download).path())!)).buffer);
+  const savedXml = saved.parts.get("word/document.xml")!.content;
+  expect(savedXml).toContain(`So Where </w:t></w:r>${equation}<w:r>`);
+  expect(savedXml).toContain("> holds true today</w:t>");
+});

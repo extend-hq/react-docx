@@ -688,10 +688,6 @@ describe("content this leaves to the editor as before", () => {
       "a tracked change of formatting",
       `<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>Format alpha</w:t></w:r><w:r><w:tab/></w:r></w:p>`,
     ],
-    [
-      "a content control",
-      `<w:p><w:r><w:t xml:space="preserve">Control alpha </w:t></w:r><w:sdt><w:sdtPr><w:alias w:val="Name"/></w:sdtPr><w:sdtContent><w:r><w:t>value</w:t></w:r></w:sdtContent></w:sdt></w:p>`,
-    ],
   ];
   for (const [name, paragraph] of AS_BEFORE) {
     it(`does not edit inside the markup of ${name}`, async () => {
@@ -703,6 +699,205 @@ describe("content this leaves to the editor as before", () => {
       expect(paragraphAt(next).sourceXml).toBeUndefined();
     });
   }
+});
+
+const FOOTNOTES: DocxParts = {
+  parts: {
+    ...STYLES.parts,
+    "word/footnotes.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes xmlns:w="${W_NS}"><w:footnote w:id="2"><w:p><w:r><w:t>A note</w:t></w:r></w:p></w:footnote></w:footnotes>`,
+  },
+  relationships: [...STYLES.relationships!, ["rId2", "footnotes", "footnotes.xml"]],
+  contentTypes: [...STYLES.contentTypes!, ["word/footnotes.xml", "footnotes"]],
+};
+const run = (text: string, properties = ""): string =>
+  `<w:r>${properties ? `<w:rPr>${properties}</w:rPr>` : ""}<w:t xml:space="preserve">${text}</w:t></w:r>`;
+const fieldCharacter = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`;
+const field = (instruction: string, result: string): string =>
+  `${fieldCharacter("begin")}<w:r><w:instrText xml:space="preserve"> ${instruction} </w:instrText></w:r>${fieldCharacter("separate")}${result}${fieldCharacter("end")}`;
+const control = (properties: string, text: string): string =>
+  `<w:sdt><w:sdtPr>${properties}</w:sdtPr><w:sdtContent>${text ? `<w:r><w:t>${text}</w:t></w:r>` : "<w:r/>"}</w:sdtContent></w:sdt>`;
+const NOTE = '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="2"/></w:r>';
+const EQUATION = '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x=1</m:t></m:r></m:oMath>';
+const EQUATION_OBJECT = '<w:r><w:object w:dxaOrig="800" w:dyaOrig="400"><v:shape xmlns:v="urn:schemas-microsoft-com:vml" id="_x0000_i1025" style="width:40pt;height:20pt"/><o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" Type="Embed" ProgID="Equation.DSMT4" ShapeID="_x0000_i1025" DrawAspect="Content" ObjectID="_1"/></w:object></w:r>';
+
+describe("typing around content that is not text", () => {
+  // The parser moves namespaces declared inside a paragraph to its root.
+  const local = (xml: string): string => xml.replace(/ xmlns:\w+="[^"]*"/g, "");
+  const shown = (model: DocModel): string =>
+    paragraphAt(model)
+      .children.map((child) =>
+        child.type === "text"
+          ? child.text
+          : child.type === "form-field"
+            ? (child.value ?? "")
+            : ""
+      )
+      .join("");
+  const edit = (model: DocModel, change: (text: string) => string, options?: UpdateTextOptions): DocModel =>
+    updateParagraphText(model, 0, change(shown(model)), options);
+  /** The edited paragraph as it is saved, and as a later visit reads it. */
+  async function saved(model: DocModel, pkg: OoxmlPackage): Promise<string> {
+    const held = paragraphAt(model).sourceXml;
+    expect(held).toBeDefined();
+    const later = await reopen(model, pkg);
+    expect(shown(later.model)).toBe(shown(model));
+    expect(paragraphAt(later.model).sourceXml).toBe(held);
+    return held!;
+  }
+
+  const AROUND: Array<[string, string]> = [
+    ["a page number", field("PAGE", run("1"))],
+    ["a cross-reference", field("REF _Ref1 \\h", run("Section ") + run("4", "<w:b/>"))],
+    ["a field inside another", `${fieldCharacter("begin")}<w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>${field("PAGE", run("1"))}<w:r><w:instrText xml:space="preserve"> = 1 "a" "b" </w:instrText></w:r>${fieldCharacter("separate")}${run("a")}${fieldCharacter("end")}`],
+    ["a footnote", NOTE],
+    ["an equation", EQUATION],
+    ["an equation object", EQUATION_OBJECT],
+    ["a content control", control('<w:alias w:val="Name"/><w:tag w:val="name"/>', "value")],
+    ["a placeholder", control('<w:alias w:val="Name"/><w:showingPlcHdr/>', "Click here")],
+    ["a text control", control("<w:text/>", "value")],
+    ["an empty text control", control("<w:text/>", "")],
+  ];
+  const START = '<w:pPr><w:bidi/><w:jc w:val="right"/></w:pPr><w:bookmarkStart w:id="1" w:name="mark"/>';
+  for (const [name, kept] of AROUND) {
+    it(`keeps ${name}, and the paragraph's own markup`, async () => {
+      const { model, pkg } = await loadDocx(
+        `<w:p>${START}${run("Before ")}${kept}${run(" after")}<w:bookmarkEnd w:id="1"/></w:p>` + p("Last"),
+        FOOTNOTES
+      );
+      const next = edit(
+        edit(model, (text) => text.replace("Before", "Ahead")),
+        (text) => `${text} it`
+      );
+      expect(await saved(next, pkg)).toBe(
+        local(`<w:p>${START}${run("Ahead ")}${kept}${run(" after it")}<w:bookmarkEnd w:id="1"/></w:p>`)
+      );
+      // Everything that was in the paragraph is still in it on the page.
+      expect(paragraphAt(next).children.map((child) => child.type)).toEqual(
+        paragraphAt(model).children.map((child) => child.type)
+      );
+    });
+
+    it(`types right beside ${name} without changing it`, async () => {
+      const { model, pkg } = await loadDocx(
+        `<w:p>${run("Before", "<w:i/>")}${kept}${run("after", "<w:b/>")}</w:p>` + p("Last"),
+        FOOTNOTES
+      );
+      const at = "Before".length;
+      const next = edit(model, (text) => `${text.slice(0, at)}!${text.slice(at)}`);
+      const xml = await saved(next, pkg);
+      expect(xml).toContain(local(kept));
+      expect(shown(next)).toBe(shown(model).replace("Before", "Before!"));
+    });
+  }
+
+  it("writes a run of its own at the end of a paragraph that ends in a field", async () => {
+    const page = field("PAGE", run("1", "<w:i/>"));
+    const { model, pkg } = await loadDocx(`<w:p>${run("Page ")}${page}</w:p>` + p("Last"), STYLES);
+    const typed = typeAt(model, "Page 1".length, " of 2");
+    expect(await saved(typed, pkg)).toBe(
+      `<w:p>${run("Page ")}${page}${run(" of 2", "<w:i/>")}</w:p>`
+    );
+  });
+
+  it("writes a run of its own at the start of a paragraph that starts with a field", async () => {
+    const page = field("PAGE", run("1"));
+    const { model, pkg } = await loadDocx(`<w:p>${page}${run(" of 2")}</w:p>` + p("Last"), STYLES);
+    const typed = edit(model, (text) => `Page ${text}`);
+    expect(await saved(typed, pkg)).toBe(`<w:p>${run("Page ")}${page}${run(" of 2")}</w:p>`);
+  });
+
+  it("does not make text typed after a cross-reference part of its link", async () => {
+    const reference = field("REF _Ref1 \\h", run("Section 4"));
+    const { model, pkg } = await loadDocx(`<w:p>${run("See ")}${reference}</w:p>` + p("Last"), STYLES);
+    expect(paragraphAt(model).children[1]).toMatchObject({ link: "#_Ref1" });
+    const typed = typeAt(model, "See Section 4".length, ".");
+    expect(await saved(typed, pkg)).toBe(`<w:p>${run("See ")}${reference}<w:r><w:t>.</w:t></w:r></w:p>`);
+    const last = paragraphAt(typed).children[2];
+    expect(last?.type === "text" && last.text).toBe(".");
+    expect(last?.link).toBeUndefined();
+  });
+
+  it("does not raise text added after a footnote", async () => {
+    const { model, pkg } = await loadDocx(`<w:p>${run("Noted")}${NOTE}</w:p>` + p("Last"), FOOTNOTES);
+    const typed = edit(model, (text) => `${text} here`);
+    expect(await saved(typed, pkg)).toBe(`<w:p>${run("Noted")}${NOTE}${run(" here")}</w:p>`);
+  });
+
+  it("types into a paragraph that holds only an equation", async () => {
+    const { model, pkg } = await loadDocx(`<w:p>${EQUATION}</w:p>` + p("Last"), STYLES);
+    const typed = edit(model, () => "Where");
+    expect(await saved(typed, pkg)).toBe(local(`<w:p><w:r><w:t>Where</w:t></w:r>${EQUATION}</w:p>`));
+  });
+
+  it("types in a content control that only wraps its text", async () => {
+    const named = (text: string): string => control('<w:alias w:val="Name"/><w:lock w:val="sdtLocked"/>', text);
+    const { model, pkg } = await loadDocx(`<w:p>${run("Name ")}${named("value")}</w:p>` + p("Last"));
+    const typed = edit(model, (text) => text.replace("value", "values"));
+    expect(await saved(typed, pkg)).toBe(`<w:p>${run("Name ")}${named("values")}</w:p>`);
+  });
+
+  it("types in the text of a link written as a field", async () => {
+    const link = (text: string): string => field('HYPERLINK "https://example.com"', run(text));
+    const { model, pkg } = await loadDocx(`<w:p>${run("Go ")}${link("here")}${run(" now")}</w:p>` + p("Last"));
+    const typed = edit(model, (text) => text.replace("here", "there"));
+    expect(await saved(typed, pkg)).toBe(`<w:p>${run("Go ")}${link("there")}${run(" now")}</w:p>`);
+  });
+
+  it("keeps the start of a field that ends in a later paragraph", async () => {
+    const start = `${fieldCharacter("begin")}<w:r><w:instrText> TOC </w:instrText></w:r>${fieldCharacter("separate")}`;
+    const { model, pkg } = await loadDocx(
+      `<w:p>${start}${run("Scope")}<w:r><w:tab/></w:r>${field("PAGEREF _Toc1", run("3"))}</w:p><w:p>${run("Terms")}${fieldCharacter("end")}</w:p>`
+    );
+    const typed = edit(model, (text) => text.replace("Scope", "Scopes"));
+    expect(await saved(typed, pkg)).toContain(`<w:p>${start}${run("Scopes")}<w:r><w:tab/></w:r>`);
+  });
+
+  it("keeps the formatting of text deleted beside a field for what is typed next", async () => {
+    const { model, pkg } = await loadDocx(
+      `<w:p>${run("No", "<w:b/>")}${EQUATION}</w:p>` + p("Last"),
+      STYLES
+    );
+    const typed = typeAt(backspace(model, 2, 2), 0, "Yes");
+    expect(await saved(typed, pkg)).toBe(
+      local(`<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Yes</w:t></w:r>${EQUATION}</w:p>`)
+    );
+  });
+
+  it("keeps a field in a table cell, and the table's own markup", async () => {
+    const page = field("PAGE", run("1"));
+    const cell = (inner: string): string => `<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>${inner}</w:tc>`;
+    const table = (text: string): string =>
+      `<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr>${cell(`<w:p>${run(text)}${page}</w:p>`)}${cell(p("Plain"))}</w:tr></w:tbl>`;
+    const { model, pkg } = await loadDocx(table("Page ") + p("Last"));
+    const next = updateTableCellParagraphText(model, 0, 0, 0, 0, "Leaf 1");
+    expect(tableAt(next).sourceXml).toBe(table("Leaf "));
+    expect(await savedBody(next, pkg)).toContain(table("Leaf "));
+  });
+
+  it.each([
+    ["a field's result", field("PAGE", run("12")), "12", "132"],
+    ["a placeholder", control('<w:alias w:val="N"/><w:showingPlcHdr/>', "Click"), "Click", "Clock"],
+    ["text that comes from data", control('<w:alias w:val="N"/><w15:dataBinding w:xpath="/a" w:storeItemID="{0}"/>', "Bound"), "Bound", "Round"],
+    ["text that is locked", control('<w:alias w:val="N"/><w:lock w:val="sdtContentLocked"/>', "Fixed"), "Fixed", "Mixed"],
+  ])("leaves an edit inside %s to the editor as before", async (_name, kept, from, to) => {
+    const { model } = await loadDocx(`<w:p>${run("Before ")}${kept}${run(" after")}</w:p>` + p("Last"));
+    const next = edit(model, (text) => text.replace(from, to));
+    expect(shown(next)).toBe(`Before ${to} after`);
+    expect(paragraphAt(next).sourceXml).toBeUndefined();
+  });
+
+  it("keeps controls and equations that stand in one paragraph on the page", async () => {
+    const { model } = await loadDocx(
+      `<w:p>${run("A ")}${EQUATION}${run(" b ")}${control("<w:text/>", "")}${control("<w:text/>", "A")}${run(" z")}</w:p>` + p("Last")
+    );
+    const kinds = (value: DocModel): string[] =>
+      paragraphAt(value).children.map((child) => (child.type === "text" ? child.text : child.type));
+    expect(kinds(edit(model, (text) => `${text}!`))).toEqual(["A ", "image", " b ", "form-field", "form-field", " z!"]);
+    // Without its markup too, as after a change of formatting.
+    const bare = { ...model, nodes: [{ ...paragraphAt(model), sourceXml: undefined }, ...model.nodes.slice(1)] };
+    expect(kinds(edit(bare, (text) => `${text}!`))).toEqual(["A ", "image", " b ", "form-field", "form-field", " z!"]);
+    expect(kinds(edit(bare, (text) => `A ${text}`))).toEqual(["A A ", "image", " b ", "form-field", "form-field", " z"]);
+  });
 });
 
 describe("a paragraph in a table cell", () => {
@@ -858,6 +1053,11 @@ describe("many edits, one after another", () => {
     [
       "the last paragraph of a section, with a page break",
       `<w:p><w:pPr>${PORTRAIT}</w:pPr><w:permStart w:id="9" w:edGrp="everyone"/><w:r><w:t>Before</w:t></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>after it</w:t></w:r><w:permEnd w:id="9"/></w:p>`,
+    ],
+    [
+      "a paragraph with a page number and a footnote",
+      `<w:p><w:pPr><w:bidi/></w:pPr>${run("On this page, numbered ")}${field("PAGE", run("1"))}<w:bookmarkStart w:id="1" w:name="tail"/>${run(", we note")}${NOTE}${run(" the terms.", "<w:i/>")}<w:bookmarkEnd w:id="1"/></w:p>`,
+      FOOTNOTES,
     ],
   ];
 
