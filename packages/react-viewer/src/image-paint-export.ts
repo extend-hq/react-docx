@@ -1,4 +1,5 @@
 import {
+  restoreExternalImages,
   retainSourceDrawingXml,
   resolveImagePaintBounds,
   type DocModel,
@@ -188,6 +189,7 @@ export async function prepareImagePaintBoundsForExport(
   basePackage?: OoxmlPackage,
   options: ImagePaintExportOptions = {},
 ): Promise<DocModel> {
+  model = restoreExternalImages(model);
   if (!serializedStories(model).some((story) => containsImagePaintBounds(story.nodes))) return model;
   const source = structuredClone(model);
   if (basePackage) await initWasm();

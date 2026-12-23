@@ -4,6 +4,8 @@ export interface DocxTypographyOptions {
   compatibilityMode?: number;
   enableOpenTypeFeatures?: boolean;
   adjustLineHeightInTable?: boolean | null;
+  /** Names the document's embedded fonts are registered under, by lower-case family. */
+  embeddedFontNames?: Readonly<Record<string, string>>;
 }
 
 export const DISABLED_DOCX_FONT_FEATURE_SETTINGS =

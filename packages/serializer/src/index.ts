@@ -6,7 +6,7 @@ import { noteOrder, withNoteParts } from "./note-parts";
 import { withHeadingStyles } from "./heading-styles";
 import { withLists } from "./numbering";
 import { bodyRanges } from "./body-ranges";
-import { withRevisionLinks, retainSourceDrawingXml, type DocModel, type ImageRunNode } from "@extend-ai/react-docx-doc-model";
+import { restoreExternalImages, withRevisionLinks, retainSourceDrawingXml, type DocModel, type ImageRunNode } from "@extend-ai/react-docx-doc-model";
 import { packageToArrayBuffer, parseDocx, type OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import { initWasm, wasmCanPreserveImagePaintSource, mapsToWasmPackage, wasmModelToDocumentXml, wasmSerializeDocx } from "@extend-ai/react-docx-wasm";
 import { prepareModelForSerialization } from "./prepare-model";
@@ -26,6 +26,7 @@ export async function modelToDocumentXml(
   basePackage?: OoxmlPackage
 ): Promise<string> {
   await initWasm();
+  model = restoreExternalImages(model);
   const { pkg, snapshot, images, notes } = prepareExport(model, basePackage);
   const xml = await wasmModelToDocumentXml(snapshot, pkg ? mapsToWasmPackage(pkg) : undefined);
   return notes.restore(images.restore(bodyRanges(model, pkg)?.restore(xml) ?? xml));
@@ -45,6 +46,7 @@ export async function serializeDocx(
   basePackage?: OoxmlPackage
 ): Promise<ArrayBuffer> {
   await initWasm();
+  model = restoreExternalImages(model);
   const { pkg, snapshot, images, notes } = prepareExport(model, basePackage);
   const source = preserveStoryNamespaces(snapshot, await withNoteParts(snapshot, pkg));
   const bytes = await wasmSerializeDocx(snapshot, source ? mapsToWasmPackage(source) : undefined);
@@ -72,6 +74,8 @@ export async function canPreserveImagePaintSource(
   ownerPartName?: string
 ): Promise<boolean> {
   return wasmCanPreserveImagePaintSource(
-    image, basePackage ? mapsToWasmPackage(basePackage) : undefined, ownerPartName
+    restoreExternalImages(image),
+    basePackage ? mapsToWasmPackage(basePackage) : undefined,
+    ownerPartName
   );
 }

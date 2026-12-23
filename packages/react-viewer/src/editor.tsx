@@ -63,9 +63,9 @@ import {
   type DocxStoreRange,
   type DocxStoreViewContext,
 } from "./editor-store";
-import { renderToStaticMarkup } from "react-dom/server";
 import { useVirtualizer, useWindowVirtualizer } from "@tanstack/react-virtual";
 import {
+  blockExternalImages,
   allocateBlockId,
   cloneDocModel,
   cloneFormFieldSourcePreview,
@@ -252,7 +252,14 @@ import {
   sliceLayoutToLineRange,
   resolveNextUnblockedFullWidthLineTopPx,
 } from "./pretext-layout";
-import { fontTableEntries } from "./font-table";
+import {
+  cssFontFamily,
+  safeCssColor,
+  safeCssKeyword,
+  withoutEmbeddedFontNames,
+} from "./css-values";
+import { loadEmbeddedFontFaces, nameEmbeddedFonts } from "./embedded-fonts";
+import { renderStaticHtml } from "./static-markup";
 import {
   allowsWrappedLeftTabRefit,
   defaultTabStopPxForNode,
@@ -1985,163 +1992,6 @@ function pointsToPixels(points?: number): number | undefined {
   return Math.max(0, Number((((points as number) * 96) / 72).toFixed(2)));
 }
 
-type EmbeddedFontFaceDescriptor = {
-  family: string;
-  style: "normal" | "italic";
-  weight: string;
-  source: ArrayBuffer;
-};
-
-function relationshipPartNameForOoxmlPart(partName: string): string {
-  const segments = partName.split("/");
-  const fileName = segments.pop() ?? partName;
-  const directory = segments.join("/");
-  return directory.length > 0
-    ? `${directory}/_rels/${fileName}.rels`
-    : `_rels/${fileName}.rels`;
-}
-
-function resolveRelativeOoxmlPartName(
-  basePartName: string,
-  target: string
-): string {
-  if (/^[a-z]+:/i.test(target)) {
-    return target;
-  }
-
-  const normalizedBasePartName = basePartName.replace(/^\/+/, "");
-  if (target.startsWith("/")) {
-    return target.replace(/^\/+/, "");
-  }
-
-  const baseSegments = normalizedBasePartName.split("/");
-  baseSegments.pop();
-  target.split("/").forEach((segment) => {
-    if (!segment || segment === ".") {
-      return;
-    }
-
-    if (segment === "..") {
-      if (baseSegments.length > 0) {
-        baseSegments.pop();
-      }
-      return;
-    }
-
-    baseSegments.push(segment);
-  });
-
-  return baseSegments.join("/");
-}
-
-function parseOoxmlRelationships(
-  pkg: OoxmlPackage,
-  partName: string
-): Map<string, string> {
-  const relationships = new Map<string, string>();
-  const relationshipsXml = pkg.parts.get(
-    relationshipPartNameForOoxmlPart(partName)
-  )?.content;
-  if (!relationshipsXml) {
-    return relationships;
-  }
-
-  const relationshipPattern =
-    /<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"[^>]*\/?>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = relationshipPattern.exec(relationshipsXml))) {
-    const relationshipId = match[1]?.trim();
-    const target = match[2]?.trim();
-    if (!relationshipId || !target) {
-      continue;
-    }
-
-    relationships.set(
-      relationshipId,
-      resolveRelativeOoxmlPartName(partName, target)
-    );
-  }
-
-  return relationships;
-}
-
-function deobfuscateEmbeddedFontData(
-  fontData: Uint8Array,
-  fontKey?: string
-): ArrayBuffer {
-  const output = Uint8Array.from(fontData);
-  const normalizedFontKey = (fontKey ?? "").replace(/[{}-]/g, "");
-  if (!/^[0-9a-f]{32}$/i.test(normalizedFontKey)) {
-    return output.buffer.slice(
-      output.byteOffset,
-      output.byteOffset + output.byteLength
-    );
-  }
-
-  const keyBytes = Uint8Array.from(
-    normalizedFontKey.match(/../g)?.map((pair) => Number.parseInt(pair, 16)) ??
-      []
-  ).reverse();
-  const xorLength = Math.min(32, output.length);
-  for (let index = 0; index < xorLength; index += 1) {
-    output[index] ^= keyBytes[index % keyBytes.length] ?? 0;
-  }
-
-  return output.buffer.slice(
-    output.byteOffset,
-    output.byteOffset + output.byteLength
-  );
-}
-
-function collectEmbeddedFontFaceDescriptors(
-  pkg: OoxmlPackage
-): EmbeddedFontFaceDescriptor[] {
-  const fontTableXml = pkg.parts.get("word/fontTable.xml")?.content;
-  if (!fontTableXml) {
-    return [];
-  }
-
-  const fontRelationships = parseOoxmlRelationships(pkg, "word/fontTable.xml");
-  const descriptors: EmbeddedFontFaceDescriptor[] = [];
-  const fontVariants = [
-    { tagName: "embedRegular", style: "normal" as const, weight: "400" },
-    { tagName: "embedBold", style: "normal" as const, weight: "700" },
-    { tagName: "embedItalic", style: "italic" as const, weight: "400" },
-    { tagName: "embedBoldItalic", style: "italic" as const, weight: "700" },
-  ];
-
-  for (const { family, xml: fontXml } of fontTableEntries(fontTableXml)) {
-    fontVariants.forEach((variant) => {
-      const tagXml =
-        fontXml.match(
-          new RegExp(`<w:${variant.tagName}\\b[^>]*\\/?>`, "i")
-        )?.[0] ?? "";
-      const relationshipId = xmlAttribute(tagXml, "r:id");
-      if (!relationshipId) {
-        return;
-      }
-
-      const partName = fontRelationships.get(relationshipId);
-      const fontData = partName ? pkg.binaryAssets.get(partName) : undefined;
-      if (!fontData) {
-        return;
-      }
-
-      descriptors.push({
-        family,
-        style: variant.style,
-        weight: variant.weight,
-        source: deobfuscateEmbeddedFontData(
-          fontData,
-          xmlAttribute(tagXml, "w:fontKey")
-        ),
-      });
-    });
-  }
-
-  return descriptors;
-}
-
 function parseSectionColumns(
   sectionPropertiesXml?: string
 ): SectionColumnLayout | undefined {
@@ -2701,7 +2551,7 @@ export function resolvePageLocalSquareHeaderWrap(
       leftIndentPx > rightEdgePx || firstLineLeftPx < 0 || firstLineLeftPx > rightEdgePx) {
       return undefined;
     }
-    maximumLineHeightPx = Math.max(maximumLineHeightPx, estimateParagraphLineHeightPx(node));
+    maximumLineHeightPx = Math.max(maximumLineHeightPx, estimateParagraphLineHeightPx(node, undefined, undefined, typography));
   }
   if (candidates.some(({ rect }) => rect.bottom + maximumLineHeightPx > bodyHeightPx)) return undefined;
   return { obstacles: candidates.map(({ rect }) => rect), images: new Set(candidates.map(({ image }) => image)) };
@@ -4466,6 +4316,17 @@ export interface UseDocxEditorOptions {
    * cannot be forwarded to a worker
    */
   useWorker?: boolean | "required";
+  /**
+   * Whether pictures a document links to, rather than contains, are loaded from
+   * their addresses. Loading one tells its server that the document was opened.
+   * Pass `false` for documents from people you do not trust; each linked picture
+   * is then drawn as an empty frame of the same size.
+   *
+   * Applies to `document` and, like `useWorker`, is read on every import.
+   *
+   * @defaultValue `true`
+   */
+  loadExternalImages?: boolean;
   /**
    * Model used for `editor.newDocument()` and for the initial empty editor.
    *
@@ -6236,6 +6097,7 @@ function firstExplicitFontFamilyInNodeTree(
 function resolveDocumentInheritedFontFamily(
   model: DocModel
 ): string | undefined {
+  const typography = model.metadata.compatibility;
   const paragraphStyles = model.metadata.paragraphStyles ?? [];
   const normalizedDefaultStyleId =
     model.metadata.defaultParagraphStyleId?.trim().toLowerCase() ?? "";
@@ -6248,7 +6110,7 @@ function resolveDocumentInheritedFontFamily(
   const defaultStyleFontFamily =
     defaultParagraphStyle?.runStyle?.fontFamily?.trim();
   if (defaultStyleFontFamily) {
-    return cssFontFamily(defaultStyleFontFamily);
+    return cssFontFamily(defaultStyleFontFamily, typography);
   }
 
   // Never adopt a heading style's font as the document body default. Heading
@@ -6260,12 +6122,12 @@ function resolveDocumentInheritedFontFamily(
       Boolean(style.runStyle?.fontFamily?.trim())
   )?.runStyle?.fontFamily;
   if (paragraphStyleFontFamily) {
-    return cssFontFamily(paragraphStyleFontFamily);
+    return cssFontFamily(paragraphStyleFontFamily, typography);
   }
 
   const explicitBodyFontFamily = firstExplicitFontFamilyInNodeTree(model.nodes);
   if (explicitBodyFontFamily) {
-    return cssFontFamily(explicitBodyFontFamily);
+    return cssFontFamily(explicitBodyFontFamily, typography);
   }
 
   for (const section of model.metadata.headerSections ?? []) {
@@ -6273,7 +6135,7 @@ function resolveDocumentInheritedFontFamily(
       section.nodes
     );
     if (explicitHeaderFontFamily) {
-      return cssFontFamily(explicitHeaderFontFamily);
+      return cssFontFamily(explicitHeaderFontFamily, typography);
     }
   }
 
@@ -6282,7 +6144,7 @@ function resolveDocumentInheritedFontFamily(
       section.nodes
     );
     if (explicitFooterFontFamily) {
-      return cssFontFamily(explicitFooterFontFamily);
+      return cssFontFamily(explicitFooterFontFamily, typography);
     }
   }
 
@@ -6294,7 +6156,7 @@ function resolveDocumentInheritedFontFamily(
       nodeTreeContainsExplicitFontFamily(section.nodes)
     )
     ? undefined
-    : cssFontFamily(DEFAULT_UNSPECIFIED_DOCX_FONT_FAMILY);
+    : cssFontFamily(DEFAULT_UNSPECIFIED_DOCX_FONT_FAMILY, typography);
 }
 
 function replaceTabLayoutMarkersWithTabText(root: HTMLElement): void {
@@ -6418,10 +6280,6 @@ function editableTextFromTableCellDraftHtml(html: string): string {
   const container = document.createElement("div");
   container.innerHTML = html;
   return editableTextFromTableCellElement(container);
-}
-
-function renderStaticHtml(node: React.ReactNode): string {
-  return renderToStaticMarkup(<>{node}</>);
 }
 
 function firstRunStyle(paragraph?: ParagraphNode): TextRunNode["style"] {
@@ -7857,7 +7715,9 @@ export function precomputePageSegmentForeignWrapExclusions(
           {
             tableWidthPx: estimateFloatingTableWidthPx(
               node,
-              tableContainerWidthPx
+              tableContainerWidthPx,
+              undefined,
+              typography
             ),
             tableHeightPx: estimateTableHeightPx(
               node,
@@ -7960,7 +7820,9 @@ export function precomputePageSegmentForeignWrapExclusions(
           paragraphRenderTextWidthPx,
           estimateParagraphLineHeightPx(
             node,
-            docGridLinePitchPxByNodeIndex.get(segment.nodeIndex)
+            docGridLinePitchPxByNodeIndex.get(segment.nodeIndex),
+            undefined,
+            typography
           ),
           {
             paragraphTopPx: flowTopPx,
@@ -8074,7 +7936,9 @@ export function precomputePageSegmentForeignWrapExclusions(
           1,
           estimateParagraphLineHeightPx(
             node,
-            docGridLinePitchPxByNodeIndex.get(segment.nodeIndex)
+            docGridLinePitchPxByNodeIndex.get(segment.nodeIndex),
+            undefined,
+            typography
           )
         );
         const minimumLineHeightPx = resolveParagraphDocGridLinePitchPx(
@@ -8953,7 +8817,9 @@ function estimateParagraphContentHeightPx(
   if (!paragraphHasImage(paragraph) && !paragraphHasFormField(paragraph)) {
     const lineHeightPx = estimateParagraphLineHeightPx(
       paragraph,
-      docGridLinePitchPx
+      docGridLinePitchPx,
+      undefined,
+      typography
     );
     const wholePlan = resolveWholeTextPretextPlan(
       paragraph,
@@ -8969,7 +8835,8 @@ function estimateParagraphContentHeightPx(
     );
     const emptyMarkHeightPx = resolveParagraphEmptyMarkHeightPx(
       paragraph,
-      lineHeightPx
+      lineHeightPx,
+      typography
     );
     if (emptyMarkHeightPx !== undefined) return emptyMarkHeightPx;
     return Math.max(1, lineHeightPx * Math.max(1, lineCount));
@@ -9140,7 +9007,7 @@ function buildParagraphPretextLayoutItems(
 
   const paragraphBaseFontPx = paragraphBaseFontSizePx(paragraph);
   const wordBreak = pretextWordBreakModeForText(source.text);
-  const cssLineHeight = paragraphLineHeight(paragraph);
+  const cssLineHeight = paragraphLineHeight(paragraph, undefined, undefined, typography);
   const minimumLineHeightPx =
     paragraph.style?.spacing?.lineRule === "atLeast" &&
     Number.isFinite(paragraph.style.spacing.lineTwips)
@@ -9154,7 +9021,7 @@ function buildParagraphPretextLayoutItems(
         return [
           {
             text: run.text,
-            font: resolveMeasureFont(run.style, paragraphBaseFontPx, run.text),
+            font: resolveMeasureFont(run.style, paragraphBaseFontPx, run.text, typography),
             startOffset: run.startOffset,
             endOffset: run.endOffset,
             break: "never" as const,
@@ -9189,7 +9056,8 @@ function buildParagraphPretextLayoutItems(
           ? resolveMeasureFontForFamily(
               segmentStrutStyle,
               paragraphBaseFontPx,
-              segment.fontFamily
+              segment.fontFamily,
+              typography
             )
           : segment.font;
         return {
@@ -9218,7 +9086,8 @@ function buildParagraphPretextLayoutItems(
                   1,
                   autoRunLineHeightPx(
                     paragraph, strutFont,
-                    resolveMeasureFontSizePx(segmentStrutStyle, paragraphBaseFontPx)
+                    resolveMeasureFontSizePx(segmentStrutStyle, paragraphBaseFontPx),
+                    typography
                   )
                 )
               : undefined,
@@ -9466,6 +9335,7 @@ function buildMeasureSegmentsPretextLayoutItems(
 function resolveParagraphEndingMarkMetrics(
   paragraph: ParagraphNode,
   lineHeightPx: number,
+  typography: DocxTypographyOptions | undefined,
   style = paragraphEmptyMarkMetricStyle(paragraph),
   sourceOffset = 0
 ): PretextEndingMarkMetrics | undefined {
@@ -9479,11 +9349,11 @@ function resolveParagraphEndingMarkMetrics(
   const strutStyle = verticalAlign
     ? { ...style, verticalAlign: undefined }
     : style;
-  const strutFont = resolveMeasureFont(strutStyle, baseFontPx, "");
-  const cssLineHeight = paragraphLineHeight(paragraph);
+  const strutFont = resolveMeasureFont(strutStyle, baseFontPx, "", typography);
+  const cssLineHeight = paragraphLineHeight(paragraph, undefined, undefined, typography);
   return {
     sourceOffset,
-    font: resolveMeasureFont(style, baseFontPx, ""),
+    font: resolveMeasureFont(style, baseFontPx, "", typography),
     strutFont,
     verticalAlign,
     lineHeightPx:
@@ -9497,7 +9367,7 @@ function resolveParagraphEndingMarkMetrics(
           )
         : typeof cssLineHeight === "number"
         ? autoRunLineHeightPx(
-            paragraph, strutFont, resolveMeasureFontSizePx(strutStyle, baseFontPx)
+            paragraph, strutFont, resolveMeasureFontSizePx(strutStyle, baseFontPx), typography
           )
         : lineHeightPx,
   };
@@ -9505,9 +9375,10 @@ function resolveParagraphEndingMarkMetrics(
 
 function resolveParagraphEmptyMarkHeightPx(
   paragraph: ParagraphNode,
-  lineHeightPx: number
+  lineHeightPx: number,
+  typography: DocxTypographyOptions | undefined
 ): number | undefined {
-  const endingMark = resolveParagraphEndingMarkMetrics(paragraph, lineHeightPx);
+  const endingMark = resolveParagraphEndingMarkMetrics(paragraph, lineHeightPx, typography);
   if (!endingMark) return undefined;
   return layoutTextWithPretextAroundExclusions(
     "",
@@ -9591,6 +9462,7 @@ function layoutParagraphPretextSource(
   const endingMarkMetrics = resolveParagraphEndingMarkMetrics(
     paragraph,
     lineHeightPx,
+    typography,
     endingMarkStyle,
     source.text.length
   );
@@ -9640,7 +9512,8 @@ function layoutParagraphPretextSource(
   const fallbackFont = resolveMeasureFont(
     emptyMarkStyle ?? firstRunStyle(paragraph),
     paragraphBaseFontSizePx(paragraph),
-    source.text
+    source.text,
+    typography
   );
   const cachedItems = buildParagraphPretextLayoutItems(paragraph, source, typography);
   const items = minimumLineHeightPx > 0
@@ -11814,14 +11687,18 @@ function calibrateAutoLineSpacingMultiple(
 }
 
 
-function paragraphNaturalLineHeightPx(paragraph: ParagraphNode): number | undefined {
+function paragraphNaturalLineHeightPx(
+  paragraph: ParagraphNode,
+  typography: DocxTypographyOptions | undefined
+): number | undefined {
   const baseFontPx = paragraphBaseFontSizePx(paragraph);
   const style = paragraphEmptyMarkMetricStyle(paragraph) ?? firstRunStyle(paragraph);
   const family = paragraphDominantFontFamily(paragraph);
   const measured = measureFontNaturalLineHeightPx(resolveMeasureFontForFamily(
     { ...style, fontSizePt: baseFontPx * 72 / 96, verticalAlign: undefined },
     baseFontPx,
-    family
+    family,
+    typography
   ));
   // Calibri's horizontal header defines 2500 units of line height per 2048 units per em.
   // Keep its nominal strut when the browser substitutes a shorter system font.
@@ -11833,9 +11710,10 @@ function paragraphNaturalLineHeightPx(paragraph: ParagraphNode): number | undefi
 function autoRunLineHeightPx(
   paragraph: ParagraphNode,
   font: string,
-  fontSizePx: number
+  fontSizePx: number,
+  typography: DocxTypographyOptions | undefined
 ): number {
-  const cssLineHeight = paragraphLineHeight(paragraph);
+  const cssLineHeight = paragraphLineHeight(paragraph, undefined, undefined, typography);
   const estimatedHeightPx = typeof cssLineHeight === "number"
     ? cssLineHeight * fontSizePx
     : fontSizePx;
@@ -11906,15 +11784,16 @@ function resolveMeasureFontSizePx(
 function resolveMeasureFontForFamily(
   style: TextRunNode["style"] | FormFieldRunNode["style"] | undefined,
   paragraphBaseFontPx: number,
-  fontFamily?: string
+  fontFamily: string | undefined,
+  typography: DocxTypographyOptions | undefined
 ): string {
   const fontStyle = style?.italic ? "italic" : "normal";
   const fontWeight = style?.bold ? "700" : "400";
   const fontVariant = style?.smallCaps && !style.allCaps ? "small-caps" : "normal";
   const fontSizePx = resolveMeasureFontSizePx(style, paragraphBaseFontPx);
   const resolvedFontFamily =
-    cssFontFamily(fontFamily ?? style?.fontFamily) ??
-    cssFontFamily(DEFAULT_UNSPECIFIED_DOCX_FONT_FAMILY) ??
+    cssFontFamily(fontFamily ?? style?.fontFamily, typography) ??
+    cssFontFamily(DEFAULT_UNSPECIFIED_DOCX_FONT_FAMILY, typography) ??
     '"Times New Roman", serif';
   return `${fontStyle} ${fontVariant} ${fontWeight} ${fontSizePx}px ${resolvedFontFamily}`;
 }
@@ -11937,7 +11816,8 @@ function fragmentFontStyle(font: string | undefined, lineHeightPx: number): Reac
 function resolveMeasureFont(
   style: TextRunNode["style"] | FormFieldRunNode["style"] | undefined,
   paragraphBaseFontPx: number,
-  text?: string
+  text: string | undefined,
+  typography: DocxTypographyOptions | undefined
 ): string {
   return resolveMeasureFontForFamily(
     style?.fontSizeCsPt !== undefined
@@ -11946,7 +11826,8 @@ function resolveMeasureFont(
     paragraphBaseFontPx,
     text === undefined
       ? style?.fontFamily
-      : resolveDocxTextFontFamily(text, style)
+      : resolveDocxTextFontFamily(text, style),
+    typography
   );
 }
 
@@ -11974,7 +11855,8 @@ function resolveTextMeasureFontSegments(
     font: resolveMeasureFontForFamily(
       segment.fontSizePt !== undefined ? { ...style, fontSizePt: segment.fontSizePt } : style,
       paragraphBaseFontPx,
-      segment.fontFamily
+      segment.fontFamily,
+      typography
     ),
   }));
 }
@@ -12388,9 +12270,10 @@ function estimateTabLeaderWrappedLineCountForParagraph(
   const leftZoneFont = resolveMeasureFont(
     contentSegments.find((segment) => segment.text.trim().length > 0)?.style,
     paragraphBaseFontPx,
-    leftZoneText
+    leftZoneText,
+    typography
   );
-  const lineHeightPx = estimateParagraphLineHeightPx(paragraph);
+  const lineHeightPx = estimateParagraphLineHeightPx(paragraph, undefined, undefined, typography);
   const pretextLayout = layoutItemsWithPretextAroundExclusions(
     leftZoneText,
     buildMeasureSegmentsPretextLayoutItems(
@@ -12503,7 +12386,7 @@ function estimateWrappedLineCountForParagraph(
     if (source && sourceSupportsWrappedLeftTabs(paragraph, source)) {
       const layout = layoutParagraphPretextSource(
         paragraph, source, maxLineWidthPx,
-        estimateParagraphLineHeightPx(paragraph), [], undefined, typography
+        estimateParagraphLineHeightPx(paragraph, undefined, undefined, typography), [], undefined, typography
       );
       if (layout) return rememberLineCount(layout.lineCount);
     }
@@ -12546,7 +12429,7 @@ function estimateWrappedLineCountForParagraph(
         }
       }
 
-      const lineHeightPx = estimateParagraphLineHeightPx(paragraph);
+      const lineHeightPx = estimateParagraphLineHeightPx(paragraph, undefined, undefined, typography);
       const layout = layoutParagraphPretextSource(
         paragraph,
         pretextSource,
@@ -12844,7 +12727,7 @@ function computeParagraphLineCountWithinWidth(
   const dualWrappedLayout = resolveParagraphDualWrappedTextLayout(
     paragraph,
     effectiveWidthPx,
-    estimateParagraphLineHeightPx(paragraph), undefined, typography
+    estimateParagraphLineHeightPx(paragraph, undefined, undefined, typography), undefined, typography
   );
   if (dualWrappedLayout) {
     return dualWrappedLayout.layout.lineCount;
@@ -13128,7 +13011,8 @@ function paragraphPretextLineOptions(
 export function estimateParagraphLineHeightPx(
   paragraph: ParagraphNode,
   docGridLinePitchPx?: number,
-  disableDocGridSnap = false
+  disableDocGridSnap = false,
+  typography?: DocxTypographyOptions
 ): number {
   const lineTwips = paragraph.style?.spacing?.lineTwips;
   const lineRule = paragraph.style?.spacing?.lineRule ?? "auto";
@@ -13146,7 +13030,7 @@ export function estimateParagraphLineHeightPx(
   const defaultLineMultiple = isTableOfContentsParagraph(paragraph)
     ? 1.05
     : DEFAULT_PARAGRAPH_LINE_MULTIPLE;
-  const naturalLineHeightPx = paragraphNaturalLineHeightPx(paragraph) ?? 0;
+  const naturalLineHeightPx = paragraphNaturalLineHeightPx(paragraph, typography) ?? 0;
   const normalLineHeightPx = Math.max(
     1,
     naturalLineHeightPx,
@@ -13213,12 +13097,13 @@ export function estimateParagraphLineHeightPx(
 
 function tableCellParagraphLineHeightPx(
   paragraph: ParagraphNode,
-  docGridLinePitchPx?: number,
-  disableDocGridSnap = false
+  docGridLinePitchPx: number | undefined,
+  disableDocGridSnap: boolean | undefined,
+  typography: DocxTypographyOptions | undefined
 ): number {
   return Math.max(
     1,
-    estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, disableDocGridSnap)
+    estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, disableDocGridSnap, typography)
   );
 }
 
@@ -13268,11 +13153,13 @@ function estimateParagraphHeightPx(
   const lineHeightPx = estimateParagraphLineHeightPx(
     paragraph,
     docGridLinePitchPx,
-    disableDocGridSnap
+    disableDocGridSnap,
+    typography
   );
   const emptyMarkHeightPx = resolveParagraphEmptyMarkHeightPx(
     paragraph,
-    lineHeightPx
+    lineHeightPx,
+    typography
   );
   const effectiveWidthPx =
     Number.isFinite(availableWidthPx) && (availableWidthPx as number) > 0
@@ -13510,7 +13397,7 @@ function estimateTableCellContentHeightPx(
       disableDocGridSnap, undefined, undefined, typography
     );
     const lineHeightPx = tableCellParagraphLineHeightPx(
-      paragraphForLayout, docGridLinePitchPx, disableDocGridSnap
+      paragraphForLayout, docGridLinePitchPx, disableDocGridSnap, typography
     );
     const pretextSource = buildParagraphPretextLayoutSource(
       paragraphForLayout,
@@ -14143,8 +14030,8 @@ function resolvePrecomputedPaginationMetrics(
       paragraph,
       paragraphAvailableTextWidthPx(paragraph, widthPx, model.metadata.numberingDefinitions),
       inTable
-        ? tableCellParagraphLineHeightPx(paragraph, section.docGridLinePitchPx, typography?.adjustLineHeightInTable !== true)
-        : estimateParagraphLineHeightPx(paragraph, section.docGridLinePitchPx),
+        ? tableCellParagraphLineHeightPx(paragraph, section.docGridLinePitchPx, typography?.adjustLineHeightInTable !== true, typography)
+        : estimateParagraphLineHeightPx(paragraph, section.docGridLinePitchPx, undefined, typography),
       paragraphPretextLineOptions(paragraph, section.docGridLinePitchPx,
         inTable && typography?.adjustLineHeightInTable !== true),
       typography
@@ -14287,7 +14174,7 @@ function estimateParagraphBoundaryOffsetsPx(
     paragraphForLayout.style?.borders?.bottom
   );
   const lineHeightPx = tableCellParagraphLineHeightPx(
-    paragraphForLayout, docGridLinePitchPx, disableDocGridSnap
+    paragraphForLayout, docGridLinePitchPx, disableDocGridSnap, typography
   );
   const pretextSource = buildParagraphPretextLayoutSource(paragraphForLayout, {
     allowExplicitLineBreakText: true,
@@ -14866,7 +14753,7 @@ function keepNextFollowingParagraphHeightPx(
   }
 
   const leadingLineCount = widowControlEnabled ? 2 : 1;
-  const lineHeightPx = estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx);
+  const lineHeightPx = estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, undefined, typography);
   const pretextSource = buildParagraphPretextLayoutSource(paragraph, {
     allowExplicitLineBreakText: true,
     expandTabsForLayout: true,
@@ -15143,7 +15030,8 @@ function collectDocxEstimatedOverflowBreakStartNodeIndexes(
         requiredHeightPx += keepNextPaginationReservePx(
           currentChainNode,
           nextChainNode,
-          chainMetrics.docGridLinePitchPx
+          chainMetrics.docGridLinePitchPx,
+          typography
         );
         chainPreviousParagraphAfterPx = nextAfterSpacingPx;
       }
@@ -15299,8 +15187,8 @@ export function createTextEditPaginationMemo(): typeof buildDocumentPageNodeSegm
         const contentWidth = section?.pageContentWidthPx ?? width;
         const pitch = section?.docGridLinePitchPx;
         return (
-          estimateParagraphLineHeightPx(node, pitch) ===
-            estimateParagraphLineHeightPx(previous, pitch) &&
+          estimateParagraphLineHeightPx(node, pitch, undefined, typography) ===
+            estimateParagraphLineHeightPx(previous, pitch, undefined, typography) &&
           paragraphLineCountWithinWidth(
             node,
             contentWidth,
@@ -15874,7 +15762,7 @@ function resolveParagraphColumnRenderLineRange(
   const lineHeightPx = Math.max(
     1,
     segment.paragraphLineRange?.lineHeightPx ??
-      estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx)
+      estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, undefined, typography)
   );
   if (segment.paragraphLineRange) {
     return {
@@ -16645,7 +16533,9 @@ export function buildDocumentPageNodeSegments(
       );
       const paragraphLineHeightPx = estimateParagraphLineHeightPx(
         node,
-        nodeMetrics.docGridLinePitchPx
+        nodeMetrics.docGridLinePitchPx,
+        undefined,
+        typography
       );
       const paragraphTextWidthPx = paragraphAvailableTextWidthPx(
         node,
@@ -17336,7 +17226,8 @@ export function buildDocumentPageNodeSegments(
           requiredHeightPx += keepNextPaginationReservePx(
             currentChainNode,
             nextChainNode,
-            chainMetrics.docGridLinePitchPx
+            chainMetrics.docGridLinePitchPx,
+            typography
           );
           chainPreviousParagraphAfterPx = nextAfterSpacingPx;
         }
@@ -17414,7 +17305,8 @@ export function buildDocumentPageNodeSegments(
     const floatingTableFlowSpacing = resolveColumnBlockingFloatingTableFlowSpacing(
       node,
       nodeMetrics.pageContentWidthPx,
-      nodeMetrics.pageTextWidthPx ?? nodeMetrics.pageContentWidthPx
+      nodeMetrics.pageTextWidthPx ?? nodeMetrics.pageContentWidthPx,
+      typography
     );
     // A float that blocks the usable column consumes row capacity. Side-wrapped
     // floats remain out of flow unless they need continuations across pages.
@@ -19050,21 +18942,18 @@ function resolveHighlightColor(value?: string): string | undefined {
     return undefined;
   }
 
-  if (normalized.startsWith("#")) {
-    return normalized;
-  }
-
-  return HIGHLIGHT_TO_CSS[normalized] ?? normalized;
+  return HIGHLIGHT_TO_CSS[normalized] ?? safeCssColor(normalized);
 }
 
 function paragraphLineHeight(
   paragraph: ParagraphNode,
-  docGridLinePitchPx?: number,
-  disableDocGridSnap = false
+  docGridLinePitchPx: number | undefined,
+  disableDocGridSnap: boolean | undefined,
+  typography: DocxTypographyOptions | undefined
 ): number | string | undefined {
   const lineTwips = paragraph.style?.spacing?.lineTwips;
   const lineRule = paragraph.style?.spacing?.lineRule ?? "auto";
-  const heightPx = estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, disableDocGridSnap);
+  const heightPx = estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, disableDocGridSnap, typography);
   if (resolveParagraphDocGridLinePitchPx(paragraph, docGridLinePitchPx, disableDocGridSnap) ||
       (lineRule !== "auto" && Number.isFinite(lineTwips))) {
     return `${heightPx}px`;
@@ -19074,7 +18963,8 @@ function paragraphLineHeight(
 function keepNextPaginationReservePx(
   paragraph: ParagraphNode,
   nextParagraph: ParagraphNode | undefined,
-  docGridLinePitchPx?: number
+  docGridLinePitchPx: number | undefined,
+  typography: DocxTypographyOptions | undefined
 ): number {
   if (
     paragraph.style?.keepNext !== true ||
@@ -19097,7 +18987,7 @@ function keepNextPaginationReservePx(
   return Math.max(
     nextParagraph.style?.numbering ? 10 : 6,
     Math.round(
-      estimateParagraphLineHeightPx(nextParagraph, docGridLinePitchPx) *
+      estimateParagraphLineHeightPx(nextParagraph, docGridLinePitchPx, undefined, typography) *
         (nextParagraph.style?.numbering ? 1 : 0.5)
     )
   );
@@ -19604,7 +19494,8 @@ function numberingMarkerStyle(
         resolveDocxTextFontFamily(
           numberingLabel.text ?? "",
           numberingLabel.style
-        )
+        ),
+      typography
     ),
     color: themedRunColor(
       numberingLabel.color ?? numberingLabel.style?.color,
@@ -19658,11 +19549,12 @@ function paragraphBlockStyle(
     ? estimateParagraphLineHeightPx(
         paragraph,
         docGridLinePitchPx,
-        disableDocGridSnap
+        disableDocGridSnap,
+        typography
       )
     : undefined;
   const emptyMarkHeightPx = emptyLineHeightPx !== undefined
-    ? resolveParagraphEmptyMarkHeightPx(paragraph, emptyLineHeightPx)
+    ? resolveParagraphEmptyMarkHeightPx(paragraph, emptyLineHeightPx, typography)
     : undefined;
   const reservedMinHeightPx = emptyLineHeightPx !== undefined
     ? (emptyMarkHeightPx ?? emptyLineHeightPx) + EMPTY_PARAGRAPH_EXTRA_HEIGHT_PX
@@ -19697,13 +19589,14 @@ function paragraphBlockStyle(
     // line-box strut tracks the actual content instead of the browser's
     // 16px default, which inflates lines for sub-12pt paragraphs.
     fontSize: `${paragraphBaseFontSizePx(paragraph)}px`,
-    fontFamily: cssFontFamily(paragraphDominantFontFamily(paragraph)),
+    fontFamily: cssFontFamily(paragraphDominantFontFamily(paragraph), typography),
     lineHeight: inlineImageMarkStyle ? 1 : emptyMarkHeightPx !== undefined
       ? `${emptyMarkHeightPx}px`
       : paragraphLineHeight(
           paragraph,
           docGridLinePitchPx,
-          disableDocGridSnap
+          disableDocGridSnap,
+          typography
         ),
     marginTop: beforeSpacing,
     marginBottom: afterSpacing,
@@ -19877,37 +19770,6 @@ function themedRunColor(
   return color;
 }
 
-function cssFontFamily(fontFamily?: string): string | undefined {
-  if (!fontFamily) {
-    return undefined;
-  }
-
-  const trimmed = fontFamily.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  if (trimmed.includes(",")) {
-    return trimmed;
-  }
-
-  const normalized = trimmed.replace(/^['"]+|['"]+$/g, "");
-  if (!normalized) {
-    return undefined;
-  }
-
-  const escaped = normalized.replace(/"/g, '\\"');
-  const familyToken = /\s/.test(escaped) ? `"${escaped}"` : escaped;
-  const lower = normalized.toLowerCase();
-  const genericFamily = /(mono|consolas|courier|menlo|code)/.test(lower)
-    ? "monospace"
-    : /(times|cambria|georgia|garamond|baskerville|serif)/.test(lower)
-    ? "serif"
-    : "sans-serif";
-
-  return `${familyToken}, ${genericFamily}`;
-}
-
 function scriptFontTextContent(
   text: string,
   style: TextRunNode["style"] | FormFieldRunNode["style"] | undefined,
@@ -19924,7 +19786,7 @@ function scriptFontTextContent(
     <span
       key={`${keyPrefix}-script-font-${index}`}
       style={{
-        fontFamily: cssFontFamily(segment.fontFamily),
+        fontFamily: cssFontFamily(segment.fontFamily, typography),
         fontKerning: resolveDocxFontKerning(style, segment.fontSizePt ?? style?.fontSizePt ?? inheritedFontSizePt),
         fontFeatureSettings: resolveDocxFontFeatureSettings(style, typography),
         fontSize: segment.fontSizePt !== undefined
@@ -19944,7 +19806,7 @@ function resolveScriptFontCssStyle(
   inheritedFontSizePt?: number,
   typography?: DocxTypographyOptions
 ): React.CSSProperties {
-  const fontFamily = cssFontFamily(resolveDocxTextFontFamily(text, style));
+  const fontFamily = cssFontFamily(resolveDocxTextFontFamily(text, style), typography);
   const fontSizePt = resolveDocxTextFontSizePt(text, style);
   return {
     ...baseStyle,
@@ -19986,7 +19848,7 @@ function runStyleToCss(
       ? "solid"
       : borderType === "nil" || borderType === "none"
       ? undefined
-      : borderType;
+      : safeCssKeyword(borderType);
   const borderWidthPx =
     Number.isFinite(style?.runBorder?.sizeEighthPt) &&
     (style?.runBorder?.sizeEighthPt as number) > 0
@@ -20032,7 +19894,8 @@ function runStyleToCss(
     fontFamily: cssFontFamily(
       text === undefined
         ? style?.fontFamily
-        : resolveDocxTextFontFamily(text, style)
+        : resolveDocxTextFontFamily(text, style),
+      typography
     ),
     letterSpacing: Number.isFinite(style?.characterSpacingTwips)
       ? `${Number(
@@ -20528,7 +20391,7 @@ function xmlColorValue(tagXml: string | undefined): string | undefined {
     return `#${raw.toLowerCase()}`;
   }
 
-  return raw;
+  return safeCssColor(raw);
 }
 
 function parseRunStyleFromRunXml(
@@ -20998,9 +20861,9 @@ function syntheticTextBoxFrameStyleFromRunXml(
   return {
     noWrap: xmlAttribute(bodyPrTag, "wrap") === "none",
     fitShapeToText: /<a:spAutoFit\b/i.test(bodyPrTag),
-    backgroundColor: !hasNoFill && fillColor ? `#${fillColor}` : undefined,
+    backgroundColor: !hasNoFill && fillColor ? safeCssColor(`#${fillColor}`) : undefined,
     borderColor:
-      resolvedBorderWidthPx > 0 && lineColor ? `#${lineColor}` : undefined,
+      resolvedBorderWidthPx > 0 && lineColor ? safeCssColor(`#${lineColor}`) : undefined,
     borderWidthPx: resolvedBorderWidthPx,
     paddingLeftPx: emuToPixels(Number(xmlAttribute(bodyPrTag, "lIns"))) ?? 6,
     paddingTopPx: emuToPixels(Number(xmlAttribute(bodyPrTag, "tIns"))) ?? 3,
@@ -22162,7 +22025,7 @@ function tabLeaderStyle(
   color: string | undefined
 ): React.CSSProperties {
   const normalizedLeader = leader === "middleDot" ? "dot" : leader;
-  const resolvedColor = color || "currentColor";
+  const resolvedColor = safeCssColor(color) ?? "currentColor";
   if (normalizedLeader === "hyphen") {
     return {
       backgroundImage: `linear-gradient(to right, transparent 0, transparent 4px, ${resolvedColor} 4px, ${resolvedColor} 5px, transparent 5px, transparent 8px)`,
@@ -25727,10 +25590,13 @@ function resolveFloatingTableSide(
 export function estimateFloatingTableWidthPx(
   table: TableNode,
   containerWidthPx: number,
-  percentageReferenceWidthPx = containerWidthPx
+  percentageReferenceWidthPx = containerWidthPx,
+  typography?: DocxTypographyOptions
 ): number {
   table = physicalTableView(table);
-  return resolveTableWidthGeometryPx(table, containerWidthPx, percentageReferenceWidthPx).resolvedTableWidthPx;
+  return resolveTableWidthGeometryPx(
+    table, containerWidthPx, percentageReferenceWidthPx, undefined, false, typography
+  ).resolvedTableWidthPx;
 }
 
 interface FloatingTableGeometry {
@@ -25841,7 +25707,8 @@ export function resolveFloatingTableGeometry(
 export function resolveColumnBlockingFloatingTableFlowSpacing(
   table: TableNode,
   containerWidthPx: number,
-  percentageReferenceWidthPx = containerWidthPx
+  percentageReferenceWidthPx = containerWidthPx,
+  typography?: DocxTypographyOptions
 ): { beforePx: number; afterPx: number } | undefined {
   table = physicalTableView(table);
   const floating = table.style?.floating;
@@ -25852,7 +25719,7 @@ export function resolveColumnBlockingFloatingTableFlowSpacing(
     return undefined;
   }
   const widthGeometry = resolveTableWidthGeometryPx(
-    table, containerWidthPx, percentageReferenceWidthPx
+    table, containerWidthPx, percentageReferenceWidthPx, undefined, false, typography
   );
   const geometry = resolveFloatingTableGeometry(table, containerWidthPx, {
     tableWidthPx: widthGeometry.resolvedTableWidthPx,
@@ -27483,7 +27350,7 @@ function resolveTableCellDiagonalOverlayCss(
       return;
     }
 
-    const color = border?.color ?? "#000000";
+    const color = safeCssColor(border?.color) ?? "#000000";
     const widthPx =
       Number.isFinite(border?.sizeEighthPt) &&
       (border?.sizeEighthPt as number) > 0
@@ -30619,9 +30486,18 @@ export function useDocxEditor(
     cloneDocModelWithBlockIds(options.starterModel ?? defaultStarterModel)
   );
   const starterTemplateRef = React.useRef(starterTemplate);
-  const [initialModel] = React.useState(() =>
-    cloneDocModelWithBlockIds(options.document?.model ?? starterTemplate)
-  );
+  const [initialModel] = React.useState(() => {
+    const initial = cloneDocModelWithBlockIds(
+      options.document?.model ?? starterTemplate
+    );
+    if (options.document && options.loadEmbeddedFonts !== false) {
+      nameEmbeddedFonts(initial, options.document.package);
+    }
+    if (options.document && options.loadExternalImages === false) {
+      blockExternalImages(initial);
+    }
+    return initial;
+  });
 
   const [editorState, dispatchCanonicalEditorState] = React.useReducer(
     reduceDocxEditorState,
@@ -30825,9 +30701,11 @@ export function useDocxEditor(
     AbortController | undefined
   >(undefined);
   const importUseWorkerRef = React.useRef(options.useWorker);
+  const loadExternalImagesRef = React.useRef(options.loadExternalImages);
   React.useEffect(() => {
     importUseWorkerRef.current = options.useWorker;
-  }, [options.useWorker]);
+    loadExternalImagesRef.current = options.loadExternalImages;
+  }, [options.useWorker, options.loadExternalImages]);
   const [historyRestoreRequest, setHistoryRestoreRequest] = React.useState<
     DocxHistoryRestoreRequest | undefined
   >();
@@ -31331,63 +31209,39 @@ export function useDocxEditor(
     loadedEmbeddedFontFacesRef.current = [];
   }, []);
   const loadEmbeddedFontsFromPackage = React.useCallback(
-    async (pkg?: OoxmlPackage): Promise<void> => {
+    async (
+      documentModel: DocModel,
+      pkg: OoxmlPackage,
+      /** The model that is drawn, which holds the names the fonts are given. */
+      drawnModel = documentModel
+    ): Promise<void> => {
       embeddedFontLoadNonceRef.current += 1;
       const requestNonce = embeddedFontLoadNonceRef.current;
       unloadEmbeddedFonts();
 
-      if (
-        !pkg ||
-        typeof document === "undefined" ||
-        !("fonts" in document) ||
-        typeof FontFace === "undefined"
-      ) {
+      if (typeof document === "undefined" || !("fonts" in document)) {
         return;
       }
 
-      const fontDescriptors = collectEmbeddedFontFaceDescriptors(pkg);
-      if (fontDescriptors.length === 0) {
-        return;
+      const { faces, families } = await loadEmbeddedFontFaces(
+        drawnModel,
+        pkg
+      );
+      const superseded = embeddedFontLoadNonceRef.current !== requestNonce;
+      if (!superseded) {
+        faces.forEach((face) => {
+          document.fonts.add(face);
+        });
+        loadedEmbeddedFontFacesRef.current = faces;
+        if (faces.length > 0) {
+          invalidateFontMetrics();
+        }
       }
 
-      const loadedFontFaces = (
-        await Promise.all(
-          fontDescriptors.map(async (fontDescriptor) => {
-            try {
-              const fontFace = new FontFace(
-                fontDescriptor.family,
-                fontDescriptor.source,
-                {
-                  style: fontDescriptor.style,
-                  weight: fontDescriptor.weight,
-                }
-              );
-              await fontFace.load();
-              return fontFace;
-            } catch {
-              return undefined;
-            }
-          })
-        )
-      ).filter((fontFace): fontFace is FontFace => Boolean(fontFace));
-
-      if (embeddedFontLoadNonceRef.current !== requestNonce) {
-        return;
-      }
-
-      loadedFontFaces.forEach((fontFace) => {
-        document.fonts.add(fontFace);
-      });
-      loadedEmbeddedFontFacesRef.current = loadedFontFaces;
-      if (loadedFontFaces.length > 0) {
-        invalidateFontMetrics();
-      }
-
-      try {
-        await document.fonts.ready;
-      } catch {
-        // Font readiness is best-effort; continue once attempted.
-      }
+      await awaitDocumentFonts(
+        documentModel,
+        superseded ? undefined : families
+      );
     },
     [unloadEmbeddedFonts]
   );
@@ -31411,11 +31265,14 @@ export function useDocxEditor(
       return;
     }
     let cancelled = false;
-    const documentModel = options.document.model;
     setIsImporting(true);
-    const fontsLoaded = loadEmbeddedFontsFromPackage(options.document.package);
+    const fontsLoaded = loadEmbeddedFontsFromPackage(
+      options.document.model,
+      options.document.package,
+      initialModel
+    );
     const requestNonce = embeddedFontLoadNonceRef.current;
-    void fontsLoaded.then(() => awaitDocumentFonts(documentModel)).catch(() => {
+    void fontsLoaded.catch(() => {
       // Font preparation can continue with the available fallback faces.
     }).finally(() => {
       if (!cancelled && requestNonce === embeddedFontLoadNonceRef.current &&
@@ -31426,6 +31283,7 @@ export function useDocxEditor(
       if (requestNonce === embeddedFontLoadNonceRef.current) embeddedFontLoadNonceRef.current += 1;
     };
   }, [
+    initialModel,
     loadEmbeddedFontsFromPackage,
     options.document,
     options.loadEmbeddedFonts,
@@ -31908,6 +31766,7 @@ export function useDocxEditor(
           useWorker:
             importUseWorkerRef.current ??
             (canUseConfiguredWasmSourceInWorker() ? "required" : false),
+          loadExternalImages: loadExternalImagesRef.current,
         });
         markDocxImportPerformance(workerEndMark);
         measureDocxImportPerformance(
@@ -31919,8 +31778,7 @@ export function useDocxEditor(
         const nextModel = importResult.model;
 
         markDocxImportPerformance(fontsStartMark);
-        await loadEmbeddedFontsFromPackage(pkg);
-        await awaitDocumentFonts(nextModel);
+        await loadEmbeddedFontsFromPackage(nextModel, pkg);
         if (importAbortController.signal.aborted) return;
         markDocxImportPerformance(fontsEndMark);
         measureDocxImportPerformance(
@@ -36893,14 +36751,15 @@ function docxThumbnailFallbackHeadingRunStyle(
 function docxThumbnailTextRunsFromParagraph(
   paragraph: ParagraphNode,
   documentTheme: DocxDocumentTheme,
+  typography: DocxTypographyOptions | undefined,
   maxChars = DOCX_DIRECT_THUMBNAIL_MAX_TEXT_CHARS
 ): DocxPageThumbnailTextRunSnapshot[] {
   const runs: DocxPageThumbnailTextRunSnapshot[] = [];
   const remaining = { chars: maxChars };
   const fallbackHeadingStyle = docxThumbnailFallbackHeadingRunStyle(paragraph);
   const fallbackFontFamily =
-    cssFontFamily(fallbackHeadingStyle?.fontFamily) ??
-    cssFontFamily(paragraphDominantFontFamily(paragraph));
+    cssFontFamily(fallbackHeadingStyle?.fontFamily, typography) ??
+    cssFontFamily(paragraphDominantFontFamily(paragraph), typography);
 
   paragraph.children.forEach((child) => {
     if (remaining.chars <= 0) {
@@ -36941,7 +36800,7 @@ function docxThumbnailTextRunsFromParagraph(
             : fallbackHeadingStyle?.fontSizePt
             ? Math.max(6, (fallbackHeadingStyle.fontSizePt * 96) / 72)
             : paragraphBaseFontSizePx(paragraph),
-        fontFamily: cssFontFamily(style?.fontFamily) ?? fallbackFontFamily,
+        fontFamily: cssFontFamily(style?.fontFamily, typography) ?? fallbackFontFamily,
       },
       remaining
     );
@@ -36952,7 +36811,8 @@ function docxThumbnailTextRunsFromParagraph(
 
 function docxThumbnailCellTextRuns(
   cell: TableNode["rows"][number]["cells"][number],
-  documentTheme: DocxDocumentTheme
+  documentTheme: DocxDocumentTheme,
+  typography: DocxTypographyOptions | undefined
 ): DocxPageThumbnailTextRunSnapshot[] | undefined {
   const paragraph = tableCellParagraphsRecursively(cell.nodes).find(
     (candidate) => paragraphText(candidate).trim().length > 0
@@ -36963,6 +36823,7 @@ function docxThumbnailCellTextRuns(
   const runs = docxThumbnailTextRunsFromParagraph(
     paragraph,
     documentTheme,
+    typography,
     DOCX_DIRECT_THUMBNAIL_MAX_CELL_TEXT_CHARS
   );
   return runs.length > 0 ? runs : undefined;
@@ -37017,7 +36878,7 @@ function buildDocxThumbnailParagraphElements(params: {
   const widthPx = Math.max(8, contentWidthPx - marginLeftPx - marginRightPx);
   const bodyYPx = yPx + marginTopPx;
   const bodyHeightPx = Math.max(1, heightPx - marginTopPx - marginBottomPx);
-  const runs = docxThumbnailTextRunsFromParagraph(paragraph, documentTheme);
+  const runs = docxThumbnailTextRunsFromParagraph(paragraph, documentTheme, typography);
   const elements: DocxPageThumbnailSnapshotElement[] = [];
 
   elements.push({
@@ -37032,7 +36893,7 @@ function buildDocxThumbnailParagraphElements(params: {
     ),
     lineHeightPx:
       paragraphLineRange?.lineHeightPx ??
-      estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx),
+      estimateParagraphLineHeightPx(paragraph, docGridLinePitchPx, undefined, typography),
     startLineIndex: paragraphLineRange?.startLineIndex,
     runs,
   });
@@ -37178,7 +37039,7 @@ function buildDocxThumbnailTableElement(params: {
         backgroundColor: normalizeDocxThumbnailColor(
           tableCellBackgroundColor(cell, row)
         ),
-        runs: docxThumbnailCellTextRuns(cell, documentTheme),
+        runs: docxThumbnailCellTextRuns(cell, documentTheme, typography),
       });
     });
     rowYPx += rowHeightPx;
@@ -39289,7 +39150,7 @@ function renderHeaderNode(
   const geometry = embeddedTableResize && hasStoredEmbeddedColumns
     ? resolveTableWidthGeometryPx(node, maxContentWidthPx, percentageReferenceWidthPx,
         embeddedTableResize.resolveColumnWidths(tableRuntimeKey, node, initialGeometry.resolvedTableWidthPx),
-        true)
+        true, typography)
     : initialGeometry;
   const { columnCount, tableIndentPx, rawColumnWidthsPx: rawTableColumnWidthsPx, resolvedTableWidthPx } = geometry;
   const maxTableWidthPx = Number.isFinite(maxContentWidthPx) && (maxContentWidthPx as number) > 0
@@ -45729,7 +45590,7 @@ export function DocxEditorViewer({
                   anchorSource,
                   anchorRect.width / zoom,
                   Number(anchor?.host.dataset.docxParagraphLineHeight) ||
-                    estimateParagraphLineHeightPx(anchorParagraph, anchorGridPitchPx),
+                    estimateParagraphLineHeightPx(anchorParagraph, anchorGridPitchPx, undefined, typography),
                   [],
                   { minimumLineHeightPx: resolveParagraphDocGridLinePitchPx(anchorParagraph, anchorGridPitchPx), gridLinePitchPx: resolveParagraphDocGridLinePitchPx(anchorParagraph, anchorGridPitchPx) }, typography
                 )
@@ -54406,7 +54267,7 @@ export function DocxEditorViewer({
                     anchorSource,
                     hostRect.width / zoom,
                     Number(host?.dataset.docxParagraphLineHeight) ||
-                      estimateParagraphLineHeightPx(anchorParagraph, anchorGridPitchPx),
+                      estimateParagraphLineHeightPx(anchorParagraph, anchorGridPitchPx, undefined, typography),
                     [],
                     { minimumLineHeightPx: resolveParagraphDocGridLinePitchPx(anchorParagraph, anchorGridPitchPx), gridLinePitchPx: resolveParagraphDocGridLinePitchPx(anchorParagraph, anchorGridPitchPx) }, typography
                   )
@@ -55735,10 +55596,19 @@ export function DocxEditorViewer({
       if (selectedRuns.map((piece) => piece.text).join("") !== text) {
         return undefined;
       }
+      // Other applications know nothing of the names this page gives a
+      // document's own fonts.
+      const clipboardTypography = typography && {
+        ...typography,
+        embeddedFontNames: undefined,
+      };
       const html = renderStaticHtml(
         <span
           style={{
-            font: layout.lines[0]?.fragments[0]?.font,
+            font: withoutEmbeddedFontNames(
+              layout.lines[0]?.fragments[0]?.font,
+              typography
+            ),
             color: "#000",
             whiteSpace: "pre-wrap",
           }}
@@ -55746,12 +55616,12 @@ export function DocxEditorViewer({
           {selectedRuns.map(({ run, text }, index) => (
             <span
               key={`${keyPrefix}-clipboard-${index}`}
-              style={runStyleToCss(run.style, documentContentTheme, undefined, baseTextStyle?.fontSizePt ?? measuredFontSizePt(layout.font), typography)}
+              style={runStyleToCss(run.style, documentContentTheme, undefined, baseTextStyle?.fontSizePt ?? measuredFontSizePt(layout.font), clipboardTypography)}
             >
               {scriptFontTextContent(
                 text,
                 run.style,
-                `${keyPrefix}-clipboard-text-${index}`, baseTextStyle?.fontSizePt ?? measuredFontSizePt(layout.font), typography
+                `${keyPrefix}-clipboard-text-${index}`, baseTextStyle?.fontSizePt ?? measuredFontSizePt(layout.font), clipboardTypography
               )}
             </span>
           ))}
@@ -56704,7 +56574,8 @@ export function DocxEditorViewer({
                   resolveMeasureFont(
                     baseTextStyle,
                     nextParagraph ? paragraphBaseFontSizePx(nextParagraph) : 16,
-                    currentText
+                    currentText,
+                    typography
                   );
                 const currentLayout =
                   navigationLayout.text === currentText &&
@@ -57541,8 +57412,8 @@ export function DocxEditorViewer({
         paragraphReview(paragraph).comments.length > 0;
       const paragraphLineHeightPx = lineRange?.lineHeightPx ??
         (location.kind === "table-cell"
-          ? tableCellParagraphLineHeightPx(paragraph, paragraphGridPitchPx, disableGridSnap)
-          : estimateParagraphLineHeightPx(paragraph, paragraphGridPitchPx, disableGridSnap));
+          ? tableCellParagraphLineHeightPx(paragraph, paragraphGridPitchPx, disableGridSnap, typography)
+          : estimateParagraphLineHeightPx(paragraph, paragraphGridPitchPx, disableGridSnap, typography));
       const paragraphHasTrackedMarkup = paragraphHasTrackedInlineMarkup(paragraph);
       const usesMarkupRuns = (isReadOnly && hasUncachedPageFields) ||
         ((isReadOnly || !paragraphHasFormField(paragraph)) &&
@@ -59241,7 +59112,8 @@ export function DocxEditorViewer({
                   }}
                 >
                   {hasStructuredTextBoxContent
-                    ? child.contentNodes?.map((node, index) => renderHeaderNode(node, `${runKey}-content-${index}`, documentContentTheme, editor.model.metadata.numberingDefinitions, undefined, widthPx))
+                    ? child.contentNodes?.map((node, index) => renderHeaderNode(node, `${runKey}-content-${index}`, documentContentTheme, editor.model.metadata.numberingDefinitions, undefined, widthPx,
+                        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, typography))
                     : syntheticTextBoxParagraphs &&
                   syntheticTextBoxParagraphs.length > 0
                     ? syntheticTextBoxParagraphs.map(
@@ -59733,7 +59605,8 @@ export function DocxEditorViewer({
             ...runStyleToCss(child.style, documentContentTheme, formFieldText, paragraphBaseFontSizePx(paragraph) * 72 / 96, typography),
             fontFamily:
               cssFontFamily(
-                resolveDocxTextFontFamily(formFieldText, child.style)
+                resolveDocxTextFontFamily(formFieldText, child.style),
+                typography
               ) ?? "inherit",
             fontSize: child.style?.fontSizePt
               ? `${child.style.fontSizePt}pt`
@@ -60643,7 +60516,7 @@ export function DocxEditorViewer({
             paragraphForLayout.style?.borders?.top
           );
           const lineHeightPx = tableCellParagraphLineHeightPx(
-            paragraphForLayout, docGridLinePitchPx, disableDocGridSnap
+            paragraphForLayout, docGridLinePitchPx, disableDocGridSnap, typography
           );
           const pretextSource = buildParagraphPretextLayoutSource(
             paragraphForLayout,
@@ -61309,7 +61182,7 @@ export function DocxEditorViewer({
       const paragraphSegmentLineHeightPx = Math.max(
         1,
         paragraphLineRange?.lineHeightPx ??
-          estimateParagraphLineHeightPx(node, nodeDocGridLinePitchPx)
+          estimateParagraphLineHeightPx(node, nodeDocGridLinePitchPx, undefined, typography)
       );
       const paragraphSegmentVisibleLineCount = Math.max(
         1,
@@ -61718,7 +61591,7 @@ export function DocxEditorViewer({
         // font we leave it unset so the document default still applies.
         ...((): React.CSSProperties => {
           const runStyle = paragraphEmptyMarkMetricStyle(node) ?? firstRunStyle(node);
-          const hostFontFamily = cssFontFamily(runStyle?.fontFamily);
+          const hostFontFamily = cssFontFamily(runStyle?.fontFamily, typography);
           return {
             ...(hostFontFamily ? { fontFamily: hostFontFamily } : {}),
             fontKerning: resolveDocxFontKerning(runStyle, runStyle?.fontSizePt ?? paragraphBaseFontSizePx(node) * 72 / 96),
@@ -62840,7 +62713,8 @@ export function DocxEditorViewer({
                       {cell.nodes.map((child, i) => renderHeaderNode(
                         child, `removed-${before}-${index}-${ci}-${i}`, documentContentTheme,
                         editor.model.metadata.numberingDefinitions, headingStyles, width,
-                        undefined, undefined, noteMarkerIndexes, tablePageNumber, tableTotalPages, tableRunRenderOptions
+                        undefined, undefined, noteMarkerIndexes, tablePageNumber, tableTotalPages, tableRunRenderOptions,
+                        undefined, undefined, undefined, undefined, undefined, undefined, undefined, typography
                       ))}
                     </td>
                   );
@@ -65766,7 +65640,9 @@ export function DocxEditorViewer({
               nextNode,
               nextNodeIndex !== undefined
                 ? docGridLinePitchPxByNodeIndex.get(nextNodeIndex)
-                : undefined
+                : undefined,
+              undefined,
+              typography
             );
             const minimumLineHeightPx = Math.max(
               MIN_PARAGRAPH_LINE_HEIGHT_PX,
@@ -65796,7 +65672,9 @@ export function DocxEditorViewer({
                     nextNode,
                     nextNodeIndex !== undefined
                       ? docGridLinePitchPxByNodeIndex.get(nextNodeIndex)
-                      : undefined
+                      : undefined,
+                    undefined,
+                    typography
                   );
             const lineCount = Math.max(2, Math.round(dropCap.lines ?? 3));
             const dropCapFontSizePx = resolveDropCapFontSizePx(
@@ -66017,7 +65895,7 @@ export function DocxEditorViewer({
                             documentContentTheme
                           ) ?? undefined,
                         fontFamily:
-                          cssFontFamily(dropCapTextStyle.fontFamily) ??
+                          cssFontFamily(dropCapTextStyle.fontFamily, typography) ??
                           undefined,
                       }}
                     />
@@ -66224,7 +66102,8 @@ export function DocxEditorViewer({
                                     ) ?? undefined,
                                   fontFamily:
                                     cssFontFamily(
-                                      dropCapTextStyle.fontFamily
+                                      dropCapTextStyle.fontFamily,
+                                      typography
                                     ) ?? undefined,
                                 }}
                               />
@@ -66511,7 +66390,8 @@ export function DocxEditorViewer({
       }
 
       return noteNodes.map((paragraph, paragraphIndex) => paragraph.type === "table"
-        ? renderHeaderNode(paragraph, `${keyPrefix}-table-${paragraphIndex}`, documentContentTheme, editor.model.metadata.numberingDefinitions)
+        ? renderHeaderNode(paragraph, `${keyPrefix}-table-${paragraphIndex}`, documentContentTheme, editor.model.metadata.numberingDefinitions,
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, typography)
         : (
         <span
           key={`${keyPrefix}-paragraph-${paragraphIndex}`}
@@ -68701,7 +68581,7 @@ export function DocxEditorViewer({
                       {index > 0 ? <br /> : null}
                       {renderParagraphRuns({ ...paragraph, children: paragraph.children.map(child => child.type === "image" ? child : { ...child, style: { ...child.style, fontSizePt: undefined } }) },
                         `review-content-${entry.annotation.id}-${index}`, editor.documentTheme, undefined, undefined, undefined, undefined, undefined, undefined,
-                        { showTrackedChanges: false, showCommentHighlights: false })}
+                        { showTrackedChanges: false, showCommentHighlights: false }, typography)}
                     </React.Fragment>
                   )) : undefined;
                   const cardWidthPx = Math.max(

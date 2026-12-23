@@ -17,6 +17,7 @@ export { revisionLinkId, revisionLinks, withRevisionLinks } from "./relationship
 export type { DocxParseOptions } from "@extend-ai/react-docx-wasm";
 export { resolveImagePaintBounds, type ImagePaintRect } from "./image-paint";
 export { retainSourceDrawingXml } from "./source-paint";
+export { blockExternalImages, restoreExternalImages } from "./external-images";
 export * from "./blocks";
 export * from "./review";
 export { createTableGridBorders, resolveTableGridSkipCount, tableGridColumnBound, tableRowGridSkipCount } from "./table-grid";
