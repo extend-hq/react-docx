@@ -69,6 +69,7 @@ import {
   allocateBlockId,
   cloneDocModel,
   cloneFormFieldSourcePreview,
+  formFieldDisplayValue,
   invalidateFormFieldSource,
   isOpenDocumentBlockId,
   isOpenDocumentModel,
@@ -173,6 +174,7 @@ import {
 import type { ParsedDocxDocument } from "./parsed-docx";
 import {
   applyTextEditingIntent,
+  type AppliedTextEdit,
   editingIntentCoalesceClass,
   resolveEditingIntent,
   shouldCoalesceTextCommit,
@@ -1555,6 +1557,60 @@ const NON_EDITABLE_TEXT_SELECTOR = [
   "[data-docx-tracked-change][contenteditable='false']",
 ].join(",");
 
+/** A form control on the page, which carries the text it stands for. */
+const FORM_FIELD_TEXT_SELECTOR = "[data-docx-form-field-text]";
+
+/** An empty control drawn as text, where a no-break space holds its place. */
+const EMPTY_FORM_FIELD_SELECTOR = "[data-docx-empty-form-field]";
+
+function replaceFormFieldsWithText(root: Node & ParentNode): void {
+  root.querySelectorAll("[data-docx-space-after-checkbox]").forEach((checkbox) => {
+    const texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    texts.currentNode = checkbox;
+    let label = texts.nextNode();
+    while (label && (checkbox.contains(label) || !label.nodeValue || label.parentElement?.closest(NON_EDITABLE_TEXT_SELECTOR))) {
+      label = texts.nextNode();
+    }
+    if (label?.nodeValue) label.nodeValue = label.nodeValue.replace("\u00a0", " ");
+  });
+  root.querySelectorAll(EMPTY_FORM_FIELD_SELECTOR).forEach((field) => {
+    field.textContent = field.textContent?.replace("\u00a0", "") ?? "";
+  });
+  root.querySelectorAll<HTMLElement>(FORM_FIELD_TEXT_SELECTOR).forEach((field) => {
+    field.replaceWith(field.dataset.docxFormFieldText ?? "");
+  });
+}
+
+/** True for a caret right after an element that cannot hold one, such as a note mark. */
+function caretFollowsNonEditableElement(node: Node | null, offset: number): boolean {
+  const previous = node instanceof Element ? node.childNodes[offset - 1] : undefined;
+  return previous instanceof HTMLElement && previous.contentEditable === "false";
+}
+
+/**
+ * An edit as the paragraph takes it. A checkbox or a dropdown keeps its text
+ * whatever is typed over it, and the caret has to allow for that.
+ */
+function textEditAsKept(paragraph: ParagraphNode, edit: AppliedTextEdit): AppliedTextEdit;
+function textEditAsKept(
+  paragraph: ParagraphNode,
+  edit: AppliedTextEdit | undefined
+): AppliedTextEdit | undefined;
+function textEditAsKept(
+  paragraph: ParagraphNode,
+  edit: AppliedTextEdit | undefined
+): AppliedTextEdit | undefined {
+  if (!edit || !paragraph.children.some((child) => child.type === "form-field")) {
+    return edit;
+  }
+  const model = { nodes: [paragraph] } as unknown as DocModel;
+  const [edited] = updateParagraphText(model, 0, edit.text, { preserveTextRevisions: true }).nodes;
+  const text = edited?.type === "paragraph" ? paragraphText(edited) : edit.text;
+  return text === edit.text || text.startsWith(edit.text.slice(0, edit.caret))
+    ? { text, caret: edit.caret }
+    : { text, caret: Math.max(0, text.length - (edit.text.length - edit.caret)) };
+}
+
 function selectionOffsetsWithinElement(
   element: HTMLElement
 ): { start: number; end: number } | undefined {
@@ -1608,16 +1664,31 @@ function resolveDomPositionFromTextOffset(element: HTMLElement, offset: number):
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
       if (node instanceof Element) {
-        if (node.matches(NON_EDITABLE_TEXT_SELECTOR)) return NodeFilter.FILTER_REJECT;
-        return node.tagName === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        if (node.matches(NON_EDITABLE_TEXT_SELECTOR) || node.parentElement?.matches(FORM_FIELD_TEXT_SELECTOR)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return node.tagName === "BR" || node.matches(FORM_FIELD_TEXT_SELECTOR)
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_SKIP;
       }
-      return NodeFilter.FILTER_ACCEPT;
+      return node.parentElement?.matches(FORM_FIELD_TEXT_SELECTOR) ||
+        (node.nodeValue === "\u00a0" && node.parentElement?.closest(EMPTY_FORM_FIELD_SELECTOR))
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT;
     },
   });
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node instanceof Text) {
       if (remaining <= node.length) return { node, offset: remaining };
       remaining -= node.length;
+    } else if (node instanceof HTMLElement && node.dataset.docxFormFieldText !== undefined) {
+      // The caret stands before a control or after it, never inside.
+      const length = node.dataset.docxFormFieldText.length;
+      if (node.parentNode && remaining < length) {
+        const index = Array.prototype.indexOf.call(node.parentNode.childNodes, node);
+        return { node: node.parentNode, offset: remaining === 0 ? index : index + 1 };
+      }
+      remaining -= length;
     } else {
       if (remaining <= 1 && node.parentNode) {
         return { node: node.parentNode, offset: Array.prototype.indexOf.call(node.parentNode.childNodes, node) + remaining };
@@ -4079,6 +4150,7 @@ function tableSelectionCoversWholeTable(
 
 function textLengthFromRange(range: Range): number {
   const fragment = range.cloneContents();
+  replaceFormFieldsWithText(fragment);
   fragment
     .querySelectorAll(NON_EDITABLE_TEXT_SELECTOR)
     .forEach((label) => {
@@ -4951,19 +5023,6 @@ function sidewaysScrollAround(start: Element): Array<[Element, number]> {
     }
   }
   return held;
-}
-
-/** A paragraph's text in the offsets the editor's selection uses. */
-function editableParagraphText(paragraph: ParagraphNode): string {
-  let text = "";
-  for (const child of paragraph.children) {
-    if (child.type === "text") {
-      text += child.text;
-    } else if (child.type === "form-field") {
-      text += formFieldDisplayValue(child);
-    }
-  }
-  return text;
 }
 
 /** Blocks at least partly inside the visible part of the viewer, top to bottom. */
@@ -6100,10 +6159,20 @@ function textRuns(paragraph: ParagraphNode): TextRunNode[] {
   );
 }
 
+function paragraphChildText(child: ParagraphNode["children"][number]): string {
+  return child.type === "text"
+    ? child.text
+    : child.type === "form-field"
+      ? formFieldDisplayValue(child)
+      : "";
+}
+
+/**
+ * A paragraph's text in the offsets the editor's selection uses. A form
+ * control counts as what it shows; an image or a note mark takes up nothing.
+ */
 function paragraphText(paragraph: ParagraphNode): string {
-  return textRuns(paragraph)
-    .map((run) => run.text)
-    .join("");
+  return paragraph.children.map(paragraphChildText).join("");
 }
 
 function nodeTreeContainsExplicitFontFamily(
@@ -6294,6 +6363,7 @@ function replaceTabLayoutMarkersWithTabText(root: HTMLElement): void {
 
 function editableTextFromElement(element: HTMLElement): string {
   const clone = element.cloneNode(true) as HTMLElement;
+  replaceFormFieldsWithText(clone);
   replaceTabLayoutMarkersWithTabText(clone);
   clone
     .querySelectorAll(NON_EDITABLE_TEXT_SELECTOR)
@@ -6352,25 +6422,6 @@ function editableTextFromTableCellDraftHtml(html: string): string {
 
 function renderStaticHtml(node: React.ReactNode): string {
   return renderToStaticMarkup(<>{node}</>);
-}
-
-function formFieldDisplayValue(field: FormFieldRunNode): string {
-  switch (field.fieldType) {
-    case "checkbox":
-      return field.checked ?? field.widget?.checkbox?.defaultChecked
-        ? field.checkedSymbol ?? "☒"
-        : field.uncheckedSymbol ?? "☐";
-    case "dropdown":
-      return field.options?.find(option =>
-        (option.value ?? option.displayText) === field.value
-      )?.displayText ?? field.value ?? field.options?.[0]?.displayText ?? "";
-    case "date":
-      return field.value || field.placeholder || "";
-    case "text":
-      return field.value || field.widget?.text?.defaultText || field.placeholder || "";
-    default:
-      return field.value ?? "";
-  }
 }
 
 function firstRunStyle(paragraph?: ParagraphNode): TextRunNode["style"] {
@@ -10289,6 +10340,21 @@ function checkboxChoiceRowTabWidthPx(paragraph: ParagraphNode): number {
   }
 
   return 10;
+}
+
+/**
+ * Marks a checkbox whose label starts with a space. The space is drawn as a
+ * no-break space, to keep the label on the checkbox's line, and has to be read
+ * back from the page as the plain one it stands for.
+ */
+function checkboxSpaceAttributes(
+  paragraph: ParagraphNode,
+  childIndex: number
+): Record<string, string> {
+  const next = paragraph.children[childIndex + 1];
+  return next?.type === "text" && next.text.startsWith(" ")
+    ? { "data-docx-space-after-checkbox": "true" }
+    : {};
 }
 
 function attachTextToPreviousCheckbox(
@@ -15385,7 +15451,7 @@ function pageLineTextRange(
 ): { start: number; end: number } | undefined {
   const boundary = (line: number) => {
     if (line === 0) return 0;
-    if (line === layout.lineCount) return editableParagraphText(paragraph).length;
+    if (line === layout.lineCount) return paragraphText(paragraph).length;
     const offset = layout.lines[line]?.fragments[0]?.startOffset;
     return offset === undefined ? undefined : pretextBlockTextOffset(source, offset);
   };
@@ -21641,7 +21707,7 @@ function previewCaretOffset(
   display: "inline" | "balloons"
 ): number {
   const markup = resolveParagraphTrackedMarkup(preview);
-  const text = editableParagraphText(live);
+  const text = paragraphText(live);
   if (!markup) return clampNumber(offset, 0, text.length);
 
   // Map each change separately so unchanged text between edits keeps its caret.
@@ -22822,7 +22888,11 @@ function renderParagraphRuns(
             field={child}
             childIndex={childIndex}
             sourceId={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
-            attributes={annotationAttributes}
+            attributes={{
+              ...annotationAttributes,
+              ...checkboxSpaceAttributes(paragraph, childIndex),
+              "data-docx-form-field-text": textValue,
+            }}
             presentation={presentation}
             style={{
               ...trackedInlineStyle(
@@ -22855,13 +22925,16 @@ function renderParagraphRuns(
         else trackTextAdvance(text, child.style);
         return;
       }
+      const emptyAttributes = formFieldDisplayValue(child)
+        ? undefined
+        : { "data-docx-empty-form-field": "true" };
       if (child.link) {
         const linkHref = child.link;
         const isInternalLink = linkHref.startsWith("#");
         target.push(
           <a
             key={key} data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
-            {...annotationAttributes}
+            {...annotationAttributes} {...emptyAttributes}
             href={safeHyperlink(linkHref)}
             target={isInternalLink ? undefined : "_blank"}
             rel={isInternalLink ? undefined : "noreferrer noopener"}
@@ -22902,7 +22975,7 @@ function renderParagraphRuns(
         target.push(
           <span
             key={key} data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
-            {...annotationAttributes}
+            {...annotationAttributes} {...emptyAttributes}
             style={tabTextStyle(child.style, trackedStyle)}
           >
             {"\u00a0"}
@@ -22912,7 +22985,7 @@ function renderParagraphRuns(
       }
 
       target.push(
-        <span key={key} data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined} {...annotationAttributes} style={trackedStyle}>
+        <span key={key} data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined} {...annotationAttributes} {...emptyAttributes} style={trackedStyle}>
           {scriptFontTextContent(text, child.style, key, paragraphBaseFontSizePx(paragraph) * 72 / 96, typography)}
         </span>
       );
@@ -27704,42 +27777,47 @@ function splitTextRunsAtOffset(
   return { left, right };
 }
 
+/**
+ * The runs text is typed into, with the offsets they take up. A note mark is
+ * left out: it is a run with no text, and its style is only for the mark.
+ */
+function typedRunsWithOffsets(
+  paragraph: ParagraphNode
+): Array<{ run: TextRunNode; start: number; end: number }> {
+  let cursor = 0;
+  return paragraph.children.flatMap((child) => {
+    const start = cursor;
+    cursor += paragraphChildText(child).length;
+    return child.type === "text" && !child.noteReference
+      ? [{ run: child, start, end: cursor }]
+      : [];
+  });
+}
+
+/** The run whose formatting and link apply at an offset. */
+function typedRunAtOffset(
+  paragraph: ParagraphNode,
+  offset: number,
+  preferPreviousAtBoundary: boolean
+): TextRunNode | undefined {
+  const runs = typedRunsWithOffsets(paragraph);
+  const safeOffset = Math.max(0, offset);
+  const index = runs.findIndex(({ end }) => safeOffset <= end);
+  if (index < 0) return runs[runs.length - 1]?.run;
+  const atEnd = safeOffset === runs[index]!.end;
+  return atEnd && !preferPreviousAtBoundary
+    ? (runs[index + 1] ?? runs[index]!).run
+    : runs[index]!.run;
+}
+
 function firstTextStyleAtOffset(
   paragraph: ParagraphNode,
   offset: number,
   preferPreviousAtBoundary: boolean
 ): TextRunNode["style"] | undefined {
-  const textChildren = paragraph.children.filter(
-    (child): child is TextRunNode => child.type === "text"
+  return cloneTextStyle(
+    typedRunAtOffset(paragraph, offset, preferPreviousAtBoundary)?.style
   );
-  if (textChildren.length === 0) {
-    return undefined;
-  }
-
-  const safeOffset = Math.max(0, offset);
-  let cursor = 0;
-
-  for (let index = 0; index < textChildren.length; index += 1) {
-    const run = textChildren[index];
-    const runLength = run.text.length;
-    const runStart = cursor;
-    const runEnd = runStart + runLength;
-    cursor = runEnd;
-
-    if (safeOffset < runEnd) {
-      return cloneTextStyle(run.style);
-    }
-
-    if (safeOffset === runEnd) {
-      if (preferPreviousAtBoundary || index === textChildren.length - 1) {
-        return cloneTextStyle(run.style);
-      }
-
-      return cloneTextStyle(textChildren[index + 1]?.style);
-    }
-  }
-
-  return cloneTextStyle(textChildren[textChildren.length - 1]?.style);
 }
 
 function linkAtOffset(
@@ -27747,37 +27825,7 @@ function linkAtOffset(
   offset: number,
   preferPreviousAtBoundary: boolean
 ): string | undefined {
-  const textChildren = paragraph.children.filter(
-    (child): child is TextRunNode => child.type === "text"
-  );
-  if (textChildren.length === 0) {
-    return undefined;
-  }
-
-  const safeOffset = Math.max(0, offset);
-  let cursor = 0;
-
-  for (let index = 0; index < textChildren.length; index += 1) {
-    const run = textChildren[index];
-    const runLength = run.text.length;
-    const runStart = cursor;
-    const runEnd = runStart + runLength;
-    cursor = runEnd;
-
-    if (safeOffset < runEnd) {
-      return run.link;
-    }
-
-    if (safeOffset === runEnd) {
-      if (preferPreviousAtBoundary || index === textChildren.length - 1) {
-        return run.link;
-      }
-
-      return textChildren[index + 1]?.link;
-    }
-  }
-
-  return textChildren[textChildren.length - 1]?.link;
+  return typedRunAtOffset(paragraph, offset, preferPreviousAtBoundary)?.link;
 }
 
 function uniformLinkInRange(
@@ -27795,13 +27843,12 @@ function uniformLinkInRange(
   let candidateLink: string | undefined;
 
   for (const child of paragraph.children) {
+    const runStart = cursor;
+    const runEnd = runStart + paragraphChildText(child).length;
+    cursor = runEnd;
     if (child.type !== "text") {
       continue;
     }
-
-    const runStart = cursor;
-    const runEnd = runStart + child.text.length;
-    cursor = runEnd;
 
     if (runEnd <= safeStart || runStart >= safeEnd) {
       continue;
@@ -27830,66 +27877,34 @@ function linkRangeAtOffset(
       link: string;
     }
   | undefined {
-  const textChildren = paragraph.children.filter(
-    (child): child is TextRunNode => child.type === "text"
-  );
-  if (textChildren.length === 0) {
+  const runs = typedRunsWithOffsets(paragraph);
+  if (runs.length === 0) {
     return undefined;
   }
 
   const safeOffset = Math.max(0, offset);
-  let cursor = 0;
-  let runIndex = -1;
-
-  for (let index = 0; index < textChildren.length; index += 1) {
-    const run = textChildren[index];
-    const runStart = cursor;
-    const runEnd = runStart + run.text.length;
-    cursor = runEnd;
-
-    if (
-      safeOffset < runEnd ||
-      safeOffset === runEnd ||
-      index === textChildren.length - 1
-    ) {
-      runIndex = index;
-      break;
-    }
-  }
-
-  if (runIndex < 0) {
-    return undefined;
-  }
-
-  const currentRun = textChildren[runIndex];
-  const currentLink = currentRun.link;
+  const found = runs.findIndex(({ end }) => safeOffset <= end);
+  const runIndex = found < 0 ? runs.length - 1 : found;
+  const currentLink = runs[runIndex]!.run.link;
   if (!currentLink) {
     return undefined;
   }
 
-  const runStarts: number[] = [];
-  cursor = 0;
-  for (const run of textChildren) {
-    runStarts.push(cursor);
-    cursor += run.text.length;
-  }
-
   let startIndex = runIndex;
-  while (startIndex > 0 && textChildren[startIndex - 1]?.link === currentLink) {
+  while (startIndex > 0 && runs[startIndex - 1]?.run.link === currentLink) {
     startIndex -= 1;
   }
 
   let endIndex = runIndex;
   while (
-    endIndex + 1 < textChildren.length &&
-    textChildren[endIndex + 1]?.link === currentLink
+    endIndex + 1 < runs.length &&
+    runs[endIndex + 1]?.run.link === currentLink
   ) {
     endIndex += 1;
   }
 
-  const start = runStarts[startIndex] ?? 0;
-  const end =
-    (runStarts[endIndex] ?? 0) + (textChildren[endIndex]?.text.length ?? 0);
+  const { start } = runs[startIndex]!;
+  const { end } = runs[endIndex]!;
   if (end <= start) {
     return undefined;
   }
@@ -27921,6 +27936,7 @@ function mutateParagraphTextStyleInRange(
 
   for (const child of paragraph.children) {
     if (child.type !== "text") {
+      cursor += paragraphChildText(child).length;
       if (child.type === "form-field") {
         nextChildren.push(cloneFormFieldRun(child));
       } else {
@@ -28010,6 +28026,7 @@ function mutateParagraphLinkInRange(
 
   for (const child of paragraph.children) {
     if (child.type !== "text") {
+      cursor += paragraphChildText(child).length;
       if (child.type === "form-field") {
         nextChildren.push(cloneFormFieldRun(child));
       } else {
@@ -32861,6 +32878,10 @@ export function useDocxEditor(
               return current;
             }
 
+            collapsedOffset = textEditAsKept(startParagraph, {
+              text: nextText,
+              caret: collapsedOffset,
+            }).caret;
             next = updateParagraphTextAtLocation(
               next,
               normalizedRange.start.location,
@@ -36198,7 +36219,7 @@ export function useDocxEditor(
                 current.model,
                 nextModel,
                 held,
-                editableParagraphText
+                paragraphText
               );
             viewerKeepsCaret = carried?.keepsCaret ?? false;
             // Focus in a chat box, or anywhere else outside the document,
@@ -36224,7 +36245,7 @@ export function useDocxEditor(
                   ),
                   activeTextRange: lastRange,
                 },
-                editableParagraphText
+                paragraphText
               ).activeTextRange;
             }
             return {
@@ -36291,7 +36312,7 @@ export function useDocxEditor(
       if (!location || !paragraph) {
         return undefined;
       }
-      const length = editableParagraphText(paragraph).length;
+      const length = paragraphText(paragraph).length;
       const start = clampNumber(Math.round(target.start ?? 0), 0, length);
       const end = clampNumber(Math.round(target.end ?? length), start, length);
       return {
@@ -46064,7 +46085,7 @@ export function DocxEditorViewer({
         while (node) {
           if (
             node instanceof Text &&
-            node.parentElement?.closest(NON_EDITABLE_TEXT_SELECTOR)
+            node.parentElement?.closest(`${NON_EDITABLE_TEXT_SELECTOR},${FORM_FIELD_TEXT_SELECTOR}`)
           ) {
             node = walker.nextNode();
             continue;
@@ -47365,7 +47386,8 @@ export function DocxEditorViewer({
         rootElement.contains(liveRange.endContainer)
     );
     const anchorIsElement = Boolean(
-      anchorNode && anchorNode.nodeType !== Node.TEXT_NODE
+      anchorNode && anchorNode.nodeType !== Node.TEXT_NODE &&
+        !caretFollowsNonEditableElement(anchorNode, selection.anchorOffset)
     );
     const selectionWasDestroyed = isDomSelectionDestroyed({
       hasLiveRange: Boolean(liveRange),
@@ -48370,17 +48392,20 @@ export function DocxEditorViewer({
       // Track the last valid DOM selection (collapsed caret or expanded range)
       // within a single focused editable paragraph host, so the selection
       // invariant can restore it after a re-render rewrites the host's
-      // innerHTML. Only capture genuine text-node anchors at both ends — an
-      // element anchor means the selection was already destroyed by a clobber,
-      // and capturing it would defeat the restore.
+      // innerHTML. Only capture genuine anchors: a text node at both ends, or a
+      // caret right after a note mark, picture or control. Any other element
+      // anchor means the selection was already destroyed by a clobber, and
+      // capturing it would defeat the restore.
       const selectionWithinSingleEditableHost = Boolean(
         activeElement instanceof HTMLElement &&
           activeElement.isContentEditable &&
           rootElement.contains(activeElement) &&
           activeElement.contains(selectionRange.startContainer) &&
           activeElement.contains(selectionRange.endContainer) &&
-          selectionRange.startContainer.nodeType === Node.TEXT_NODE &&
-          selectionRange.endContainer.nodeType === Node.TEXT_NODE
+          ((selectionRange.startContainer.nodeType === Node.TEXT_NODE &&
+            selectionRange.endContainer.nodeType === Node.TEXT_NODE) ||
+            (selectionRange.collapsed &&
+              caretFollowsNonEditableElement(selectionRange.startContainer, selectionRange.startOffset)))
       );
       if (
         selectionWithinSingleEditableHost &&
@@ -48967,6 +48992,33 @@ export function DocxEditorViewer({
     ]
   );
 
+  // The new value draws the paragraph again, and with it the control being
+  // typed in: the caret goes back into it, or the rest of the typing is lost.
+  // A date box cannot be resumed halfway, so it is left as it is.
+  const typedFormFieldRef = React.useRef<{
+    element: HTMLInputElement | HTMLSelectElement;
+    paragraphKey: string;
+    childIndex: number;
+  } | undefined>(undefined);
+  React.useLayoutEffect(() => {
+    const typed = typedFormFieldRef.current;
+    typedFormFieldRef.current = undefined;
+    if (!typed || typed.element.isConnected || typed.element.type === "date" ||
+        document.activeElement !== document.body) return;
+    const redrawn = Array.from(
+      viewerRootRef.current?.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        `[data-docx-form-field='true'][data-docx-form-field-child-index='${typed.childIndex}']`
+      ) ?? []
+    ).find((element) => {
+      const location = parseParagraphLocationFromElement(element.closest("[data-docx-paragraph-kind]"));
+      return location !== undefined && paragraphLocationKey(location) === typed.paragraphKey;
+    });
+    redrawn?.focus({ preventScroll: true });
+    if (redrawn instanceof HTMLInputElement && typed.element instanceof HTMLInputElement) {
+      redrawn.setSelectionRange(typed.element.selectionStart, typed.element.selectionEnd);
+    }
+  });
+
   React.useEffect(() => {
     const root = viewerRootRef.current;
     if (!root || isReadOnly) return;
@@ -48990,6 +49042,11 @@ export function DocxEditorViewer({
       // Keep field input out of the paragraph text reconciliation path.
       event.stopPropagation();
       if (field.value !== target.value) {
+        typedFormFieldRef.current = {
+          element: target,
+          paragraphKey: paragraphLocationKey(paragraphLocation),
+          childIndex,
+        };
         editor.setFormFieldValue({ ...paragraphLocation, childIndex }, target.value);
       }
     };
@@ -49534,6 +49591,27 @@ export function DocxEditorViewer({
         event.preventDefault();
         event.stopPropagation();
         return;
+      }
+
+      if (
+        !isReadOnly &&
+        (event.key === "Home" || event.key === "End") &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.defaultPrevented &&
+        event.target instanceof HTMLElement &&
+        event.target.isContentEditable
+      ) {
+        // What these keys do is up to the platform: on a Mac the browser
+        // scrolls and leaves the caret. Here they go to the ends of the line,
+        // as they do in a paragraph the editor draws itself.
+        event.preventDefault();
+        window.getSelection()?.modify(
+          event.shiftKey ? "extend" : "move",
+          event.key === "Home" ? "backward" : "forward",
+          "lineboundary"
+        );
       }
 
       const isSelectAll =
@@ -50729,7 +50807,7 @@ export function DocxEditorViewer({
         }
         const safeOffset = Math.max(
           0,
-          Math.min(Math.round(offset), element.textContent?.length ?? 0)
+          Math.min(Math.round(offset), editableTextFromElement(element).length)
         );
         setSelectionWithinElementByTextOffsets(element, safeOffset, safeOffset);
         const selection = window.getSelection();
@@ -50797,7 +50875,7 @@ export function DocxEditorViewer({
           0,
           Math.min(
             Math.round(offset),
-            paragraphElement.textContent?.length ?? 0
+            editableTextFromElement(paragraphElement).length
           )
         );
         setSelectionWithinElementByTextOffsets(
@@ -51426,10 +51504,10 @@ export function DocxEditorViewer({
       }
       const ranges: DocxPageLayout["ranges"] = [];
       const add = (p: ParagraphNode, expected: ParagraphNode | undefined, range?: { start: number; end: number }) => {
-        if (!p.blockId || expected?.blockId !== p.blockId || (expected !== p && editableParagraphText(expected) !== editableParagraphText(p))) {
+        if (!p.blockId || expected?.blockId !== p.blockId || (expected !== p && paragraphText(expected) !== paragraphText(p))) {
           throw new RangeError("The page layout has changed. Read the page again.");
         }
-        ranges.push({ block: p.blockId, start: range?.start ?? 0, end: range?.end ?? editableParagraphText(p).length });
+        ranges.push({ block: p.blockId, start: range?.start ?? 0, end: range?.end ?? paragraphText(p).length });
       };
       for (const segment of segments) {
         const node = editor.model.nodes[segment.nodeIndex];
@@ -51692,7 +51770,7 @@ export function DocxEditorViewer({
           previous,
           next,
           cursor,
-          typing ? sessionText : editableParagraphText
+          typing ? sessionText : paragraphText
         ),
         keepsCaret: typing,
       };
@@ -51777,7 +51855,7 @@ export function DocxEditorViewer({
       settlePendingInput: () => storeBridgeRef.current?.settlePendingInput(),
       carryCursor: (previous, next, cursor) =>
         storeBridgeRef.current?.carryCursor(previous, next, cursor) ?? {
-          cursor: remapDocxCursor(previous, next, cursor, editableParagraphText),
+          cursor: remapDocxCursor(previous, next, cursor, paragraphText),
           keepsCaret: false,
         },
       settleCaret: (range) => storeBridgeRef.current?.settleCaret(range),
@@ -52283,6 +52361,15 @@ export function DocxEditorViewer({
           : undefined;
       };
 
+      const targetRangeHoldsFormField = (): boolean => {
+        const target = event.getTargetRanges()[0];
+        if (!target) return false;
+        const range = document.createRange();
+        range.setStart(target.startContainer, target.startOffset);
+        range.setEnd(target.endContainer, target.endOffset);
+        return range.cloneContents().querySelector(FORM_FIELD_TEXT_SELECTOR) !== null;
+      };
+
       const resolveIntentOffsets = (
         host: HTMLElement,
         selection: { start: number; end: number }
@@ -52292,6 +52379,11 @@ export function DocxEditorViewer({
         // line break even though the live caret is on the following line.
         if (intent.kind === "insertText" && target && target.start === target.end &&
             selection.start === selection.end) return selection;
+        // To the browser a form control is one character, but its text is made
+        // of several, and one key takes one of them.
+        if (intent.kind === "deleteContent" && intent.unit === "character" && target &&
+            selection.start === selection.end && target.end - target.start > 1 &&
+            targetRangeHoldsFormField()) return selection;
         return target ?? selection;
       };
 
@@ -52445,12 +52537,18 @@ export function DocxEditorViewer({
             ? resolveIntentOffsets(paragraphHost, selectionOffsets)
             : selectionOffsets;
 
-        const applied = applyTextEditingIntent(
-          currentText,
-          rangeOffsets.start,
-          rangeOffsets.end,
-          intent
+        const applied = textEditAsKept(
+          node,
+          applyTextEditingIntent(
+            currentText,
+            rangeOffsets.start,
+            rangeOffsets.end,
+            intent
+          )
         );
+        if (applied?.text === currentText && intent.kind === "deleteContent") {
+          return;
+        }
         if (!applied) {
           if (
             intent.kind === "deleteContent" &&
@@ -52725,12 +52823,18 @@ export function DocxEditorViewer({
           ? resolveIntentOffsets(paragraphElement, selectionOffsets)
           : selectionOffsets;
 
-      const applied = applyTextEditingIntent(
-        currentText,
-        rangeOffsets.start,
-        rangeOffsets.end,
-        intent
+      const applied = textEditAsKept(
+        cellParagraphNodes[paragraphIndex]!,
+        applyTextEditingIntent(
+          currentText,
+          rangeOffsets.start,
+          rangeOffsets.end,
+          intent
+        )
       );
+      if (applied?.text === currentText && intent.kind === "deleteContent") {
+        return;
+      }
       if (!applied) {
         if (
           intent.kind === "deleteContent" &&
@@ -59587,6 +59691,10 @@ export function DocxEditorViewer({
                   field={child}
                   childIndex={childIndex}
                   sourceId={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
+                  attributes={{
+                    ...checkboxSpaceAttributes(paragraph, childIndex),
+                    "data-docx-form-field-text": value,
+                  }}
                   presentation={presentation}
                   style={runStyleToCss(child.style, documentContentTheme, value, paragraphBaseFontSizePx(paragraph) * 72 / 96, typography)}
                   fallback={scriptFontTextContent(value, child.style, runKey, paragraphBaseFontSizePx(paragraph) * 72 / 96, typography)}
@@ -59676,8 +59784,10 @@ export function DocxEditorViewer({
                 contentEditable={false}
                 data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
                 data-docx-form-field="true"
+                data-docx-form-field-text={formFieldText}
                 data-docx-form-field-child-index={childIndex}
                 data-docx-form-field-type="checkbox"
+                {...checkboxSpaceAttributes(paragraph, childIndex)}
                 role="checkbox"
                 aria-label={formFieldAccessibleName(child)}
                 aria-checked={Boolean(child.checked ?? child.widget?.checkbox?.defaultChecked)}
@@ -59760,6 +59870,7 @@ export function DocxEditorViewer({
                 contentEditable={false}
                 data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
                 data-docx-form-field="true"
+                data-docx-form-field-text={formFieldText}
                 data-docx-form-field-child-index={childIndex}
                 data-docx-form-field-type="dropdown"
                 value={selectedValue}
@@ -59821,6 +59932,7 @@ export function DocxEditorViewer({
                   contentEditable={false}
                   data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
                 data-docx-form-field="true"
+                data-docx-form-field-text={formFieldText}
                   data-docx-form-field-child-index={childIndex}
                   data-docx-form-field-type="date"
                   type={compactFieldLayout ? "text" : "date"}
@@ -59865,6 +59977,7 @@ export function DocxEditorViewer({
                   contentEditable={false}
                   data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
                 data-docx-form-field="true"
+                data-docx-form-field-text={formFieldText}
                   data-docx-form-field-child-index={childIndex}
                   data-docx-form-field-type="date"
                   type="text"
@@ -59911,6 +60024,7 @@ export function DocxEditorViewer({
                 contentEditable={false}
                 data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
                 data-docx-form-field="true"
+                data-docx-form-field-text={formFieldText}
                 data-docx-form-field-child-index={childIndex}
                 data-docx-form-field-type="text"
                 type="text"

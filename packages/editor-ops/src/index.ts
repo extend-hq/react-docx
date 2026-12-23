@@ -1,5 +1,5 @@
-import { editParagraphSourceText, formFieldDisplayValue } from "./source-text";
-import { decodeXmlText, directChildElements, escapeXmlText, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
+import { clearOf, editParagraphSourceText } from "./source-text";
+import { decodeXmlText, directChildElements, escapeXmlText, formFieldDisplayValue, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
 import type {
   DocModel,
   FormFieldRunNode,
@@ -788,8 +788,9 @@ function distributeTextAcrossRuns(
   const insertedRuns: TextRunNode[] = [];
   if (insertedText.length > 0) {
     const replaced = options?.inheritReplacedRun ? splitAfter.left[0] : undefined;
-    const previousRun = leftRuns[leftRuns.length - 1];
-    const nextRun = rightRuns[0];
+    // A note mark's raised style is the mark's own, not the text's beside it.
+    const previousRun = leftRuns.filter((run) => !run.noteReference).pop();
+    const nextRun = rightRuns.find((run) => !run.noteReference);
     const inferredLink =
       previousRun?.link && nextRun?.link && previousRun.link === nextRun.link
         ? previousRun.link
@@ -824,6 +825,130 @@ function distributeTextAcrossRuns(
   ];
 }
 
+/** The content of a paragraph between its runs of text: images and form controls. */
+type AnchorNode = Exclude<ParagraphNode["children"][number], TextRunNode>;
+
+/** Set on a content control while the text in it is only its prompt. */
+const SHOWS_PROMPT = /<w:showingPlcHdr\b(?![^>]*w:val=["'](?:0|false|off)["'])/;
+
+/** A paragraph's anchors and the text around them; there is one more text than anchors. */
+interface AnchoredText {
+  anchors: AnchorNode[];
+  /** The runs that stood before each anchor, and after the last one. */
+  runs: TextRunNode[][];
+  /** What the text there is to be. */
+  segments: string[];
+}
+
+/**
+ * Says which part of a paragraph's new text goes where around its images and
+ * form controls. Each of them keeps its place. A control's text is part of the
+ * paragraph's text, so a change can reach into it. If all of the change is in
+ * a control that takes typed text, that is its new value. Otherwise the
+ * control stays as it is, and what was typed goes beside it.
+ */
+function anchoredText(paragraph: ParagraphNode, text: string): AnchoredText {
+  const runs: TextRunNode[][] = [[]];
+  const anchors: AnchorNode[] = [];
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let original = "";
+  for (const child of paragraph.children) {
+    if (child.type === "text") {
+      runs[runs.length - 1]!.push(cloneTextRun(child));
+      original += child.text;
+      continue;
+    }
+    anchors.push(child);
+    runs.push([]);
+    starts.push(original.length);
+    original += child.type === "form-field" ? formFieldDisplayValue(child) : "";
+    ends.push(original.length);
+  }
+
+  const reached = (from: number, to: number): number[] =>
+    anchors.flatMap((_anchor, index) =>
+      starts[index]! < ends[index]! && starts[index]! < to && ends[index]! > from
+        ? [index]
+        : []
+    );
+  const prefix = commonPrefixLength(original, text);
+  const { start, end } = clearOf(
+    (from, to) => reached(from, to).length > 0,
+    original,
+    text,
+    { start: prefix, end: original.length - commonSuffixLength(original, text, prefix) }
+  );
+  const growth = text.length - original.length;
+  const typed = text.slice(start, end + growth);
+  const controls = reached(start, end);
+
+  /** The text that was there without a stretch of it, with something else in its place. */
+  const segmentsWithout = (from: number, to: number, put: Map<number, string>): string[] =>
+    runs.map((_runs, index) => {
+      const left = index === 0 ? 0 : ends[index - 1]!;
+      const right = index === anchors.length ? original.length : starts[index]!;
+      return (
+        original.slice(left, Math.max(left, Math.min(right, from))) +
+        (put.get(index) ?? "") +
+        original.slice(Math.min(right, Math.max(left, to)), right)
+      );
+    });
+
+  const only = controls.length === 1 ? controls[0]! : undefined;
+  const control = only === undefined ? undefined : anchors[only];
+  if (
+    control?.type === "form-field" &&
+    (control.fieldType === "text" || control.fieldType === "date") &&
+    starts[only!]! <= start &&
+    end <= ends[only!]!
+  ) {
+    // A prompt shown in an empty control gives way to what is typed, and there
+    // is nothing in it to delete.
+    const prompts = !control.value || SHOWS_PROMPT.test(control.sourceXml ?? "");
+    const value = prompts
+      ? typed
+      : original.slice(starts[only!]!, start) + typed + original.slice(end, ends[only!]!);
+    return {
+      anchors: anchors.map((anchor, index) =>
+        index === only && (typed || !prompts)
+          ? invalidateFormFieldSource({ ...cloneFormFieldRun(control), value })
+          : anchor
+      ),
+      runs,
+      segments: segmentsWithout(0, 0, new Map()),
+    };
+  }
+
+  if (controls.length > 0) {
+    // The new text may still name the controls, as when all of it is replaced.
+    const from = Math.min(start, starts[controls[0]!]!);
+    const to = Math.max(end, ends[controls[controls.length - 1]!]!);
+    const region = text.slice(from, to + growth);
+    const put = new Map<number, string>();
+    let cursor = 0;
+    const allNamed = controls.every((index) => {
+      const shown = original.slice(starts[index]!, ends[index]!);
+      const at = region.indexOf(shown, cursor);
+      put.set(index, region.slice(cursor, Math.max(cursor, at)));
+      cursor = at + shown.length;
+      return at >= 0;
+    });
+    if (allNamed) {
+      put.set(starts.filter((offset) => offset < to).length, region.slice(cursor));
+      return { anchors, runs, segments: segmentsWithout(from, to, put) };
+    }
+  }
+
+  // An image inside the replaced text ends up in front of what was typed, and
+  // so does a control, unless the change only took the text up to it.
+  const place = starts.filter(
+    (offset, index) =>
+      offset < end && !(offset >= start && ends[index]! > end && controls.includes(index))
+  ).length;
+  return { anchors, runs, segments: segmentsWithout(start, end, new Map([[place, typed]])) };
+}
+
 function distributeTextAcrossParagraphChildren(
   paragraph: ParagraphNode,
   text: string,
@@ -836,123 +961,10 @@ function distributeTextAcrossParagraphChildren(
     return distributeTextAcrossRuns(text, textRuns(paragraph), options);
   }
 
-  const textGroups: TextRunNode[][] = [];
-  const anchors: Array<
-    Exclude<ParagraphNode["children"][number], TextRunNode>
-  > = [];
-  let currentGroup: TextRunNode[] = [];
-
-  for (const child of paragraph.children) {
-    if (child.type === "text") {
-      currentGroup.push(cloneTextRun(child));
-      continue;
-    }
-
-    textGroups.push(currentGroup);
-    currentGroup = [];
-    anchors.push(child);
-  }
-  textGroups.push(currentGroup);
-
-  // Images take up no text; a form control takes up what it shows. As long as
-  // the change does not reach into a control, each anchor keeps its place.
-  const anchorTexts = anchors.map((anchor) =>
-    anchor.type === "form-field" ? formFieldDisplayValue(anchor) : ""
-  );
-  const originalText = paragraphEditableText(paragraph);
-  const replacedStart = commonPrefixLength(originalText, text);
-  const replacedEnd =
-    originalText.length - commonSuffixLength(originalText, text, replacedStart);
-  const delta = text.length - originalText.length;
-  let originalOffset = 0;
-  const anchorOffsets = anchors.map((_anchor, index) => {
-    originalOffset += textGroups[index]!.reduce(
-      (length, run) => length + run.text.length,
-      0
-    );
-    const offset = originalOffset;
-    originalOffset += anchorTexts[index]!.length;
-    return offset;
-  });
-  const anchorsStayWhole = anchorOffsets.every(
-    (offset, index) =>
-      anchorTexts[index] === "" ||
-      offset >= replacedEnd ||
-      offset + anchorTexts[index]!.length <= replacedStart
-  );
-  if (anchorsStayWhole) {
-    const segments: string[] = [];
-    let cursor = 0;
-    anchorOffsets.forEach((offset, index) => {
-      const nextOffset =
-        offset < replacedStart
-          ? offset
-          : offset >= replacedEnd
-            ? offset + delta
-            : replacedStart;
-      segments.push(text.slice(cursor, nextOffset));
-      cursor = nextOffset + anchorTexts[index]!.length;
-    });
-    segments.push(text.slice(cursor));
-
-    const nextChildren: ParagraphNode["children"] = [];
-    for (let index = 0; index < textGroups.length; index += 1) {
-      const templateRuns = textGroups[index];
-      const segmentText = segments[index] ?? "";
-
-      if (templateRuns.length > 0) {
-        nextChildren.push(
-          ...distributeTextAcrossRuns(segmentText, templateRuns, options)
-        );
-      } else if (segmentText.length > 0) {
-        nextChildren.push({
-          type: "text",
-          text: segmentText,
-          style: cloneTextStyle(options?.insertedStyle),
-        });
-      }
-
-      if (index < anchors.length) {
-        nextChildren.push(anchors[index]);
-      }
-    }
-
-    if (nextChildren.length > 0) {
-      return nextChildren;
-    }
-  }
-
-  const segments: string[] = [];
-  let cursor = 0;
-  for (let index = 0; index < anchors.length; index += 1) {
-    const anchor = anchors[index];
-    const anchorText =
-      anchor.type === "form-field" ? formFieldDisplayValue(anchor) : "";
-    if (!anchorText) {
-      return distributeTextAcrossRuns(text, textRuns(paragraph), options);
-    }
-
-    const anchorIndex = text.indexOf(anchorText, cursor);
-    if (anchorIndex < 0) {
-      segments.push(text.slice(cursor));
-      cursor = text.length;
-      break;
-    }
-
-    segments.push(text.slice(cursor, anchorIndex));
-    cursor = anchorIndex + anchorText.length;
-  }
-
-  segments.push(text.slice(cursor));
-  while (segments.length < textGroups.length) {
-    segments.push("");
-  }
-
+  const { anchors, runs, segments } = anchoredText(paragraph, text);
   const nextChildren: ParagraphNode["children"] = [];
-  for (let index = 0; index < textGroups.length; index += 1) {
-    const templateRuns = textGroups[index];
-    const segmentText = segments[index] ?? "";
-
+  runs.forEach((templateRuns, index) => {
+    const segmentText = segments[index]!;
     if (templateRuns.length > 0) {
       nextChildren.push(
         ...distributeTextAcrossRuns(segmentText, templateRuns, options)
@@ -966,21 +978,10 @@ function distributeTextAcrossParagraphChildren(
     }
 
     if (index < anchors.length) {
-      nextChildren.push(anchors[index]);
+      nextChildren.push(anchors[index]!);
     }
-  }
-
-  if (nextChildren.length > 0) {
-    return nextChildren;
-  }
-
-  return [
-    {
-      type: "text",
-      text: "",
-      style: cloneTextStyle(options?.insertedStyle),
-    },
-  ];
+  });
+  return nextChildren;
 }
 
 export function splitParagraphChildrenAtTextOffsets(
@@ -1039,136 +1040,7 @@ export function splitParagraphChildrenAtTextOffsets(
     };
   }
 
-  const textGroups: TextRunNode[][] = [];
-  const anchors: Array<
-    Exclude<ParagraphNode["children"][number], TextRunNode>
-  > = [];
-  let currentGroup: TextRunNode[] = [];
-
-  for (const child of paragraph.children) {
-    if (child.type === "text") {
-      currentGroup.push(cloneTextRun(child));
-      continue;
-    }
-
-    textGroups.push(currentGroup);
-    currentGroup = [];
-    anchors.push(
-      child.type === "form-field"
-        ? cloneFormFieldRun(child)
-        : cloneImageRun(child)
-    );
-  }
-  textGroups.push(currentGroup);
-
-  let segments: string[] | undefined;
-  let anchorOffsets: number[] | undefined;
-
-  const allAnchorsAreImages =
-    anchors.length > 0 && anchors.every((anchor) => anchor.type === "image");
-  if (allAnchorsAreImages) {
-    const originalSegmentTexts = textGroups.map((group) =>
-      group.map((run) => run.text).join("")
-    );
-    const originalText = originalSegmentTexts.join("");
-    const originalAnchorOffsets: number[] = [];
-    let originalOffsetCursor = 0;
-    for (let index = 0; index < anchors.length; index += 1) {
-      originalOffsetCursor += originalSegmentTexts[index]?.length ?? 0;
-      originalAnchorOffsets.push(originalOffsetCursor);
-    }
-
-    const prefixLength = commonPrefixLength(originalText, normalizedText);
-    const suffixLength = commonSuffixLength(
-      originalText,
-      normalizedText,
-      prefixLength
-    );
-    const replacedOriginalStart = prefixLength;
-    const replacedOriginalEnd = Math.max(
-      replacedOriginalStart,
-      originalText.length - suffixLength
-    );
-    const replacedNextEnd = Math.max(
-      replacedOriginalStart,
-      normalizedText.length - suffixLength
-    );
-    const delta = replacedNextEnd - replacedOriginalEnd;
-    const remappedAnchorOffsets = originalAnchorOffsets.map((anchorOffset) => {
-      if (anchorOffset < replacedOriginalStart) {
-        return anchorOffset;
-      }
-      if (anchorOffset >= replacedOriginalEnd) {
-        return anchorOffset + delta;
-      }
-      return replacedOriginalStart;
-    });
-
-    const nextSegments: string[] = [];
-    let cursor = 0;
-    remappedAnchorOffsets.forEach((anchorOffset) => {
-      const safeAnchorOffset = Math.max(
-        cursor,
-        Math.min(anchorOffset, normalizedText.length)
-      );
-      nextSegments.push(normalizedText.slice(cursor, safeAnchorOffset));
-      cursor = safeAnchorOffset;
-    });
-    nextSegments.push(normalizedText.slice(cursor));
-    segments = nextSegments;
-    anchorOffsets = remappedAnchorOffsets;
-  } else {
-    const nextSegments: string[] = [];
-    const nextAnchorOffsets: number[] = [];
-    let cursor = 0;
-
-    for (let index = 0; index < anchors.length; index += 1) {
-      const anchor = anchors[index];
-      const anchorText =
-        anchor.type === "form-field" ? formFieldDisplayValue(anchor) : "";
-      if (!anchorText) {
-        segments = undefined;
-        anchorOffsets = undefined;
-        break;
-      }
-
-      const anchorIndex = normalizedText.indexOf(anchorText, cursor);
-      if (anchorIndex < 0) {
-        nextSegments.push(normalizedText.slice(cursor));
-        cursor = normalizedText.length;
-        break;
-      }
-
-      nextSegments.push(normalizedText.slice(cursor, anchorIndex));
-      cursor = anchorIndex + anchorText.length;
-      nextAnchorOffsets.push(anchorIndex);
-    }
-
-    if (nextSegments.length > 0 || anchors.length === 0) {
-      nextSegments.push(normalizedText.slice(cursor));
-      while (nextSegments.length < textGroups.length) {
-        nextSegments.push("");
-      }
-      segments = nextSegments;
-      anchorOffsets = nextAnchorOffsets;
-    }
-  }
-
-  if (!segments || !anchorOffsets) {
-    return {
-      beforeChildren: distributeTextAcrossRuns(
-        normalizedText.slice(0, safeStart),
-        textRuns(paragraph),
-        { insertedStyle: options?.beforeInsertedStyle }
-      ),
-      afterChildren: distributeTextAcrossRuns(
-        normalizedText.slice(safeEnd),
-        textRuns(paragraph),
-        { insertedStyle: options?.afterInsertedStyle }
-      ),
-    };
-  }
-
+  const { anchors, runs: textGroups, segments } = anchoredText(paragraph, normalizedText);
   const beforeChildren: ParagraphNode["children"] = [];
   const afterChildren: ParagraphNode["children"] = [];
   let cursor = 0;
@@ -1228,14 +1100,13 @@ export function splitParagraphChildrenAtTextOffsets(
 
     if (index < anchors.length) {
       const anchor = cloneParagraphChildRun(anchors[index]);
-      const anchorOffset = anchorOffsets[index] ?? segmentEnd;
-      if (anchorOffset <= safeStart) {
-        beforeChildren.push(anchor);
-      } else if (anchorOffset >= safeEnd) {
-        afterChildren.push(anchor);
-      } else {
-        beforeChildren.push(anchor);
-      }
+      const anchorLength =
+        anchor.type === "form-field" ? formFieldDisplayValue(anchor).length : 0;
+      cursor += anchorLength;
+      // A control is text the caret stands on one side of; an image is not.
+      const standsAfter =
+        segmentEnd >= safeEnd && (anchorLength > 0 || segmentEnd > safeStart);
+      (standsAfter ? afterChildren : beforeChildren).push(anchor);
     }
   }
 

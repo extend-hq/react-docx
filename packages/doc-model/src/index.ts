@@ -34,7 +34,7 @@ export {
   ensureDocModelBlockIds
 } from "./block-id";
 export { cloneDocModel, cloneFormFieldSourcePreview, cloneParagraphMarkFormatting, cloneParagraphNode, cloneTableNode } from "./clone";
-export { invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
+export { formFieldDisplayValue, invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
 export { deepFreezeDocModel } from "./freeze";
 export { normalizeDocModel, notesInReferenceOrder } from "./normalize";
 export { imageDataSource, isOpenDocumentBlockId, isOpenDocumentModel } from "./opendocument";
