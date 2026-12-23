@@ -1,6 +1,6 @@
-import { inlineDrawingEffectExtent, inlineDrawingEffectMargins } from "./inline-drawing-layout";
+import { inlineDrawingEffectExtent, inlineDrawingEffectMargins, rotatedInlineImage } from "./inline-drawing-layout";
 import { textEffectCss, textEffectSvgAttributes } from "./text-effects";
-import { assignProposalColors, groupTrackedChanges, reviewRevisionColor } from "./review-presentation";
+import { assignPreviewColors, groupTrackedChanges, reviewRevisionColor } from "./review-presentation";
 import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed, reviewParagraphRemoved } from "./review-model";
 import { safeHyperlink } from "./safe-hyperlink";
 import {
@@ -55,6 +55,9 @@ import {
   shiftOffsetThroughTextChange,
   type DocxCursor,
   type DocxDocumentStore,
+  type DocxPageLayout,
+  type DocxPageResolver,
+  createDocxProjectionHost,
   type DocxStoreChangeOrigin,
   type DocxStoreCommitOptions,
   type DocxStoreRange,
@@ -141,7 +144,6 @@ import {
   resolveFixedTableGridWidths,
   resolveTableRowHeight,
 } from "@extend-ai/react-docx-layout-engine";
-import { createDocxAgentRevisions } from "@extend-ai/react-docx-agent";
 import { serializeDocx } from "@extend-ai/react-docx-serializer";
 import {
   createSectionPageNumberTracker,
@@ -1630,6 +1632,34 @@ function resolveDomPositionFromTextOffset(element: HTMLElement, offset: number):
     }
   }
   return { node: element, offset: element.childNodes.length };
+}
+
+// Browser shaping can round glyph advances differently at fractional zoom.
+// Keep navigation in layout coordinates and align only the painted caret.
+function positionWrappedCaret(
+  caret: HTMLSpanElement,
+  fallback: PretextSelectionRect,
+  zoom: number
+): void {
+  const host = caret.parentElement;
+  const run = host?.querySelector<HTMLElement>("[data-docx-caret-offset]");
+  let { left, top, height } = fallback;
+  if (host && run) {
+    const position = resolveDomPositionFromTextOffset(run, Number(run.dataset.docxCaretOffset));
+    const range = run.ownerDocument.createRange();
+    range.setStart(position.node, position.offset);
+    range.collapse(true);
+    const bounds = range.getBoundingClientRect();
+    if (bounds.height > 0) {
+      const origin = host.getBoundingClientRect();
+      left = (bounds.left - origin.left) / zoom;
+      top = (bounds.top - origin.top) / zoom;
+      height = bounds.height / zoom;
+    }
+  }
+  caret.style.left = `${left}px`;
+  caret.style.top = `${top}px`;
+  caret.style.height = `${height}px`;
 }
 
 function setSelectionWithinElementByTextOffsets(
@@ -4546,7 +4576,7 @@ function viewerZoomControllerKey(
  * store has no DOM; the viewer registers this while it is mounted.
  */
 interface ViewerStoreBridge {
-  getPage: import("@extend-ai/react-docx-agent").DocxPageResolver;
+  getPage: DocxPageResolver;
   root(): HTMLElement | null;
   /** Whether the caret is in the document, as opposed to elsewhere on the page. */
   hasFocus(): boolean;
@@ -8442,7 +8472,7 @@ export function buildParagraphPretextLayoutSource(
         startOffset,
         endOffset: combinedText.length,
         style: lastTextStyle,
-        image: child,
+        image: rotatedInlineImage(child),
       });
       continue;
     }
@@ -14558,7 +14588,8 @@ function paragraphAfterSpacingPx(paragraph: ParagraphNode): number {
 }
 
 function paragraphWidowControlEnabled(paragraph: ParagraphNode): boolean {
-  return paragraph.style?.widowControl !== false;
+  // Keeping two lines together would push the second of two tall pictures off the page.
+  return paragraph.style?.widowControl !== false && paragraphHasVisibleText(paragraph);
 }
 
 function paragraphIsOnlyExplicitPageBreak(paragraph: ParagraphNode): boolean {
@@ -21465,7 +21496,7 @@ function resolveParagraphTrackedMarkup(paragraph: ParagraphNode): ParagraphTrack
   return { inlineChangeByVisibleChildIndex, deletedSegmentsByVisibleChildIndex, changes };
 }
 
-function proposalCaretOffset(
+function previewCaretOffset(
   preview: ParagraphNode,
   live: ParagraphNode,
   offset: number,
@@ -30608,15 +30639,15 @@ export function useDocxEditor(
   >(options.document?.package);
   const revisionPackage = React.useRef(basePackage);
   revisionPackage.current = basePackage;
-  const [agentRevisions] = React.useState(() => createDocxAgentRevisions(() => revisionPackage.current));
+  const [projection] = React.useState(createDocxProjectionHost);
   const [documentLoadNonce, setDocumentLoadNonce] = React.useState<number>(0);
   const [historyRevision, setHistoryRevision] = React.useState(0);
   const documentLoadNonceRef = React.useRef(0);
   const advanceDocumentLoadNonce = React.useCallback((): void => {
-    agentRevisions.clear();
+    projection.clear();
     documentLoadNonceRef.current += 1;
     setDocumentLoadNonce(documentLoadNonceRef.current);
-  }, [agentRevisions]);
+  }, [projection]);
   const [fileName, setFileName] = React.useState<string>(
     options.initialFileName ?? options.document?.fileName ?? "(new document)"
   );
@@ -31822,7 +31853,7 @@ export function useDocxEditor(
       transformedModel = pendingExportModelTransformerRef.current
         ? pendingExportModelTransformerRef.current(sourceModel, documentLoadNonceRef.current)
         : sourceModel;
-      projected = agentRevisions.project(transformedModel);
+      projected = projection.project(transformedModel);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Could not apply pending changes for export.");
       throw error;
@@ -31833,7 +31864,7 @@ export function useDocxEditor(
 
     const exportModel = await prepareImagePaintBoundsForExport(projected, basePackage);
     return serializeDocx(exportModel, basePackage);
-  }, [agentRevisions, basePackage, dispatchEditorTransaction]);
+  }, [projection, basePackage, dispatchEditorTransaction]);
 
   const exportDocx = React.useCallback(async (): Promise<void> => {
     if (isOpenDocumentModel(canonicalEditorStateRef.current.model)) {
@@ -36174,7 +36205,7 @@ export function useDocxEditor(
     };
 
     return {
-      agentRevisions,
+      projection,
       getPackage: () => revisionPackage.current,
       getModel: () => canonicalEditorStateRef.current.model,
       getRevision: () => storeRevisionRef.current,
@@ -39813,7 +39844,7 @@ export function DocxEditorViewer({
 }: DocxEditorViewerProps): React.JSX.Element {
   const typography = editor.model.metadata?.compatibility;
   const liveEditor = editor;
-  const revisions = documentStoreByController.get(viewerZoomControllerKey(liveEditor))?.agentRevisions;
+  const revisions = documentStoreByController.get(viewerZoomControllerKey(liveEditor))?.projection;
   const revisionVersion = React.useSyncExternalStore(
     revisions?.subscribe ?? noReviewSubscription,
     revisions?.version ?? noReviewVersion,
@@ -39832,7 +39863,7 @@ export function DocxEditorViewer({
   }, [revisions, revisionVersion, liveEditor.model, hidePreview]);
   const previewChanges = React.useMemo(() => {
     if (preview.model === liveEditor.model) return undefined;
-    assignProposalColors(documentReview(preview.model).revisions, documentReview(liveEditor.model).revisions);
+    assignPreviewColors(documentReview(preview.model).revisions, documentReview(liveEditor.model).revisions);
     return collectTrackedChangesFromModel(preview.model, liveEditor.documentLoadNonce);
   }, [preview.model, liveEditor.model, liveEditor.documentLoadNonce]);
   const previewComments = React.useMemo(() =>
@@ -48665,7 +48696,7 @@ export function DocxEditorViewer({
         if (!clicked || !shown || !location) return;
         const live = docxBlockAtLocation(liveEditor.model, location);
         if (!live) return;
-        const offset = proposalCaretOffset(shown.paragraph, live.paragraph, clicked.offset, revisionDisplay);
+        const offset = previewCaretOffset(shown.paragraph, live.paragraph, clicked.offset, revisionDisplay);
         event.preventDefault();
         pendingCaretFocusRef.current = { boundary: { location, offset }, owner: document.activeElement };
         flushSync(() => setEditingLiveDocument(true));
@@ -51253,7 +51284,7 @@ export function DocxEditorViewer({
       if (liveEditor.model !== getDocxEditorStore(liveEditor).getModel()) {
         throw new RangeError("Pagination is updating. Read the page again.");
       }
-      const ranges: import("@extend-ai/react-docx-agent").DocxPageLayout["ranges"] = [];
+      const ranges: DocxPageLayout["ranges"] = [];
       const add = (p: ParagraphNode, expected: ParagraphNode | undefined, range?: { start: number; end: number }) => {
         if (!p.blockId || expected?.blockId !== p.blockId || (expected !== p && editableParagraphText(expected) !== editableParagraphText(p))) {
           throw new RangeError("The page layout has changed. Read the page again.");
@@ -55695,9 +55726,17 @@ export function DocxEditorViewer({
           }
 
           if (activeSession) {
+            const offset = activeSession.selectionEnd;
+            const ownsCaret = caretRect &&
+              inputAnchorRect?.fragment.startOffset === fragment.startOffset &&
+              inputAnchorRect.fragment.endOffset === fragment.endOffset &&
+              offset >= overlapStart && offset <= overlapEnd;
             return (
               <span
                 key={`${keyPrefix}-active-${lineIndex}-${run.key}-${overlapStart}`}
+                data-docx-caret-offset={ownsCaret
+                  ? sanitizeRenderedPretextFragmentText(slice.slice(0, offset - overlapStart)).length
+                  : undefined}
                 data-docx-text-start={pretextBlockTextOffset(source, overlapStart)}
                 data-docx-text-end={pretextBlockTextOffset(source, overlapEnd)}
                 style={textStyle}
@@ -56145,15 +56184,15 @@ export function DocxEditorViewer({
           )}
           {activeSession && caretRect ? (
             <span
+              ref={(element) => {
+                if (element) positionWrappedCaret(element, caretRect, fragmentPaintZoomScale);
+              }}
               data-docx-wrapped-caret="true"
               contentEditable={false}
               {...{ [DOCX_THUMBNAIL_EXCLUDE_ATTRIBUTE]: "true" }}
               style={{
                 position: "absolute",
-                left: caretRect.left,
-                top: caretRect.top,
                 width: Math.max(1, caretRect.width),
-                height: caretRect.height,
                 backgroundColor: "#2563eb",
                 pointerEvents: "none",
                 zIndex: 4,

@@ -15,11 +15,11 @@ import type {
  * always act on the document as it is at the moment of the call.
  *
  * The controller `useDocxEditor` returns is rebuilt on every render and its
- * commands act on the selection, which is right for a toolbar and wrong for an
- * agent or a script. This is what those use instead.
+ * commands act on the selection. Scripts can edit the model directly.
  */
 export interface DocxDocumentStore {
-  readonly agentRevisions: import("@extend-ai/react-docx-agent").DocxAgentRevisions;
+  readonly projection: DocxProjectionHost;
+  getPackage(): import("@extend-ai/react-docx-ooxml-core").OoxmlPackage | undefined;
   /** The current document. Models are values: an edit makes a new one. */
   getModel(): DocModel;
   /** Increases by one with every change to the document, whoever made it. */
@@ -51,16 +51,15 @@ export interface DocxDocumentStore {
   view: DocxStoreView;
 }
 
-export type DocxStoreChangeOrigin = "agent" | "user" | "undo" | "redo" | "load";
+export type DocxStoreChangeOrigin = "external" | "user" | "undo" | "redo" | "load";
 
 export interface DocxStoreCommitOptions {
   /** Who the change is made for. Default "user". */
-  origin?: "agent" | "user";
+  origin?: "external" | "user";
   /** Shown in the editor's status line. */
   label?: string;
   /**
-   * Consecutive commits with the same key share one undo step. An agent
-   * passes its turn id, so that undo takes back the whole turn.
+   * Consecutive commits with the same key share one undo step.
    */
   group?: string;
 }
@@ -92,9 +91,60 @@ export interface DocxStoreViewContext {
   visibleBlocks: string[];
 }
 
+export interface DocxPageLayout {
+  totalPages: number;
+  ranges: Array<{ block: string; start: number; end: number }>;
+}
+
+export type DocxPageResolver = (page: number, model: DocModel) => DocxPageLayout;
+
+export interface DocxModelProjection {
+  subscribe(listener: () => void): () => void;
+  clear(): void;
+  project(model: DocModel): DocModel;
+  preview?(model: DocModel): DocModel;
+}
+
+export interface DocxProjectionHost extends DocxModelProjection {
+  version(): number;
+  attach(projection: DocxModelProjection): () => void;
+}
+
+export function createDocxProjectionHost(): DocxProjectionHost {
+  let current: DocxModelProjection | undefined;
+  let version = 0;
+  const listeners = new Set<() => void>();
+  function notify() {
+    version++;
+    for (const listener of listeners) listener();
+  }
+  return {
+    version: () => version,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    attach(projection) {
+      if (current) throw new Error("A document projection is already attached.");
+      const unsubscribe = projection.subscribe(notify);
+      current = projection;
+      notify();
+      return () => {
+        if (current !== projection) return;
+        unsubscribe();
+        current = undefined;
+        notify();
+      };
+    },
+    clear: () => current?.clear(),
+    project: model => current?.project(model) ?? model,
+    preview: model => current?.preview?.(model) ?? current?.project(model) ?? model,
+  };
+}
+
 /** What needs a mounted viewer. Each returns false when it could not act. */
 export interface DocxStoreView {
-  getPage?: import("@extend-ai/react-docx-agent").DocxPageResolver;
+  getPage?: DocxPageResolver;
   /** Scrolls the target into view. */
   reveal(target: DocxStoreRange): boolean;
   /** Selects the target, as the user would by dragging over it. */

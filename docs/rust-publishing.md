@@ -1,17 +1,16 @@
-# Updating the Rust runtime
+# Updating the parser runtime
 
-The Rust parser (`duke-pages`), its WASM bindings (`duke-pages-wasm`), and its chart renderer (`duke-office-charts`) are maintained and published from [duke-office](https://github.com/extend-hq/duke-office). React DOCX builds its locked Cargo dependencies into the browser module it ships. Browser applications can continue installing the viewer from npm.
+The Rust parser and its WASM bindings are maintained in Office Kit and published to npm as [`@extend-ai/pages`](https://www.npmjs.com/package/@extend-ai/pages). React DOCX copies that package's WASM into the browser module it ships, so building the viewer needs no Rust toolchain and applications install only the viewer.
 
-The Cargo manifest pins the published `duke-pages-wasm` crate to `=0.6.5`, with ODF 0.4.0, Office Art 0.3.0 and Office Charts 0.4.0 for OpenDocument chart data and artwork. A rebuild needs no local Rust checkout. Keep the dependency pinned to an exact registry version when adopting future releases.
-
-After changing the dependency, refresh the lockfile, rebuild the bindings and run the viewer checks:
+`packages/wasm/package.json` pins an exact version. To adopt a new one, change the pin and run:
 
 ```sh
-cargo update -p duke-pages-wasm
-pnpm --filter @extend-ai/react-docx-wasm exec node scripts/build-wasm.mjs --cargo
+pnpm install
 pnpm run build
 pnpm run typecheck
 pnpm run test:unit
 ```
 
-Commit the lockfiles, generated JavaScript and TypeScript declarations, rebuilt WASM binary, build provenance, and generated runtime notices together. The Cargo rebuild uses `--locked`, records DOCX, OpenDocument, Office Art and Office Charts versions plus the Git revision when applicable, and regenerates the dependency and bundled-data notices. The previous `--registry` flag remains an alias for `--cargo`. Ordinary builds validate the committed WASM and notices without recompiling Rust. The published viewer includes that provenance as `dist/rust-runtime-build-info.json`. Benchmark tooling, measured results, and chart comparisons are maintained in [duke-office](https://github.com/extend-hq/duke-office#packages-benchmarks-and-chart-accuracy).
+Commit the lockfile with the regenerated bindings, WASM binary, build information and notices. The published viewer includes the package version and WASM hash as `dist/rust-runtime-build-info.json`.
+
+To try an unpublished parser, build the `pages` package in an Office Kit checkout and point the pin at it with a `file:` path. Do not commit that path.

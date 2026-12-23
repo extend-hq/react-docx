@@ -7,8 +7,7 @@ import {
   type ParagraphNode,
   type TableNode,
 } from "@extend-ai/react-docx-doc-model";
-import { createDocxAgent, openDocxAgentDocument } from "@extend-ai/react-docx/agent";
-import { createMinimalDocxPackage, packageToArrayBuffer, parseDocx } from "@extend-ai/react-docx-ooxml-core";
+import { createMinimalDocxPackage } from "@extend-ai/react-docx-ooxml-core";
 import { serializeDocModel } from "@extend-ai/react-docx-serializer";
 import { prepareImagePaintBoundsForExport } from "../../packages/react-viewer/src/image-paint-export";
 
@@ -68,18 +67,6 @@ describe("image paint export preparation", () => {
     const prepared = await prepareImagePaintBoundsForExport(source, pkg);
     const exported = await serializeDocModel(prepared, pkg);
     expect(exported.parts.get("word/document.xml")?.content).toContain(drawing);
-
-    const doc = await openDocxAgentDocument(await packageToArrayBuffer(pkg));
-    const agent = createDocxAgent(doc, { edits: "propose", trackChanges: { author: "Reviewer" } });
-    const result = await agent.callTool("docx_edit", { ops: [{
-      op: "replaceText", block: doc.getModel().nodes[1]!.blockId, find: "Draft", replace: "Final",
-    }] });
-    expect(result.isError, result.content[0]?.text).not.toBe(true);
-    const reviewed = (await parseDocx(await doc.getDocxBytes())).parts.get("word/document.xml")!.content;
-    expect(reviewed).toContain(drawing);
-    expect(reviewed).toContain(">Draft</w:delText>");
-    expect(reviewed).toContain(">Final</w:t>");
-    expect(line.paintBounds).toBeDefined();
 
     delete line.sourceXml;
     const rasterize = vi.fn();

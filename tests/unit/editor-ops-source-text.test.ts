@@ -25,7 +25,7 @@ import {
   savedBody,
   tabbed,
   type DocxParts,
-} from "./agent-fixtures";
+} from "./document-fixtures";
 
 // Typing in a paragraph used to write it out afresh whenever the paragraph
 // held something the editor could not patch around, and whatever the document

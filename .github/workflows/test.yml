@@ -46,8 +46,8 @@ jobs:
       - name: Test Word oracle contract
         run: pnpm run test:word-oracle
 
-  rust-and-build:
-    name: Rust and package build
+  build:
+    name: Package build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -65,21 +65,13 @@ jobs:
           version: 9.15.0
           cache: true
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --version 0.13.1 --locked
 
       - name: Build packages
         run: pnpm run build
 
-      - name: Test rebuilt parser
+      - name: Test built parser
         run: pnpm exec vitest run tests/unit/wasm-parity-legacy.test.ts tests/unit/legacy-doc-import.test.ts
 
   browser-smoke:

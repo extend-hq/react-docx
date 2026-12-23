@@ -1,6 +1,6 @@
 {
   "name": "@extend-ai/react-docx",
-  "version": "0.15.5",
+  "version": "0.16.0",
   "description": "JavaScript and React viewers for DOCX documents",
   "license": "MIT",
   "type": "module",
@@ -28,11 +28,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
-    },
-    "./agent": {
-      "types": "./dist/agent.d.ts",
-      "import": "./dist/agent.js",
-      "require": "./dist/agent.cjs"
     },
     "./vanilla": {
       "types": "./dist/vanilla.d.ts",
@@ -76,7 +71,7 @@
     "@tanstack/react-virtual": "^3.14.14",
     "preact": "^10.29.8",
     "preact-render-to-string": "^6.6.6",
-    "@extend-ai/office-fonts": "https://github.com/extend-hq/rust-office/releases/download/office-fonts-v0.1.0/extend-ai-office-fonts-0.1.0.tgz"
+    "@extend-ai/office-fonts": "0.2.1"
   },
   "scripts": {
     "build": "tsup --config tsup.config.ts",

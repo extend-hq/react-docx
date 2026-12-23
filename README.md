@@ -32,13 +32,7 @@ export function DocumentViewer() {
 
 Use `mode="edit"` for editing and `editor.exportDocx()` for export. For a parsed document, use `useDocxEditor({ document })`. Vanilla apps use `createDocxViewer` from `@extend-ai/react-docx/vanilla` and call `destroy()` on teardown.
 
-[Full API and hooks](packages/react-viewer/README.md) · [Agent tools and streaming](packages/react-viewer/README.md#agent-tools-and-streaming) · [Vanilla API](packages/react-viewer/README.md#vanilla-javascript) · [Thumbnails](packages/react-viewer/README.md#thumbnail-only-rendering)
-
-## DOCX agent
-
-Use `@extend-ai/react-docx/agent` on a document in memory or connect it to the live editor. The [editing guide](packages/react-viewer/README.md#editing-operations) covers reading headers, footers, notes and text boxes, inserting images and charts, editing tables and page layout, filling controls and reviewing comments and tracked changes.
-
-Choose immediate edits, human approval or read-only access. [Review and export](packages/react-viewer/README.md#reviewing-proposed-edits) explains which pending changes can be saved as Word revisions and which need approval first.
+[Full API and hooks](packages/react-viewer/README.md) · [Vanilla API](packages/react-viewer/README.md#vanilla-javascript) · [Thumbnails](packages/react-viewer/README.md#thumbnail-only-rendering)
 
 ## Integration notes
 
@@ -67,12 +61,11 @@ pnpm test:visual
 | Public viewer, controller and hooks | [packages/react-viewer](packages/react-viewer) |
 | OOXML parts and normalized model | [packages/ooxml-core](packages/ooxml-core), [packages/doc-model](packages/doc-model) |
 | Editing and DOCX export | [packages/editor-ops](packages/editor-ops), [packages/serializer](packages/serializer) |
-| Agent tools and review | [packages/agent](packages/agent) |
 | Pagination and layout | [packages/layout-engine](packages/layout-engine), [packages/layout-core](packages/layout-core) |
-| WASM build and Rust adapter | [packages/wasm](packages/wasm), [crates/docx-wasm](crates/docx-wasm) |
+| Parser runtime and loader | [packages/wasm](packages/wasm) |
 | Manual and automated validation | [apps/playground](apps/playground), [tests](tests), [Word fidelity harness](docs/word-fidelity-harness.md) |
 
-Parser fixes belong in [Duke Office](https://github.com/extend-hq/duke-office). Normal JS builds validate the committed WASM; [runtime updates](docs/rust-publishing.md) must include rebuilt bindings, lockfiles, provenance and notices. npm releases use Changesets; Rust and npm versions are independent. See [playground deployment](docs/playground-deployment.md) for build provenance.
+Parser fixes belong in Office Kit, which publishes the parser to npm as [`@extend-ai/pages`](https://www.npmjs.com/package/@extend-ai/pages). Builds copy its WASM into the viewer; see [runtime updates](docs/rust-publishing.md). npm releases use Changesets. See [playground deployment](docs/playground-deployment.md) for build provenance.
 
 ## Visual comparisons
 

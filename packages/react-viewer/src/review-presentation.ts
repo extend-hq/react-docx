@@ -43,8 +43,8 @@ export function assignReviewAuthorColors(revisions: DocumentRevision[]): void {
   }
 }
 
-export function assignProposalColors(preview: DocumentRevision[], live: DocumentRevision[]): void {
-  // Proposed revisions have fresh Word IDs, even when the author also made earlier edits.
+export function assignPreviewColors(preview: DocumentRevision[], live: DocumentRevision[]): void {
+  // Preview revisions have fresh Word IDs, even when the author also made earlier edits.
   const existing = new Map(live.map(revision => [revision.sourceId, revision]));
   for (const revision of preview) {
     if (revision.sourceId === undefined) continue;

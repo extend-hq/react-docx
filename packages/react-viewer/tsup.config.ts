@@ -5,9 +5,6 @@ import { dirname, join } from "node:path";
 
 const bundledWorkspacePackages = [
   "@extend-ai/office-fonts",
-  "@extend-ai/agent-core",
-  "@extend-ai/react-docx-agent",
-  "diff",
   "@extend-ai/react-docx-doc-model",
   "@extend-ai/react-docx-editor-ops",
   "@extend-ai/react-docx-layout-core",
@@ -44,17 +41,6 @@ export default defineConfig([
     clean: true,
     shims: true,
     noExternal: bundledWorkspacePackages,
-    dts: { resolve: true },
-  },
-  {
-    entry: { agent: "src/agent.ts" },
-    format: ["esm", "cjs"],
-    sourcemap: true,
-    clean: false,
-    shims: true,
-    external: ["@extend-ai/react-docx/internal"],
-    noExternal: bundledWorkspacePackages,
-    esbuildPlugins: [sharedRuntimePlugin()],
     dts: { resolve: true },
   },
   {

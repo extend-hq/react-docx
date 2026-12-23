@@ -13,14 +13,10 @@ const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8"
 const wasmSource = JSON.parse(readFileSync(path.join(root, "packages/wasm/src/generated/build-info.json"), "utf8"));
 const info = {
   gitRevision: process.env.VERCEL_GIT_COMMIT_SHA || git("rev-parse", "HEAD"),
-  sourceDirty: Boolean(git("status", "--porcelain", "--", "packages/wasm/src", "crates", "Cargo.toml", "Cargo.lock", ".cargo")),
-  rustSourceSha256: wasmSource.rustSourceSha256,
-  rustSource: wasmSource.source,
-  rustRevision: wasmSource.rustRevision,
-  rustDocxVersion: wasmSource.rustDocxVersion,
-  rustDocxWasmVersion: wasmSource.rustDocxWasmVersion,
+  sourceDirty: Boolean(git("status", "--porcelain", "--", "packages/wasm/src")),
+  parserPackage: wasmSource.package,
+  parserVersion: wasmSource.version,
   wasmSha256: createHash("sha256").update(readFileSync(path.join(root, "packages/wasm/src/docx_wasm_bg.wasm"))).digest("hex"),
-  rustc: wasmSource.rustc,
   builtAt: new Date().toISOString(),
 };
 mkdirSync(path.join(app, "public"), { recursive: true });

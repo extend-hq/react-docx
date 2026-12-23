@@ -7,7 +7,6 @@ export type Surface =
   | "action"
   | "button"
   | "primary"
-  | "agent"
   | "tools"
   | "composer"
   | "input"

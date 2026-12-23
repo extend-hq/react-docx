@@ -7,7 +7,7 @@ type Props = { kind: Surface } | { kind: "tabs"; value: string };
 export default function Layer(props: Props) {
   if (props.kind === "tabs") return <GlassLens value={props.value} orientation="horizontal" />;
   const { kind } = props;
-  const button = ["action", "button", "primary", "agent"].includes(kind);
+  const button = ["action", "button", "primary"].includes(kind);
   const tinted =
     kind === "primary" || kind === "button" || kind === "tip" || kind === "input";
   return (
