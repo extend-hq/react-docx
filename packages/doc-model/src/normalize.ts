@@ -31,6 +31,13 @@ function normalizeUint8Array(value: unknown): Uint8Array | undefined {
   return undefined;
 }
 
+/** Word ignores EXIF orientation, but browsers apply it to pictures embedded in the generated SVG. */
+function ignoreExifOrientation(src: string | undefined): string | undefined {
+  return src?.startsWith("data:image/svg+xml;charset=utf-8,")
+    ? src.replace(/%3Cimage%20(?!style)/g, "%3Cimage%20style%3D%22image-orientation%3Anone%22%20")
+    : src;
+}
+
 function normalizeParagraphChild(
   child: ParagraphChildNode,
   context: NormalizeContext
@@ -67,7 +74,7 @@ function normalizeParagraphChild(
     : image.model3d;
   const src = context.fillImageSources && !image.src && !image.contentNodes
     ? imageDataSource({ data, contentType: image.contentType })
-    : image.src;
+    : ignoreExifOrientation(image.src);
   if (data === image.data && model3d === image.model3d && src === image.src && !image.contentNodes) {
     return child;
   }
