@@ -1,4 +1,4 @@
-import { editParagraphSourceText } from "./source-text";
+import { editParagraphSourceText, formFieldDisplayValue } from "./source-text";
 import { decodeXmlText, directChildElements, escapeXmlText, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
 import type {
   DocModel,
@@ -303,22 +303,6 @@ function mergeAdjacentRuns(runs: TextRunNode[]): TextRunNode[] {
   }
 
   return merged;
-}
-
-function formFieldDisplayValue(field: FormFieldRunNode): string {
-  switch (field.fieldType) {
-    case "checkbox":
-      return field.checked ?? field.widget?.checkbox?.defaultChecked
-        ? field.checkedSymbol ?? "☒"
-        : field.uncheckedSymbol ?? "☐";
-    case "dropdown":
-      return field.value ?? field.options?.[0]?.displayText ?? "";
-    case "date":
-    case "text":
-      return field.value ?? field.widget?.text?.defaultText ?? "";
-    default:
-      return "";
-  }
 }
 
 function paragraphEditableText(paragraph: ParagraphNode): string {
@@ -870,71 +854,44 @@ function distributeTextAcrossParagraphChildren(
   }
   textGroups.push(currentGroup);
 
-  const allAnchorsAreImages =
-    anchors.length > 0 && anchors.every((anchor) => anchor.type === "image");
-  if (allAnchorsAreImages) {
-    const originalSegmentTexts = textGroups.map((group) =>
-      group.map((run) => run.text).join("")
+  // Images take up no text; a form control takes up what it shows. As long as
+  // the change does not reach into a control, each anchor keeps its place.
+  const anchorTexts = anchors.map((anchor) =>
+    anchor.type === "form-field" ? formFieldDisplayValue(anchor) : ""
+  );
+  const originalText = paragraphEditableText(paragraph);
+  const replacedStart = commonPrefixLength(originalText, text);
+  const replacedEnd =
+    originalText.length - commonSuffixLength(originalText, text, replacedStart);
+  const delta = text.length - originalText.length;
+  let originalOffset = 0;
+  const anchorOffsets = anchors.map((_anchor, index) => {
+    originalOffset += textGroups[index]!.reduce(
+      (length, run) => length + run.text.length,
+      0
     );
-    const originalText = originalSegmentTexts.join("");
-    const originalAnchorOffsets: number[] = [];
-    let originalOffsetCursor = 0;
-    for (let index = 0; index < anchors.length; index += 1) {
-      originalOffsetCursor += originalSegmentTexts[index]?.length ?? 0;
-      originalAnchorOffsets.push(originalOffsetCursor);
-    }
-
-    const prefixLength = (() => {
-      const limit = Math.min(originalText.length, text.length);
-      let index = 0;
-      while (index < limit && originalText[index] === text[index]) {
-        index += 1;
-      }
-      return index;
-    })();
-    const suffixLength = (() => {
-      const remainingOriginal = originalText.length - prefixLength;
-      const remainingNext = text.length - prefixLength;
-      const limit = Math.min(remainingOriginal, remainingNext);
-      let index = 0;
-      while (
-        index < limit &&
-        originalText[originalText.length - 1 - index] ===
-          text[text.length - 1 - index]
-      ) {
-        index += 1;
-      }
-      return index;
-    })();
-    const replacedOriginalStart = prefixLength;
-    const replacedOriginalEnd = Math.max(
-      replacedOriginalStart,
-      originalText.length - suffixLength
-    );
-    const replacedNextEnd = Math.max(
-      replacedOriginalStart,
-      text.length - suffixLength
-    );
-    const delta = replacedNextEnd - replacedOriginalEnd;
-    const remappedAnchorOffsets = originalAnchorOffsets.map((anchorOffset) => {
-      if (anchorOffset < replacedOriginalStart) {
-        return anchorOffset;
-      }
-      if (anchorOffset >= replacedOriginalEnd) {
-        return anchorOffset + delta;
-      }
-      return replacedOriginalStart;
-    });
-
+    const offset = originalOffset;
+    originalOffset += anchorTexts[index]!.length;
+    return offset;
+  });
+  const anchorsStayWhole = anchorOffsets.every(
+    (offset, index) =>
+      anchorTexts[index] === "" ||
+      offset >= replacedEnd ||
+      offset + anchorTexts[index]!.length <= replacedStart
+  );
+  if (anchorsStayWhole) {
     const segments: string[] = [];
     let cursor = 0;
-    remappedAnchorOffsets.forEach((anchorOffset) => {
-      const safeAnchorOffset = Math.max(
-        cursor,
-        Math.min(anchorOffset, text.length)
-      );
-      segments.push(text.slice(cursor, safeAnchorOffset));
-      cursor = safeAnchorOffset;
+    anchorOffsets.forEach((offset, index) => {
+      const nextOffset =
+        offset < replacedStart
+          ? offset
+          : offset >= replacedEnd
+            ? offset + delta
+            : replacedStart;
+      segments.push(text.slice(cursor, nextOffset));
+      cursor = nextOffset + anchorTexts[index]!.length;
     });
     segments.push(text.slice(cursor));
 

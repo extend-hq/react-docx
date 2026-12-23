@@ -1558,6 +1558,7 @@ const NON_EDITABLE_TEXT_SELECTOR = [
   "[data-docx-numbering-label='true']",
   "[data-docx-image-location]",
   "[data-docx-note-reference]",
+  "[role='math']",
   "[data-docx-tracked-change][contenteditable='false']",
 ].join(",");
 
