@@ -393,6 +393,11 @@ export interface ParagraphStyle {
   /** @internal Imported effective automatic after-spacing. */
   sourceAfterAutoSpacing?: boolean;
   align?: ParagraphAlignment;
+  /**
+   * The paragraph itself is set to run from right to left (`w:bidi`). `align`
+   * is the side it is on either way, where the file counts from its start.
+   */
+  rightToLeft?: boolean;
   snapToGrid?: boolean;
   /** @internal Imported effective document-grid snapping. */
   sourceSnapToGrid?: boolean;

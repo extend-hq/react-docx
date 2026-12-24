@@ -12,6 +12,8 @@ import type { DocModel } from "./types";
 
 export * from "./types";
 export * from "./xml";
+export { writtenAlignment } from "./text-direction";
+export { orderProperties, withProperties, type PropertiesTag } from "./properties-xml";
 export { sourceTableCells, tableCellBackgroundColor } from "./table-shading";
 export { revisionLinkId, revisionLinks, withRevisionLinks } from "./relationships";
 export type { DocxParseOptions } from "@extend-ai/react-docx-wasm";

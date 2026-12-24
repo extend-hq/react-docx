@@ -110,6 +110,7 @@ import {
 } from "@extend-ai/react-docx-doc-model";
 import {
   acceptParagraphRevision,
+  commitParagraphFormatting,
   createParagraphComment,
   planTableGridColumnDeletion,
   planTableGridColumnInsertion,
@@ -123,6 +124,7 @@ import {
   updateTableCellParagraphTextRecursive,
   updateTableCellParagraphText,
   updateTableCellText,
+  withTextInParagraphStyle,
   type AnnotationMutationFailureReason,
 } from "@extend-ai/react-docx-editor-ops";
 import { type OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
@@ -19564,7 +19566,8 @@ function paragraphBlockStyle(
   // Headings typed in the editor take Word's default look. OpenDocument
   // paragraphs have no Word markup either, but their formatting is resolved.
   const applyWordLikeHeadingFallback =
-    !paragraph.sourceXml && !isOpenDocumentBlockId(paragraph.blockId);
+    (!paragraph.sourceXml || paragraph.style?.generatedHeadingStyle === true) &&
+    !isOpenDocumentBlockId(paragraph.blockId);
   const stretchesLineBeforeBreak = paragraph.style?.align === "justify" &&
     paragraphJustifiedLineBreaks(paragraph, typography?.compatibilityMode) !== undefined;
   const headingStyle =
@@ -24883,6 +24886,41 @@ function reResolveEmptyParagraphMarkAfterStyleChange(
   paragraph.paragraphMarkStyle = next;
 }
 
+/**
+ * Text takes its look from the paragraph's new style, where it had it from the
+ * old one. Returns the paragraph this leaves in its old style.
+ */
+function reResolveTextAfterStyleChange(
+  paragraph: ParagraphNode,
+  previousStyleId: string | undefined,
+  styleId: string | undefined,
+  metadata: DocModel["metadata"]
+): ParagraphNode {
+  const runStyleOf = (id: string | undefined): TextRunNode["style"] =>
+    metadata.paragraphStyles.find((definition) =>
+      id ? definition.id === id : definition.isDefault
+    )?.runStyle;
+  const before = { ...paragraph };
+  reResolveEmptyParagraphMarkAfterStyleChange(paragraph, runStyleOf(styleId));
+  const [only, ...others] = paragraph.children;
+  if (only?.type === "text" && !only.text && others.length === 0) {
+    if (textStylesEqual(only.style, before.paragraphMarkStyle)) {
+      paragraph.children = [
+        { ...only, style: cloneTextStyle(paragraph.paragraphMarkStyle) },
+      ];
+    }
+    return before;
+  }
+  const restyled = withTextInParagraphStyle(
+    before,
+    runStyleOf(previousStyleId),
+    runStyleOf(styleId)
+  );
+  paragraph.children = restyled.children;
+  paragraph.sourceRunProvenance = restyled.sourceRunProvenance;
+  return restyled;
+}
+
 function applyFollowingParagraphStyle(
   paragraph: ParagraphNode,
   metadata: DocModel["metadata"]
@@ -24901,7 +24939,8 @@ function applyFollowingParagraphStyle(
     styleId: next.id,
     styleName: next.name,
     headingLevel: next.headingLevel,
-    align: next.align,
+    align: next.align ?? (style?.rightToLeft ? "right" : undefined),
+    rightToLeft: style?.rightToLeft,
   } : undefined;
   Object.assign(paragraph, paragraphMarkPropertiesFromTemplate());
   paragraph.children = [{ type: "text", text: "", style: cloneTextStyle(next?.runStyle) }];
@@ -25261,7 +25300,11 @@ function shiftListIndent(
   };
 }
 
-function ensurePrefixListIndent(paragraph: ParagraphNode): boolean {
+function ensurePrefixListIndent(
+  paragraph: ParagraphNode,
+  tableNode?: TableNode
+): boolean {
+  const before = { ...paragraph };
   const clonedStyle = cloneParagraphStyle(paragraph.style) ?? {};
   const existingIndent = clonedStyle.indent;
   const hasMeaningfulLeftIndent =
@@ -25290,11 +25333,15 @@ function ensurePrefixListIndent(paragraph: ParagraphNode): boolean {
       hangingTwips: DEFAULT_LIST_HANGING_TWIPS,
     },
   };
-  paragraph.sourceXml = undefined;
+  commitParagraphFormatting(before, paragraph, tableNode);
   return true;
 }
 
-function clearAutoPrefixListIndent(paragraph: ParagraphNode): boolean {
+function clearAutoPrefixListIndent(
+  paragraph: ParagraphNode,
+  tableNode?: TableNode
+): boolean {
+  const before = { ...paragraph };
   const clonedStyle = cloneParagraphStyle(paragraph.style);
   const existingIndent = clonedStyle?.indent;
   if (!clonedStyle || !existingIndent) {
@@ -25330,7 +25377,7 @@ function clearAutoPrefixListIndent(paragraph: ParagraphNode): boolean {
     ...clonedStyle,
     indent: hasRemainingIndent ? nextIndent : undefined,
   };
-  paragraph.sourceXml = undefined;
+  commitParagraphFormatting(before, paragraph, tableNode);
   return true;
 }
 
@@ -32021,7 +32068,11 @@ export function useDocxEditor(
   }, [redo, undo]);
 
   const applyToSelectedParagraphNode = React.useCallback(
-    (mutate: (paragraph: ParagraphNode) => void): void => {
+    (
+      // Gives back what the paragraph was, where more than its formatting
+      // was brought in line with the change.
+      mutate: (paragraph: ParagraphNode) => ParagraphNode | undefined
+    ): void => {
       applyModelChange((current) => {
         const next = cloneDocModel(current);
         const { paragraph, tableNode } = getParagraphAtLocation(
@@ -32032,11 +32083,13 @@ export function useDocxEditor(
           return current;
         }
 
-        mutate(paragraph);
-        paragraph.sourceXml = undefined;
-        if (tableNode) {
-          tableNode.sourceXml = undefined;
-        }
+        const original = { ...paragraph };
+        const before = mutate(paragraph) ?? original;
+        commitParagraphFormatting(
+          { ...before, style: original.style },
+          paragraph,
+          tableNode
+        );
         return next;
       });
     },
@@ -32160,6 +32213,7 @@ export function useDocxEditor(
                 normalizedRange.end,
                 paragraph
               );
+            const before = { ...paragraph };
             const paragraphChanged = mutateParagraphTextStyleInRange(
               paragraph,
               safeStart,
@@ -32170,10 +32224,7 @@ export function useDocxEditor(
               continue;
             }
 
-            paragraph.sourceXml = undefined;
-            if (tableNode) {
-              tableNode.sourceXml = undefined;
-            }
+            commitParagraphFormatting(before, paragraph, tableNode);
             changed = true;
           }
 
@@ -32226,6 +32277,7 @@ export function useDocxEditor(
         : cloneEditorSelection(selectionRef.current);
 
       applyToSelectedParagraphNode((paragraph) => {
+        const previousStyleId = paragraph.style?.styleId;
         paragraph.style = {
           ...(paragraph.style ?? {}),
           ...paragraphTextAlignmentAfterStyleChange(
@@ -32238,11 +32290,11 @@ export function useDocxEditor(
           styleId: nextStyleId,
           styleName: styleDefinition?.name ?? nextStyleId,
         };
-        reResolveEmptyParagraphMarkAfterStyleChange(
+        return reResolveTextAfterStyleChange(
           paragraph,
-          modelRef.current.metadata.paragraphStyles.find(
-            (definition) => definition.id === nextStyleId
-          )?.runStyle
+          previousStyleId,
+          nextStyleId,
+          modelRef.current.metadata
         );
       });
       restoreSelectionAfterToolbarCommand(selectionSnapshot, textRangeSnapshot);
@@ -32273,6 +32325,7 @@ export function useDocxEditor(
         : cloneEditorSelection(selectionRef.current);
 
       applyToSelectedParagraphNode((paragraph) => {
+        const previousStyleId = paragraph.style?.styleId;
         paragraph.style = {
           ...(paragraph.style ?? {}),
           ...paragraphTextAlignmentAfterStyleChange(
@@ -32285,12 +32338,15 @@ export function useDocxEditor(
           styleName:
             styleDefinition?.name ??
             (heading ? `Heading ${heading}` : paragraph.style?.styleName),
+          // Saving adds the style to a file that does not have it.
+          generatedHeadingStyle:
+            heading && !styleDefinition ? true : undefined,
         };
-        reResolveEmptyParagraphMarkAfterStyleChange(
+        return reResolveTextAfterStyleChange(
           paragraph,
-          modelRef.current.metadata.paragraphStyles.find(
-            (definition) => definition.id === styleId
-          )?.runStyle
+          previousStyleId,
+          styleId,
+          modelRef.current.metadata
         );
       });
       restoreSelectionAfterToolbarCommand(selectionSnapshot, textRangeSnapshot);
@@ -32333,6 +32389,7 @@ export function useDocxEditor(
           return current;
         }
 
+        const before = { ...paragraph };
         const spacing = paragraph.style?.spacing;
         paragraph.style = {
           ...(paragraph.style ?? {}),
@@ -32342,10 +32399,7 @@ export function useDocxEditor(
             lineRule: "auto",
           },
         };
-        paragraph.sourceXml = undefined;
-        if (tableNode) {
-          tableNode.sourceXml = undefined;
-        }
+        commitParagraphFormatting(before, paragraph, tableNode);
         return next;
       });
       restoreSelectionAfterToolbarCommand(selectionSnapshot, textRangeSnapshot);
@@ -33358,14 +33412,12 @@ export function useDocxEditor(
               return current;
             }
 
+            const before = { ...paragraph };
             paragraph.style = {
               ...clonedStyle,
               borders: nextBorders,
             };
-            paragraph.sourceXml = undefined;
-            if (tableNode) {
-              tableNode.sourceXml = undefined;
-            }
+            commitParagraphFormatting(before, paragraph, tableNode);
             changed = true;
           }
 
@@ -33393,14 +33445,12 @@ export function useDocxEditor(
           return current;
         }
 
+        const before = { ...paragraph };
         paragraph.style = {
           ...clonedStyle,
           borders: nextBorders,
         };
-        paragraph.sourceXml = undefined;
-        if (tableNode) {
-          tableNode.sourceXml = undefined;
-        }
+        commitParagraphFormatting(before, paragraph, tableNode);
         return next;
       }, "Updated borders");
 
@@ -33471,14 +33521,12 @@ export function useDocxEditor(
             continue;
           }
 
+          const before = { ...paragraph };
           paragraph.style = {
             ...(paragraph.style ?? {}),
             align,
           };
-          paragraph.sourceXml = undefined;
-          if (tableNode) {
-            tableNode.sourceXml = undefined;
-          }
+          commitParagraphFormatting(before, paragraph, tableNode);
           changed = true;
         }
 
@@ -33584,12 +33632,10 @@ export function useDocxEditor(
             if (paragraphHasNumbering(paragraph)) {
               const clonedStyle = cloneParagraphStyle(paragraph.style);
               if (clonedStyle?.numbering) {
+                const before = { ...paragraph };
                 clonedStyle.numbering = undefined;
                 paragraph.style = clonedStyle;
-                paragraph.sourceXml = undefined;
-                if (tableNode) {
-                  tableNode.sourceXml = undefined;
-                }
+                commitParagraphFormatting(before, paragraph, tableNode);
                 changed = true;
               }
               continue;
@@ -33598,12 +33644,9 @@ export function useDocxEditor(
             const stripped = stripListPrefix(currentText);
             if (stripped !== currentText) {
               next = updateParagraphTextAtLocation(next, location, stripped);
-              const updatedParagraph = getParagraphAtLocation(
-                next,
-                location
-              ).paragraph;
-              if (updatedParagraph) {
-                clearAutoPrefixListIndent(updatedParagraph);
+              const updated = getParagraphAtLocation(next, location);
+              if (updated.paragraph) {
+                clearAutoPrefixListIndent(updated.paragraph, updated.tableNode);
               }
               changed = true;
             }
@@ -33615,12 +33658,10 @@ export function useDocxEditor(
             continue;
           }
           next = updateParagraphTextAtLocation(next, location, nextText);
-          const updatedParagraph = getParagraphAtLocation(
-            next,
-            location
-          ).paragraph;
+          const { paragraph: updatedParagraph, tableNode: updatedTable } =
+            getParagraphAtLocation(next, location);
           if (updatedParagraph && !paragraphHasNumbering(updatedParagraph)) {
-            ensurePrefixListIndent(updatedParagraph);
+            ensurePrefixListIndent(updatedParagraph, updatedTable);
           }
           if (
             collapsedTargetLocation &&
@@ -33719,10 +33760,6 @@ export function useDocxEditor(
           if (!paragraphNode) {
             return current;
           }
-          paragraphNode.sourceXml = undefined;
-          if (tableNode) {
-            tableNode.sourceXml = undefined;
-          }
           didMutateText = true;
         }
 
@@ -33750,6 +33787,7 @@ export function useDocxEditor(
             return current;
           }
 
+          const before = { ...paragraphNode };
           paragraphNode.style = {
             ...(cloneParagraphStyle(paragraphNode.style) ?? {}),
             numbering: {
@@ -33761,10 +33799,7 @@ export function useDocxEditor(
               nextLevel - currentLevel
             ),
           };
-          paragraphNode.sourceXml = undefined;
-          if (tableNode) {
-            tableNode.sourceXml = undefined;
-          }
+          commitParagraphFormatting(before, paragraphNode, tableNode);
           changed = true;
           return next;
         }
@@ -33788,17 +33823,6 @@ export function useDocxEditor(
         next = updateParagraphTextAtLocation(next, targetLocation, nextText, {
           insertedStyle: cloneTextStyle(pendingRunStyle),
         });
-        ({ paragraph: paragraphNode, tableNode } = getParagraphAtLocation(
-          next,
-          targetLocation
-        ));
-        if (!paragraphNode) {
-          return current;
-        }
-        paragraphNode.sourceXml = undefined;
-        if (tableNode) {
-          tableNode.sourceXml = undefined;
-        }
         changed = true;
         return next;
       }, "Updated list level");
