@@ -1,5 +1,16 @@
 # @extend-ai/react-docx
 
+## 0.16.1
+
+### Patch Changes
+
+- 73ce3e9: Keep fields, equations, inline content controls, footnote references, and bookmarks when the text around them in the same paragraph is edited. The paragraph's original markup is now changed only where the text changed, instead of the paragraph being rebuilt without them on save. Typing in a paragraph no longer removes an empty content control from it, and typing beside an equation no longer copies the equation's text into the paragraph.
+- cc0043f: Fix typing in paragraphs with footnote marks or form controls. Text typed right after a footnote or endnote mark is no longer superscript. Form controls keep their place while the text around them is typed, and their own text is no longer copied into the paragraph or moved to its end. An edit inside a text or date control changes the control's value; a dropdown or checkbox keeps its choice, and text typed over it goes beside it. Text boxes keep the caret while you type in them, the space after a checkbox is no longer saved as a no-break space, and Home and End move the caret in these paragraphs on every platform.
+- 664f9f6: Lay out inline pictures rotated by 90° or 270° in their rotated box, and ignore the EXIF orientation of pictures, matching Word.
+- 0aaa2c4: Keep a document's formatting and fonts from affecting the page around the viewer. Font names, colors and border styles in a file can no longer add CSS of their own, which text boxes and editable text allowed. Fonts embedded in a file are registered under a name unique to that document, so they no longer replace fonts of the same name elsewhere on the page or in other open documents. Code that looked for an embedded font in `document.fonts` by the name in the file will no longer find it.
+
+  Add `loadExternalImages` to `useDocxEditor`, `useDocxModel`, `parseDocxForViewer`, `ReactDocxViewer` and the vanilla viewer. Pass `false` to draw an empty frame instead of loading pictures a document links to. The default is unchanged, and exporting keeps the links.
+
 ## 0.16.0
 
 ### Minor Changes
