@@ -1,4 +1,5 @@
-import { clearOf, editParagraphSourceText } from "./source-text";
+import { clearOf, editParagraphSourceText, replaceRunTexts, shownText } from "./source-text";
+import { formatParagraphSource } from "./source-format";
 import { decodeXmlText, directChildElements, escapeXmlText, formFieldDisplayValue, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
 import type {
   DocModel,
@@ -68,6 +69,7 @@ export interface UpdateTextOptions {
 }
 
 export { currentParagraphXml, pendingTextInsertions, provenanceOf } from "./source-text";
+export { formatParagraphSource, withTextInParagraphStyle } from "./source-format";
 
 function paragraphFromText(
   text: string,
@@ -483,6 +485,21 @@ function updatedParagraphNodeText(
       options?.inheritReplacedRun
     );
     if (kept) return kept;
+    if (options?.insertedStyle) {
+      // Text in a formatting the paragraph does not have yet: it is typed
+      // like the text around it first, and formatted where it stands.
+      const plain = { ...options, insertedStyle: undefined };
+      const typed = editParagraphSourceText(
+        source,
+        distributeTextAcrossParagraphChildren(source, text, plain),
+        text,
+        undefined,
+        options.preserveTextRevisions,
+        options.inheritReplacedRun
+      );
+      const formatted = typed && formatParagraphSource(typed, paragraph);
+      if (formatted) return formatted;
+    }
     paragraph.sourceXml = undefined;
   }
   return paragraph;
@@ -1430,11 +1447,12 @@ function retainTableParagraphByPosition(
     }
   }
   collect(source);
+  const position = paragraphs.findIndex(node => node === before || node === after);
   const scan = scanBalancedXml(xml);
   const elements = scan.elements.filter(el => el.tagName === "w:p");
-  if (scan.malformed || paragraphs.length !== elements.length ||
-    elements.some((el, i) => xml.slice(el.start, el.end) !== paragraphs[i]?.sourceXml)) return false;
-  const match = elements[paragraphs.indexOf(before)];
+  if (scan.malformed || paragraphs.length !== elements.length || elements.some((el, i) =>
+    xml.slice(el.start, el.end) !== (i === position ? before : paragraphs[i])?.sourceXml)) return false;
+  const match = elements[position];
   if (!match) return false;
   target.sourceXml = xml.slice(0, match.start) + after.sourceXml + xml.slice(match.end);
   const patches = source.sourceTextPatches?.filter(patch => patch.sourceParagraphXml !== before.sourceXml);
@@ -1500,36 +1518,39 @@ export function replaceTableCellParagraph(
   return { ...model, nodes: nextNodes };
 }
 
-function mutateParagraphTextRuns(
-  model: DocModel,
-  transform: (run: TextRunNode) => void
+/**
+ * Finishes a change of a paragraph's formatting: `paragraph` stands in the
+ * document with its new styles, and `before` is what it was. The change is
+ * made in the paragraph's original markup, and in that of the table around
+ * it. Where that cannot be done, the markup is dropped and the paragraph is
+ * written out afresh when the document is saved.
+ */
+export function commitParagraphFormatting(
+  before: ParagraphNode,
+  paragraph: ParagraphNode,
+  table?: TableNode
 ): void {
-  for (const node of model.nodes) {
-    if (node.type === "paragraph") {
-      for (const child of node.children) {
-        if (child.type === "text") {
-          transform(child);
-        }
-      }
-      node.sourceXml = undefined;
-      continue;
-    }
+  keepParagraphSource(before, paragraph, formatParagraphSource(before, paragraph), table);
+}
 
-    for (const row of node.rows) {
-      for (const cell of row.cells) {
-        for (const paragraph of cell.nodes.filter(
-          (child): child is ParagraphNode => child.type === "paragraph"
-        )) {
-          for (const child of paragraph.children) {
-            if (child.type === "text") {
-              transform(child);
-            }
-          }
-          paragraph.sourceXml = undefined;
-        }
-      }
-    }
-    node.sourceXml = undefined;
+/** Puts a paragraph's changed markup, if there is any, in it and its table. */
+function keepParagraphSource(
+  before: ParagraphNode,
+  paragraph: ParagraphNode,
+  kept: ParagraphNode | undefined,
+  table?: TableNode
+): void {
+  if (kept) {
+    Object.assign(paragraph, kept);
+  } else {
+    paragraph.sourceXml = undefined;
+    paragraph.sourceTextPatch = undefined;
+  }
+  if (table && paragraph.sourceXml !== before.sourceXml && !(kept && (
+    retainTableSourceEdit(table, before, paragraph) ||
+    retainTableParagraphByPosition(table, table, before, paragraph)
+  ))) {
+    discardTableSourceXml(table);
   }
 }
 
@@ -1539,11 +1560,34 @@ export function replaceText(
   replacement: string
 ): DocModel {
   const next = cloneDocModel(model);
-
-  mutateParagraphTextRuns(next, (run) => {
-    run.text = run.text.replace(searchValue, replacement);
-  });
-
+  const replaceIn = (paragraph: ParagraphNode, table?: TableNode): void => {
+    const before = { ...paragraph };
+    paragraph.children = before.children.map((child) =>
+      child.type === "text"
+        ? { ...child, text: child.text.replace(searchValue, replacement) }
+        : child
+    );
+    if (paragraph.children.every((child, index) =>
+      shownText(child) === shownText(before.children[index]!))) {
+      paragraph.children = before.children;
+      return;
+    }
+    keepParagraphSource(
+      before,
+      paragraph,
+      replaceRunTexts(before, paragraph.children.map(shownText)),
+      table
+    );
+  };
+  for (const node of next.nodes) {
+    if (node.type === "paragraph") {
+      replaceIn(node);
+      continue;
+    }
+    for (const row of node.rows) for (const cell of row.cells) for (const content of cell.nodes) {
+      if (content.type === "paragraph") replaceIn(content, node);
+    }
+  }
   return next;
 }
 
@@ -1562,7 +1606,7 @@ export function setParagraphHeading(
     ...(paragraph.style ?? {}),
     headingLevel,
   };
-  paragraph.sourceXml = undefined;
+  commitParagraphFormatting(getParagraph(model, nodeIndex)!, paragraph);
 
   return next;
 }
@@ -1582,7 +1626,7 @@ export function setParagraphAlignment(
     ...(paragraph.style ?? {}),
     align,
   };
-  paragraph.sourceXml = undefined;
+  commitParagraphFormatting(getParagraph(model, nodeIndex)!, paragraph);
 
   return next;
 }
@@ -1604,7 +1648,7 @@ export function applyRunStyle(
     ...(textRun.style ?? {}),
     ...style,
   };
-  paragraph.sourceXml = undefined;
+  commitParagraphFormatting(getParagraph(model, nodeIndex)!, paragraph);
 
   return next;
 }
@@ -1627,7 +1671,7 @@ export function toggleRunStyleFlag(
     ...(textRun.style ?? {}),
     [key]: !current,
   };
-  paragraph.sourceXml = undefined;
+  commitParagraphFormatting(getParagraph(model, nodeIndex)!, paragraph);
 
   return next;
 }

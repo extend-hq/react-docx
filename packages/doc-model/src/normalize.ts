@@ -11,6 +11,7 @@ import type {
 } from "./types";
 import { decodeXmlText } from "./xml";
 import { normalizeCellShading } from "./table-shading";
+import { readTextDirection } from "./text-direction";
 import { invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
 import { imageDataSource, isOpenDocumentModel } from "./opendocument";
 import { extractDocumentReviewSync } from "./review";
@@ -164,6 +165,7 @@ function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
       children
     };
     normalizeFontNames(normalized);
+    readTextDirection(normalized);
     normalizeTrackedHighlights(normalized);
     if (stateChanged) invalidated.add(normalized);
     return normalized;

@@ -114,6 +114,8 @@ interface Kept {
   /** Where a run put before or after it goes, if one can be put there. */
   before?: number;
   after?: number;
+  /** Without these elements its text is ordinary text of the paragraph. */
+  release?: XmlElementRange[];
 }
 
 /**
@@ -127,18 +129,20 @@ interface Piece {
    */
   kind: "text" | "character" | "note" | "object" | "control";
   text: string;
+  /** A character named by its place in a font. The run says which it is. */
+  symbol?: boolean;
   element: XmlElementRange;
   /** Set when the piece is not changed, only what stands around it. */
   kept?: Kept;
 }
 
 /** A child of the paragraph, with the markup it was read from if known. */
-interface Unit {
+export interface Unit {
   child: ParagraphChildNode;
   piece?: Piece;
 }
 
-interface Markup {
+export interface Markup {
   root: XmlElementRange;
   /** Text and the elements that stand for a character, and nothing else. */
   pieces: Piece[];
@@ -155,6 +159,8 @@ interface Markup {
   runProperties: Map<number, string>;
   /** Where each named bookmark starts. */
   bookmarks: number[];
+  /** Read with its simple fields, which only formatting may reach into. */
+  simpleFields: boolean;
 }
 
 /** What a piece becomes: text, a character element, or markup kept as it is. */
@@ -205,7 +211,7 @@ export function clearOf(
   return { start, end };
 }
 
-function shownText(child: ParagraphChildNode): string {
+export function shownText(child: ParagraphChildNode): string {
   return child.type === "text"
     ? child.text
     : child.type === "form-field"
@@ -237,11 +243,14 @@ interface OpenField {
   instruction: string;
   /** Where the result starts; there is none until then. */
   separate?: number;
+  /** What makes it a field, for one whose instruction is plain text. */
+  marks?: XmlElementRange[];
 }
 
-function readMarkup(
+export function readMarkup(
   xml: string,
-  children: ParagraphChildNode[] = []
+  children: ParagraphChildNode[] = [],
+  simpleFields = false
 ): Markup | undefined {
   const controls = controlRanges(xml, children);
   if (!controls) {
@@ -263,9 +272,18 @@ function readMarkup(
     }
     return value;
   };
+  const bookmarks: number[] = [];
   let skippedEnd = -1;
+  let inControl = false;
   for (const element of scan.elements) {
-    if (element.start < skippedEnd) continue;
+    const names = element.tagName === "w:bookmarkStart" &&
+      xmlAttribute(element.openTag, "w:name") !== undefined;
+    if (element.start < skippedEnd) {
+      if (names && inControl) bookmarks.push(element.start);
+      continue;
+    }
+    inControl = false;
+    if (names) bookmarks.push(element.start);
     const parent = element.parentStart === undefined ? undefined : byStart.get(element.parentStart);
     const textRevision = parent?.tagName === "w:p" || parent?.tagName === "w:hyperlink";
     // Preserve revisions in the source without copying them into newly typed runs.
@@ -292,9 +310,11 @@ function readMarkup(
     if (controlEnd !== undefined || OBJECTS.has(element.tagName)) {
       byStart.set(element.start, element);
       skippedEnd = controlEnd ?? element.end;
+      inControl = controlEnd !== undefined;
       continue;
     }
-    if (NOT_EDITED_IN_PLACE.has(element.tagName) && insertion !== element) {
+    if (NOT_EDITED_IN_PLACE.has(element.tagName) && insertion !== element &&
+        !(simpleFields && element.tagName === "w:fldSimple")) {
       return undefined;
     }
     byStart.set(element.start, element);
@@ -326,7 +346,6 @@ function readMarkup(
       : {};
   const textElements: Markup["textElements"] = [];
   const runProperties = new Map<number, string>();
-  const bookmarks: number[] = [];
   let paragraphProperties: XmlElementRange | undefined;
   let markProperties = "";
   // The scan lists elements in document order, a parent before its children.
@@ -350,10 +369,8 @@ function readMarkup(
       });
       continue;
     }
-    if (element.tagName === "w:bookmarkStart") {
-      if (xmlAttribute(element.openTag, "w:name") !== undefined) {
-        bookmarks.push(element.start);
-      }
+    if (element.tagName === "w:fldSimple") {
+      keptRanges.push({ start: element.start, end: element.end, ...beside(element) });
       continue;
     }
     if (parent.tagName === "w:sdtPr") {
@@ -369,6 +386,7 @@ function readMarkup(
           start: control.start,
           end: control.end,
           ...beside(control),
+          release: [element],
         });
       }
       continue;
@@ -382,7 +400,8 @@ function readMarkup(
             ? undefined
             : byStart.get(above.parentStart)
       ) {
-        if (!RUN_WRAPPERS.has(above.tagName) && insertions.get(above.start) !== above) {
+        if (!RUN_WRAPPERS.has(above.tagName) && above.tagName !== "w:fldSimple" &&
+            insertions.get(above.start) !== above) {
           return undefined;
         }
       }
@@ -408,6 +427,7 @@ function readMarkup(
     }
     if (element.tagName === "w:instrText") {
       const field = openFields[openFields.length - 1];
+      field?.marks?.push(element);
       if (field && !element.selfClosing) {
         field.instruction += xml.slice(element.openEnd, element.closeStart);
       }
@@ -417,9 +437,12 @@ function readMarkup(
       const type = xmlAttribute(element.openTag, "w:fldCharType");
       const field = openFields[openFields.length - 1];
       if (type === "begin") {
-        openFields.push({ begin: element, run: parent, instruction: "" });
+        // An instruction with a field in it shows no text of its own.
+        if (field && field.separate === undefined) field.marks = undefined;
+        openFields.push({ begin: element, run: parent, instruction: "", marks: [element] });
       } else if (type === "separate") {
         if (field) field.separate ??= element.start;
+        field?.marks?.push(element);
       } else if (type === "end" && field) {
         openFields.pop();
         // What a link shows is ordinary text. What any other field shows is
@@ -429,6 +452,7 @@ function readMarkup(
           start: field.begin.start,
           end: link ? field.separate ?? element.end : element.end,
           ...(link ? {} : beside(field.run, parent)),
+          release: field.separate !== undefined && field.marks ? [...field.marks, element] : undefined,
         });
       }
       continue;
@@ -449,13 +473,20 @@ function readMarkup(
       if (written.includes("<")) {
         return undefined;
       }
-      const text = decodeXmlText(written);
+      // A line break in the file itself is a space in the text.
+      const text = decodeXmlText(written.replace(/\r\n?|\n/g, " "));
       textElements.push({ element, run: parent });
       const piece: Piece = { kind: "text", text, element };
       content.push(piece);
       if (text.length > 0) {
         pieces.push(piece);
       }
+      continue;
+    }
+    if (element.tagName === "w:sym") {
+      const piece: Piece = { kind: "character", text: "", symbol: true, element };
+      content.push(piece);
+      pieces.push(piece);
       continue;
     }
     const character = CHARACTER_ELEMENTS.get(element.tagName);
@@ -493,6 +524,7 @@ function readMarkup(
     markProperties,
     runProperties,
     bookmarks,
+    simpleFields,
   };
 }
 
@@ -534,7 +566,11 @@ function isPlainText(
  */
 let styleKeys = new WeakMap<TextStyle, string>();
 
-function styleKey(style: TextStyle | undefined): string {
+export function startStyleComparison(): void {
+  styleKeys = new WeakMap();
+}
+
+export function styleKey(style: TextStyle | undefined): string {
   if (!style) {
     return "{}";
   }
@@ -561,12 +597,13 @@ function cloneStyle(style: TextStyle | undefined): TextStyle | undefined {
  * True when the runs still carry the formatting the markup was read with, so
  * that a run and the element it came from are known to look the same.
  */
-function matchesProvenance(source: ParagraphNode): boolean {
+export function matchesProvenance(source: ParagraphNode): boolean {
   const runs = source.children.filter((child) => child.type === "text");
   const provenance = source.sourceRunProvenance?.runs;
   if (provenance === undefined) {
     // A paragraph that holds more than text is read without it. Whatever
-    // changes the formatting of such a paragraph takes its markup away.
+    // changes the formatting of such a paragraph changes its markup along
+    // with it, or takes the markup away.
     return runs.length < source.children.length;
   }
   return (
@@ -626,8 +663,7 @@ function paired(
               ? piece.kind === "note" &&
                 note.kind === NOTE_REFERENCES.get(piece.element.tagName) &&
                 String(note.id) === xmlAttribute(piece.element.openTag, "w:id")
-              : (piece.kind === "text" || piece.kind === "character") &&
-                piece.text === text);
+              : says(piece, text!));
       if (!same) {
         return undefined;
       }
@@ -645,6 +681,12 @@ function paired(
   );
 }
 
+/** True when the piece is this text; a symbol is whatever its run shows. */
+function says(piece: Piece, text: string): boolean {
+  if (piece.symbol && Array.from(text).length === 1) piece.text = text;
+  return (piece.kind === "text" || piece.kind === "character") && piece.text === text;
+}
+
 function isEmptyText(piece: Piece | undefined): boolean {
   return piece?.kind === "text" && piece.text === "";
 }
@@ -656,7 +698,7 @@ function spells(pieces: Piece[], runs: TextRunNode[]): boolean {
   }
   return (
     pieces.length === runs.length &&
-    pieces.every((piece, index) => piece.text === runs[index]!.text)
+    pieces.every((piece, index) => says(piece, runs[index]!.text))
   );
 }
 
@@ -748,7 +790,7 @@ function joined(tokens: Token[]): Token[] {
   return result;
 }
 
-function openTagOf(element: XmlElementRange): string {
+export function openTagOf(element: XmlElementRange): string {
   return element.selfClosing
     ? element.openTag.replace(/\s*\/>$/, ">")
     : element.openTag;
@@ -763,7 +805,7 @@ function emptyTag(openTag: string): string {
   return openTag.replace(/\s*\/?>$/, "/>");
 }
 
-function write(tokens: Token[], firstOpenTag: string): string {
+export function write(tokens: Token[], firstOpenTag: string): string {
   let openTag = firstOpenTag;
   return tokens
     .map((token) => {
@@ -860,7 +902,7 @@ function bookmarkPlaces(markup: Markup, units: Unit[]): number[] {
   });
 }
 
-function finished(
+export function finished(
   source: ParagraphNode,
   from: Markup,
   was: Unit[],
@@ -870,7 +912,7 @@ function finished(
 ): ParagraphNode | undefined {
   // Read back what was written. The markup has to spell the new runs exactly
   // as it spelled the old ones, or the edit is not made this way.
-  const written = readMarkup(xml, children);
+  const written = readMarkup(xml, children, from.simpleFields);
   const units = written && unitsOf(written, children);
   if (
     !units ||
@@ -911,7 +953,7 @@ function finished(
 }
 
 /** The children with their markup; text alone has to be spelled run by run. */
-function unitsOf(
+export function unitsOf(
   markup: Markup,
   children: ParagraphChildNode[]
 ): Unit[] | undefined {
@@ -925,6 +967,27 @@ function unitsOf(
     child,
     piece: markup.pieces[index],
   }));
+}
+
+/**
+ * The markup without the elements that keep some of its text from being
+ * edited, and without the runs that held nothing else.
+ */
+function released(xml: string, marks: XmlElementRange[]): string {
+  const starts = new Set(marks.map((mark) => mark.start));
+  const { elements } = scanBalancedXml(xml);
+  const removed = marks.map((mark) => {
+    const run = elements.find((element) => element.start === mark.parentStart);
+    return run?.tagName === "w:r" && elements.every((element) =>
+      element.parentStart !== run.start || element.tagName === "w:rPr" || starts.has(element.start))
+      ? run
+      : mark;
+  });
+  let next = xml;
+  for (const element of [...new Set(removed)].sort((a, b) => b.start - a.start)) {
+    next = next.slice(0, element.start) + next.slice(element.end);
+  }
+  return next;
 }
 
 /** Typing into a paragraph that holds no text. */
@@ -1030,7 +1093,7 @@ function emptyAll(
  * into the markup in the same way, and gives the runs as the new markup
  * spells them, so that the markup can be edited further.
  */
-function withPatchedText(
+export function withPatchedText(
   xml: string,
   held: TextRunNode[]
 ): { xml: string; runs: TextRunNode[] } | undefined {
@@ -1070,6 +1133,56 @@ export function currentParagraphXml(source: ParagraphNode): string | undefined {
   if (!source.sourceTextPatch || !source.sourceXml) return source.sourceXml;
   if (!isPlainText(source.children)) return;
   return withPatchedText(source.sourceXml, source.children)?.xml;
+}
+
+/**
+ * Gives each run of a paragraph a text of its own, written where the run's
+ * text stands in the paragraph's markup. Returns nothing when a text would
+ * reach into something that is kept whole.
+ */
+export function replaceRunTexts(
+  source: ParagraphNode,
+  texts: string[]
+): ParagraphNode | undefined {
+  startStyleComparison();
+  if (!source.sourceXml || source.sourceTextPatch || source.commentRanges?.length ||
+      !holdsOnlyRemovedRevisions(source) || !matchesProvenance(source)) {
+    return undefined;
+  }
+  const markup = readMarkup(source.sourceXml, source.children);
+  const units = markup && unitsOf(markup, source.children);
+  if (!units) return undefined;
+  let next = source.sourceXml;
+  const children: ParagraphChildNode[] = [];
+  for (let index = units.length - 1; index >= 0; index -= 1) {
+    const { child, piece } = units[index]!;
+    const text = texts[index]!;
+    if (text === shownText(child)) {
+      children.unshift(child);
+      continue;
+    }
+    if (child.type !== "text" || !piece || piece.kept || NOT_WRITTEN_AS_TEXT.test(text)) {
+      return undefined;
+    }
+    const tokens = typedTokens(text);
+    const { element } = piece;
+    next =
+      next.slice(0, element.start) +
+      write(tokens, piece.kind === "text" ? openTagOf(element) : "<w:t>") +
+      next.slice(element.end);
+    children.unshift(...runsFor(tokens, child));
+  }
+  // A paragraph left without text is written out by the text edit itself.
+  return children.length > 0
+    ? finished(source, markup, units, next, children, texts.join(""))
+    : undefined;
+}
+
+/** Only deleted runs may be left out of the visible text. */
+export function holdsOnlyRemovedRevisions(source: ParagraphNode): boolean {
+  return !source.reviewContent?.some(
+    (fragment) => !/^<w:(?:del|moveFrom)\b/.test(fragment.sourceXml)
+  );
 }
 
 /**
@@ -1132,8 +1245,9 @@ function runsBeside(
  *
  * Fields, note references, pictures, equations and form controls are kept
  * whole. Text can be typed on either side of them, in a run of its own where
- * there is none to take it, but an edit that reaches into one is not made
- * here.
+ * there is none to take it. An edit that reaches into the result of a field
+ * leaves that as ordinary text; one that reaches into any other of these is
+ * not made here.
  *
  * `target` is what the editor's own distribution of the new text gave: the
  * runs it would show. The markup is changed only when it can be made to say
@@ -1158,12 +1272,11 @@ export function editParagraphSourceText(
   preserveTextRevisions = false,
   inheritReplacedRun = false
 ): ParagraphNode | undefined {
-  styleKeys = new WeakMap();
+  startStyleComparison();
   if (
     !source.sourceXml ||
     (!preserveTextRevisions && (source.reviewContent?.length || /<w:(?:ins|del|moveFrom|moveTo|rPrChange|pPrChange)\b/.test(source.sourceXml))) ||
-    // Only deleted runs may be left out of the visible text.
-    source.reviewContent?.some(fragment => !/^<w:(?:del|moveFrom)\b/.test(fragment.sourceXml)) ||
+    !holdsOnlyRemovedRevisions(source) ||
     source.commentRanges?.length ||
     source.children.some((child) => child.type === "text" && child.fieldInstruction !== undefined) ||
     !matchesProvenance(source)
@@ -1249,7 +1362,27 @@ export function editParagraphSourceText(
   }
 
   if (touchesKept(start, end)) {
-    return undefined;
+    // Word would work the result of a field out again, and fill a control
+    // from its data or its placeholder, over what was typed there. Only what
+    // makes it do so is taken out; the text and all else stay as they are.
+    const release = units.find((_unit, index) =>
+      !editable[index] && texts[index] !== "" &&
+      offsets[index]! < end && ends[index]! > start)?.piece?.kept?.release;
+    return release && editParagraphSourceText(
+      {
+        ...source,
+        children: old,
+        sourceXml: released(xml, release),
+        sourceTextPatch: undefined,
+        sourceRunProvenance: provenanceOf(old.filter((child) => child.type === "text")),
+      },
+      target,
+      text,
+      insertedStyle,
+      preserveTextRevisions,
+      // What replaces its text stays where that text stood.
+      true
+    );
   }
   const clamp = (value: number, length: number): number =>
     Math.max(0, Math.min(length, value));
