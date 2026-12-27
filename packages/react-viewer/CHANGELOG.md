@@ -1,5 +1,12 @@
 # @extend-ai/react-docx
 
+## 0.16.2
+
+### Patch Changes
+
+- 883fe71: Add `onHyperlinkClick` to the React and vanilla viewers. Apps can inspect the resolved destination and return `false` to cancel navigation without affecting document bookmarks.
+- 31365b0: Keep bookmarks, fields, content controls and other Word markup when a paragraph's formatting changes, and content controls around whole paragraphs when a document is saved. Right-to-left paragraphs keep their direction and now show on the right. Quoted font names and paragraph style IDs survive a save and reopen. Formatting part of a tracked run preserves its history and gives each split a unique revision ID.
+
 ## 0.16.1
 
 ### Patch Changes
