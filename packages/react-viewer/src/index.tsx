@@ -1,4 +1,4 @@
-import { safeHyperlink } from "./safe-hyperlink";
+import { hyperlinkAttributes, hyperlinkClickHandlers, type HyperlinkClickHandler } from "./safe-hyperlink";
 import * as React from "react";
 import { flushSync } from "react-dom";
 import type { Root } from "react-dom/client";
@@ -105,6 +105,8 @@ export interface ReactDocxViewerProps {
   defaultZoom?: ViewerZoomLevel;
   /** Called when the selected level or its resolved percentage changes. */
   onZoomChange?: (state: ViewerZoomState) => void;
+  /** Called with the resolved URL of a document link. Return false synchronously to cancel navigation. */
+  onHyperlinkClick?: HyperlinkClickHandler;
   /**
    * Layout overrides for the simple read-only renderer.
    *
@@ -583,9 +585,7 @@ function renderParagraphRuns(
       return (
         <a
           key={run.id}
-          href={safeHyperlink(run.link)}
-          target={run.link.startsWith("#") ? undefined : "_blank"}
-          rel={run.link.startsWith("#") ? undefined : "noreferrer noopener"}
+          {...hyperlinkAttributes(run.link)}
           style={linkRunTextStyle(run, typography)}
         >
           {renderRunText(run, typography)}
@@ -703,6 +703,7 @@ export function ReactDocxViewer({
   zoom,
   defaultZoom,
   onZoomChange,
+  onHyperlinkClick,
   layoutOptions,
   emptyState,
 }: ReactDocxViewerProps): React.JSX.Element {
@@ -802,6 +803,7 @@ export function ReactDocxViewer({
       ref={viewerRootRef}
       className={className}
       data-testid="react-docx-viewer"
+      {...hyperlinkClickHandlers(onHyperlinkClick)}
       data-docx-zoom-level={viewerZoom.level}
       data-docx-resolved-zoom={viewerZoom.resolvedZoom}
       style={{ ...containerStyle, zoom: viewerZoom.resolvedZoom / 100 }}

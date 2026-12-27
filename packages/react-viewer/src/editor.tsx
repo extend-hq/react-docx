@@ -2,7 +2,7 @@ import { inlineDrawingEffectExtent, inlineDrawingEffectMargins, rotatedInlineIma
 import { textEffectCss, textEffectSvgAttributes } from "./text-effects";
 import { assignPreviewColors, groupTrackedChanges, reviewRevisionColor } from "./review-presentation";
 import { documentReview, documentReviewReady, initializeDocumentReview, paragraphReview, tableRevisions, reviewChangeKind, reviewChangeText, reviewDisplayModel, reviewParagraphCollapsed, reviewParagraphRemoved } from "./review-model";
-import { safeHyperlink } from "./safe-hyperlink";
+import { hyperlinkAttributes, hyperlinkClickHandlers, type HyperlinkClickHandler } from "./safe-hyperlink";
 import {
   OPEN_DOCUMENT_VIEW_ONLY_REASON,
   SUPPORTED_DOCUMENT_FORMATS_MESSAGE,
@@ -5488,6 +5488,8 @@ export interface DocxEditorViewerProps {
    * If omitted, the internal virtualizer scrolls the page into view.
    */
   onRequestPageReveal?: (pageIndex: number) => void;
+  /** Called with the resolved URL of a document link. Return false synchronously to cancel navigation. */
+  onHyperlinkClick?: HyperlinkClickHandler;
   /**
    * Overrides visual styles for heading levels.
    */
@@ -22771,9 +22773,7 @@ function renderParagraphRuns(
         target.push(linkHref ? (
           <a
             key={key}
-            href={safeHyperlink(linkHref)}
-            target={linkHref.startsWith("#") ? undefined : "_blank"}
-            rel={linkHref.startsWith("#") ? undefined : "noreferrer noopener"}
+            {...hyperlinkAttributes(linkHref)}
             style={trackedLinkStyle(child.style, trackedInlineChange, text)}
             onClick={(event) => {
               if (linkHref.startsWith("#") && onInternalLinkClick) {
@@ -22798,9 +22798,7 @@ function renderParagraphRuns(
           <a
             key={key} data-docx-source-id={paragraph.blockId ? `${paragraph.blockId}/child/${childIndex}` : undefined}
             {...annotationAttributes} {...emptyAttributes}
-            href={safeHyperlink(linkHref)}
-            target={isInternalLink ? undefined : "_blank"}
-            rel={isInternalLink ? undefined : "noreferrer noopener"}
+            {...hyperlinkAttributes(linkHref)}
             onMouseDown={(event) => {
               if (!isInternalLink || !onInternalLinkClick) {
                 return;
@@ -23358,9 +23356,7 @@ function renderParagraphRuns(
         <a
           key={key}
           {...annotationAttributes}
-          href={safeHyperlink(linkHref)}
-          target={isInternalLink ? undefined : "_blank"}
-          rel={isInternalLink ? undefined : "noreferrer noopener"}
+          {...hyperlinkAttributes(linkHref)}
           onMouseDown={(event) => {
             if (!isInternalLink || !onInternalLinkClick) {
               return;
@@ -39851,6 +39847,7 @@ export function DocxEditorViewer({
   pageIndexes,
   onPageCountChange,
   onRequestPageReveal,
+  onHyperlinkClick,
   headingStyles,
   showTrackedChanges,
   revisionDisplay: requestedRevisionDisplay,
@@ -55861,9 +55858,7 @@ export function DocxEditorViewer({
               {...changeAttributes}
                 data-docx-text-start={pretextBlockTextOffset(source, overlapStart)}
                 data-docx-text-end={pretextBlockTextOffset(source, overlapEnd)}
-              href={safeHyperlink(run.link)}
-              target={run.link.startsWith("#") ? undefined : "_blank"}
-              rel={run.link.startsWith("#") ? undefined : "noreferrer noopener"}
+              {...hyperlinkAttributes(run.link)}
               onMouseDown={(event) => {
                 if (!run.link?.startsWith("#")) {
                   return;
@@ -57605,11 +57600,7 @@ export function DocxEditorViewer({
                   key={`${keyPrefix}-dual-line-${lineIndex}-${run.key}-${overlapStart}`}
                 data-docx-text-start={pretextBlockTextOffset(activeDualWrappedLayout.source, overlapStart)}
                 data-docx-text-end={pretextBlockTextOffset(activeDualWrappedLayout.source, overlapEnd)}
-                  href={safeHyperlink(run.link)}
-                  target={run.link.startsWith("#") ? undefined : "_blank"}
-                  rel={
-                    run.link.startsWith("#") ? undefined : "noreferrer noopener"
-                  }
+                  {...hyperlinkAttributes(run.link)}
                   onMouseDown={(event) => {
                     if (!run.link?.startsWith("#")) {
                       return;
@@ -59978,9 +59969,7 @@ export function DocxEditorViewer({
             nodes.push(
               <a
                 key={runKey}
-                href={safeHyperlink(linkHref)}
-                target={isInternalLink ? undefined : "_blank"}
-                rel={isInternalLink ? undefined : "noreferrer noopener"}
+                {...hyperlinkAttributes(linkHref)}
                 contentEditable={isInternalLink ? false : undefined}
                 onMouseDown={(event) => {
                   if (!isInternalLink) {
@@ -66505,6 +66494,7 @@ export function DocxEditorViewer({
   return (
     <div
       data-testid="docx-editor-viewer"
+      {...hyperlinkClickHandlers(onHyperlinkClick)}
       data-docx-editor-root="true"
       data-docx-layout-mode={usesPrecomputedPagination ? "precomputed" : "measured"}
       data-docx-document-id={editor.model.metadata.documentId}
