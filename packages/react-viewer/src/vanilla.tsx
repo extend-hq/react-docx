@@ -1,3 +1,4 @@
+import type { HyperlinkClickHandler } from "./safe-hyperlink";
 import { isSupportedDocumentFileName } from "./word-formats";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
@@ -58,6 +59,8 @@ export interface DocxVanillaViewerOptions extends UseDocxEditorOptions {
   pageIndexes?: readonly number[];
   onPageCountChange?: (pageCount: number) => void;
   onRequestPageReveal?: (pageIndex: number) => void;
+  /** Called with the resolved URL of a document link. Return false synchronously to cancel navigation. */
+  onHyperlinkClick?: HyperlinkClickHandler;
   headingStyles?: DocxHeadingStyleMap;
   mode?: DocxEditorViewerMode;
   showTrackedChanges?: boolean;

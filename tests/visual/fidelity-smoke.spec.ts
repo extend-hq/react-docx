@@ -1607,6 +1607,76 @@ for (const compatibilityMode of [14, 15]) {
   });
 }
 
+for (const [runtime, entry] of [
+  ["React", "src/vanilla.tsx"],
+  ["bundled vanilla", "dist/vanilla.js"],
+] as const) {
+  test(`lets apps cancel external document links in the ${runtime} viewer`, async ({ page }) => {
+    const field = (href: string, label: string) => `<w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText> HYPERLINK "${href}" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>${label}</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>`;
+    const destination = "/fonts/carlito/OFL.txt";
+    const bytes = smokeDocx(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        ${field(destination, "Font license")}
+        ${field("file:///", "Local files")}
+        <w:p><w:hyperlink w:anchor="license"><w:r><w:t>Bookmark</w:t></w:r></w:hyperlink></w:p>
+        <w:p><w:bookmarkStart w:id="0" w:name="license"/><w:bookmarkEnd w:id="0"/></w:p>
+      </w:body>
+    </w:document>`);
+
+    await page.goto("/");
+    await page.getByTestId("docx-editor-viewer").first().waitFor();
+    const state = await page.evaluateHandle(async ({ modulePath, bytes }) => {
+      const { createDocxViewer }: typeof import("../../packages/react-viewer/src/vanilla") = await import(modulePath);
+      const container = document.createElement("div");
+      document.body.prepend(container);
+      const calls: string[] = [];
+      const viewer = createDocxViewer(container, {
+        file: new Uint8Array(bytes).buffer,
+        className: "link-viewer",
+        onHyperlinkClick({ href }) {
+          calls.push(href);
+          return false;
+        },
+      });
+      return { viewer, calls };
+    }, { modulePath: `/@fs${path.resolve("packages/react-viewer", entry)}`, bytes: Array.from(bytes) });
+
+    const viewer = page.locator(".link-viewer");
+    const link = viewer.getByRole("link", { name: "Font license" });
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).toHaveAttribute("rel", "noreferrer noopener");
+    await link.click();
+    await link.press("Enter");
+    await link.click({ button: "middle" });
+    await link.click({ modifiers: ["ControlOrMeta"] });
+    await link.dispatchEvent("auxclick", { button: 2 });
+    await viewer.getByRole("link", { name: "Bookmark" }).click();
+    const blocked = viewer.locator("a").filter({ hasText: "Local files" });
+    await expect(blocked).not.toHaveAttribute("href");
+    await blocked.click();
+    const href = new URL(destination, page.url()).href;
+    expect(await state.evaluate(({ calls }) => calls)).toEqual([href, href, href, href]);
+    expect(page.context().pages()).toHaveLength(1);
+
+    for (const policy of ["allow", "observe", "unset"]) {
+      await state.evaluate(({ viewer }, policy) => viewer.setOptions({
+        className: `link-viewer ${policy}`,
+        onHyperlinkClick: policy === "unset" ? undefined : () => policy === "allow" ? true : undefined,
+      }), policy);
+      await expect(viewer).toHaveClass(`link-viewer ${policy}`);
+      const [popup] = await Promise.all([page.waitForEvent("popup"), link.click()]);
+      await expect(popup).toHaveURL(href);
+      await popup.close();
+    }
+  });
+}
+
 for (const compatibilityMode of [14, 15]) {
   test(`keeps justified text before a trailing page break at its natural width in mode ${compatibilityMode}`, async ({ page }) => {
     const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>

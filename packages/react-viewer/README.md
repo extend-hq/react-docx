@@ -496,6 +496,37 @@ A Content Security Policy is a useful second layer. With
 viewer asks for. Pass `loadEmbeddedFonts: false` as well if you do not want the
 browser to load fonts that come from the file.
 
+### Confirming links
+
+Use `onHyperlinkClick` to show the destination before opening a document link.
+The callback receives the full URL, with relative addresses resolved against
+the page's base URL.
+
+```tsx
+<DocxEditorViewer
+  editor={editor}
+  mode="read-only"
+  onHyperlinkClick={({ href }) => window.confirm(`Open ${href}?`)}
+/>
+```
+
+The vanilla viewer accepts the same callback.
+
+```js
+const viewer = createDocxViewer(container, {
+  src,
+  onHyperlinkClick: ({ href }) => window.confirm(`Open ${href}?`),
+});
+```
+
+Return `false` synchronously to cancel navigation. Returning `true` or nothing
+keeps the browser's usual behavior. For an asynchronous dialog, return `false`
+immediately and open the URL yourself after confirmation.
+
+The callback covers clicks, including modified clicks, keyboard activation and
+middle-clicks. It skips internal bookmarks and blocked URLs. Browser commands
+such as “Open link in new tab” from the context menu can bypass the callback.
+
 ## Thumbnail Hook
 
 The library can expose page thumbnails so you can build your own page strip, mini-map, or navigation UI. Thumbnail painting can render from the live page surface when it is mounted, or from an offscreen one-page surface when viewer virtualization has unmounted that page.
