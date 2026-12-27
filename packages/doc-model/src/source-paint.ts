@@ -1,5 +1,5 @@
 import type { DocModel, DocNode, ImageRunNode } from "./types";
-import { normalizeDocModel } from "./normalize";
+import { normalizeImportedDocModel } from "./normalize";
 import { scanBalancedXml } from "./xml";
 import { mapsToWasmPackage, wasmBuildDocModelFromPackageSync } from "@extend-ai/react-docx-wasm";
 import type { OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
@@ -69,7 +69,7 @@ function drawingPath({ image, paragraphId }: CachedDrawing): string | undefined 
 
 function indexDrawings(pkg: OoxmlPackage): DrawingIndex {
   const index: DrawingIndex = new Map();
-  const model = normalizeDocModel(wasmBuildDocModelFromPackageSync(mapsToWasmPackage(pkg)) as DocModel);
+  const model = normalizeImportedDocModel(wasmBuildDocModelFromPackageSync(mapsToWasmPackage(pkg)) as DocModel);
   for (const drawing of cachedDrawings(model)) {
     const { owner, paragraphXml, image } = drawing;
     const story = index.get(owner) ?? { byParagraph: new Map(), byId: new Map() };

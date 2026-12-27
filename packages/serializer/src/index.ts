@@ -5,7 +5,7 @@ import { prepareImageEdits } from "./image-edits";
 import { noteOrder, withNoteParts } from "./note-parts";
 import { withHeadingStyles } from "./heading-styles";
 import { withLists } from "./numbering";
-import { bodyRanges } from "./body-ranges";
+import { storyBlocks } from "./story-blocks";
 import { restoreExternalImages, withRevisionLinks, retainSourceDrawingXml, type DocModel, type ImageRunNode } from "@extend-ai/react-docx-doc-model";
 import { packageToArrayBuffer, parseDocx, type OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import { initWasm, wasmCanPreserveImagePaintSource, mapsToWasmPackage, wasmModelToDocumentXml, wasmSerializeDocx } from "@extend-ai/react-docx-wasm";
@@ -29,7 +29,7 @@ export async function modelToDocumentXml(
   model = restoreExternalImages(model);
   const { pkg, snapshot, images, notes } = prepareExport(model, basePackage);
   const xml = await wasmModelToDocumentXml(snapshot, pkg ? mapsToWasmPackage(pkg) : undefined);
-  return notes.restore(images.restore(bodyRanges(model, pkg)?.restore(xml) ?? xml));
+  return notes.restore(images.restore(storyBlocks(model, pkg).restore(xml)));
 }
 
 export async function serializeDocModel(
@@ -50,13 +50,13 @@ export async function serializeDocx(
   const { pkg, snapshot, images, notes } = prepareExport(model, basePackage);
   const source = preserveStoryNamespaces(snapshot, await withNoteParts(snapshot, pkg));
   const bytes = await wasmSerializeDocx(snapshot, source ? mapsToWasmPackage(source) : undefined);
-  const ranges = bodyRanges(model, source);
+  const stories = storyBlocks(model, source);
   const comments = hasCommentEdits(model);
-  if (!ranges && !images.active && !notes.active && !comments) return bytes;
+  if (!stories.active && !images.active && !notes.active && !comments) return bytes;
   const result = await parseDocx(bytes);
   let changed = false;
   for (const [name, part] of result.parts) {
-    let content = name === ranges?.name ? ranges.restore(part.content) : part.content;
+    let content = stories.restore(part.content, name);
     if (images.active) content = images.restore(content);
     if (notes.active) content = notes.restore(content, name);
     if (content !== part.content) {

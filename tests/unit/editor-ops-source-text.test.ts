@@ -336,15 +336,17 @@ describe("where typed text goes", () => {
     await expectSavedAsHeld(next, pkg);
   });
 
-  it("falls back on writing the paragraph afresh for a formatting it does not have", async () => {
-    const { model } = await loadDocx(TWO_RUNS + p("Last"));
+  it("writes text in a formatting the paragraph does not have in a run of its own", async () => {
+    const { model, pkg } = await loadDocx(TWO_RUNS + p("Last"));
     const next = replaceRange(model, 2, 2, "x", {
-      insertedStyle: { underline: true },
+      insertedStyle: { italic: false, underline: true },
     });
-    // As before this change: the text is right, the markup is given up.
     expect(textOf(paragraphAt(next))).toBe("Thxin bold");
-    expect(paragraphAt(next).sourceXml).toBeUndefined();
+    expect(paragraphAt(next).sourceXml).toContain(
+      '<w:r><w:rPr><w:i w:val="0"/><w:iCs w:val="0"/><w:u w:val="single"/></w:rPr><w:t>x</w:t></w:r>'
+    );
     expect(runTexts(paragraphAt(next))).toEqual(["Th", "x", "in ", "bold"]);
+    await expectSavedAsHeld(next, pkg);
   });
 
   it("extends a link when typing at its end, and keeps the link element", async () => {
@@ -877,15 +879,18 @@ describe("typing around content that is not text", () => {
   });
 
   it.each([
-    ["a field's result", field("PAGE", run("12")), "12", "132"],
-    ["a placeholder", control('<w:alias w:val="N"/><w:showingPlcHdr/>', "Click"), "Click", "Clock"],
-    ["text that comes from data", control('<w:alias w:val="N"/><w15:dataBinding w:xpath="/a" w:storeItemID="{0}"/>', "Bound"), "Bound", "Round"],
-    ["text that is locked", control('<w:alias w:val="N"/><w:lock w:val="sdtContentLocked"/>', "Fixed"), "Fixed", "Mixed"],
-  ])("leaves an edit inside %s to the editor as before", async (_name, kept, from, to) => {
-    const { model } = await loadDocx(`<w:p>${run("Before ")}${kept}${run(" after")}</w:p>` + p("Last"));
+    // Word would work the field out again over what was typed.
+    ["a field's result", field("PAGE", run("12")), "12", "132", run("132")],
+    ["a field inside another's result", field("REF a", run("See ") + field("PAGE", run("12"))), "12", "132", run("See ") + run("132")],
+    ["a placeholder", control('<w:alias w:val="N"/><w:showingPlcHdr/>', "Click"), "Click", "Clock", control('<w:alias w:val="N"/>', "Clock")],
+    ["text that comes from data", control('<w:alias w:val="N"/><w15:dataBinding w:xpath="/a" w:storeItemID="{0}"/>', "Bound"), "Bound", "Round", control('<w:alias w:val="N"/>', "Round")],
+    ["text that is locked", control('<w:alias w:val="N"/><w:lock w:val="sdtContentLocked"/>', "Fixed"), "Fixed", "Mixed", control('<w:alias w:val="N"/>', "Mixed")],
+  ])("makes ordinary text of %s when it is edited, and keeps the rest", async (_name, kept, from, to, left) => {
+    const around = (inside: string): string =>
+      `<w:p><w:pPr><w:bidi/></w:pPr><w:bookmarkStart w:id="1" w:name="mark"/>${run("Before ")}${inside}${run(" after ")}${field("DATE", run("today"))}<w:bookmarkEnd w:id="1"/></w:p>`;
+    const { model, pkg } = await loadDocx(around(kept) + p("Last"));
     const next = edit(model, (text) => text.replace(from, to));
-    expect(shown(next)).toBe(`Before ${to} after`);
-    expect(paragraphAt(next).sourceXml).toBeUndefined();
+    expect(await saved(next, pkg)).toBe(around(left));
   });
 
   it("keeps controls and equations that stand in one paragraph on the page", async () => {

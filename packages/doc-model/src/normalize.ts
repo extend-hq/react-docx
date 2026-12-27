@@ -11,12 +11,14 @@ import type {
 } from "./types";
 import { decodeXmlText } from "./xml";
 import { normalizeCellShading } from "./table-shading";
+import { readTextDirection } from "./text-direction";
 import { invalidateFormFieldSource, resolveFormFieldSourcePreview } from "./form-field";
 import { imageDataSource, isOpenDocumentModel } from "./opendocument";
 import { extractDocumentReviewSync } from "./review";
 
 interface NormalizeContext {
   invalidated: Set<object>;
+  decodeStyleAttributes: boolean;
   /** OpenDocument images have no `src`; it is built from their bytes. */
   fillImageSources: boolean;
 }
@@ -163,7 +165,16 @@ function normalizeDocNode(node: DocNode, context: NormalizeContext): DocNode {
       ...(stateChanged ? { sourceXml: undefined, sourceTextPatch: undefined } : {}),
       children
     };
+    const style = normalized.style;
+    if (context.decodeStyleAttributes && (style?.styleId?.includes("&") || style?.styleName?.includes("&"))) {
+      normalized.style = {
+        ...style,
+        styleId: style.styleId && decodeXmlText(style.styleId),
+        styleName: style.styleName && decodeXmlText(style.styleName),
+      };
+    }
     normalizeFontNames(normalized);
+    readTextDirection(normalized);
     normalizeTrackedHighlights(normalized);
     if (stateChanged) invalidated.add(normalized);
     return normalized;
@@ -215,10 +226,21 @@ export function notesInReferenceOrder(
 }
 
 export function normalizeDocModel(model: DocModel): DocModel {
+  return normalizeModel(model, false);
+}
+
+/** Only the raw Word import still has XML entities in paragraph style attributes. */
+export function normalizeImportedDocModel(model: DocModel): DocModel {
+  return normalizeModel(model, !isOpenDocumentModel(model));
+}
+
+function normalizeModel(model: DocModel, decodeStyleAttributes: boolean): DocModel {
   const context: NormalizeContext = {
     invalidated: new Set<object>(),
+    decodeStyleAttributes,
     fillImageSources: isOpenDocumentModel(model),
   };
+  const { defaultParagraphStyleId, paragraphStyles } = model.metadata;
   const normalize = (node: DocNode): DocNode => normalizeDocNode(node, context);
   const notes = (kind: "footnote" | "endnote") => {
     const definitions = model.metadata[`${kind}s`];
@@ -232,6 +254,15 @@ export function normalizeDocModel(model: DocModel): DocModel {
     nodes: model.nodes.map(normalize),
     metadata: {
       ...model.metadata,
+      defaultParagraphStyleId: decodeStyleAttributes && defaultParagraphStyleId
+        ? decodeXmlText(defaultParagraphStyleId) : defaultParagraphStyleId,
+      paragraphStyles: decodeStyleAttributes ? paragraphStyles.map((style) => ({
+        ...style,
+        id: decodeXmlText(style.id),
+        name: decodeXmlText(style.name),
+        basedOnId: style.basedOnId && decodeXmlText(style.basedOnId),
+        nextStyleId: style.nextStyleId && decodeXmlText(style.nextStyleId),
+      })) : paragraphStyles,
       headerSections: model.metadata.headerSections.map((section) => ({
         ...section,
         nodes: section.nodes.map(normalize)

@@ -548,7 +548,7 @@ function styleFromRunXml(runXml: string): TextStyle | undefined {
     fontThemeEastAsia: fonts
       ? xmlAttribute(fonts, "w:eastAsiaTheme")
       : undefined,
-    fontThemeCs: fonts ? xmlAttribute(fonts, "w:csTheme") : undefined,
+    fontThemeCs: fonts ? xmlAttribute(fonts, "w:cstheme") : undefined,
     fontHint: fonts ? xmlAttribute(fonts, "w:hint") : undefined,
     language: language ? xmlAttribute(language, "w:val") : undefined,
     languageEastAsia: language
