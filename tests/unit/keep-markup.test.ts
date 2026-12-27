@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   buildDocModel,
   cloneDocModel,
+  extractDocumentReview,
+  normalizeDocModel,
   orderProperties,
+  setXmlAttribute,
   withProperties,
+  xmlAttribute,
   type DocModel,
   type ParagraphNode,
   type TableNode,
@@ -22,9 +26,15 @@ import {
 import { packageToArrayBuffer, parseDocx, type OoxmlPackage } from "@extend-ai/react-docx-ooxml-core";
 import { modelToDocumentXml, serializeDocModel } from "@extend-ai/react-docx-serializer";
 import { W_NS, bodyTexts, loadDocx, p, reopen, savedBody, table, type DocxParts } from "./document-fixtures";
+import { captureEditor } from "./editor-fixtures";
 
 const run = (text: string, properties = ""): string =>
   `<w:r>${properties ? `<w:rPr>${properties}</w:rPr>` : ""}<w:t xml:space="preserve">${text}</w:t></w:r>`;
+const tracked = (id: number, text: string): string => {
+  const prior = '<w:rPr><w:u w:val="single"/></w:rPr>';
+  const change = `<w:rPrChange w:id="${id}" w:author="A" w:date="2026-01-01T00:00:00Z">${prior}</w:rPrChange>`;
+  return `<w:p>${run(text, "<w:i/>" + change)}</w:p>`;
+};
 const mark = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`;
 const field = (instruction: string, result: string): string =>
   `${mark("begin")}<w:r><w:instrText xml:space="preserve"> ${instruction} </w:instrText></w:r>${mark("separate")}${result}${mark("end")}`;
@@ -146,12 +156,67 @@ describe("formatting a paragraph", () => {
     expect(await saved(next, pkg)).toContain('<w:spacing w:val="20"/>');
   });
 
+  it("escapes quoted font names and style IDs in a saved selection", async () => {
+    const { model } = await loadDocx(`<w:p><w:bookmarkStart w:id="1" w:name="a"/>${run("text")}<w:bookmarkEnd w:id="1"/></w:p>`);
+    const editor = captureEditor(model);
+    const location = { kind: "paragraph", nodeIndex: 0 } as const;
+    editor.setActiveTextRange({ start: { location, offset: 0 }, end: { location, offset: 4 } });
+    editor.setFontFamily('"A & B"');
+    editor.setParagraphStyle('Title "A"');
+    const pkg = await parseDocx(await editor.getDocxBytes());
+    const xml = pkg.parts.get("word/document.xml")!.content;
+    expect(xml).toContain('<w:pStyle w:val="Title &quot;A&quot;"/>');
+    for (const slot of ["ascii", "hAnsi", "cs"]) {
+      expect(xml).toContain(`w:${slot}="&quot;A &amp; B&quot;"`);
+    }
+    expect(xml).toContain('<w:bookmarkStart w:id="1" w:name="a"/>');
+    const read = paragraphAt(await buildDocModel(pkg));
+    expect(read.style?.styleId).toBe('Title "A"');
+    expect(read.children[0]).toMatchObject({ text: "text", style: { fontFamily: '"A & B"' } });
+  });
+
   it("keeps the format of a tracked change of formatting last, and its record", async () => {
     const change = '<w:rPrChange w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange>';
     const { model, pkg } = await loadDocx(`<w:p>${run("text", `<w:i/>${change}`)}</w:p>`);
     expect(await saved(toggleRunStyleFlag(model, 0, 0, "bold"), pkg)).toBe(
       `<w:p>${run("text", `<w:b/><w:bCs/><w:i/>${change}`)}</w:p>`
     );
+  });
+
+  it("keeps distinct revision IDs and prior formatting when a tracked run is split", async () => {
+    const { model } = await loadDocx(tracked(7, "before word after") + tracked(0, "other") + table([[tracked(1, "cell")]]));
+    const editor = captureEditor(model);
+    const location = { kind: "paragraph", nodeIndex: 0 } as const;
+    editor.setActiveTextRange({ start: { location, offset: 7 }, end: { location, offset: 11 } });
+    editor.toggleBold();
+    const pkg = await parseDocx(await editor.getDocxBytes());
+    const reopened = await buildDocModel(pkg);
+    expect(boldOf(paragraphAt(reopened))).toBe("before WORD after");
+    const { revisions } = await extractDocumentReview(reopened);
+    const ids = revisions.map((revision) => revision.sourceId);
+    expect(ids).toHaveLength(5);
+    expect(ids.every((id) => id !== undefined && /^\d+$/.test(id))).toBe(true);
+    expect(new Set(ids).size).toBe(5);
+    expect(ids[0]).toBe("7");
+    expect(ids.slice(-2)).toEqual(["0", "1"]);
+    for (const revision of revisions) {
+      expect(revision).toMatchObject({
+        kind: "formatting", author: "A", date: "2026-01-01T00:00:00Z",
+        properties: { before: [{ name: "w:u", attributes: { "w:val": "single" } }] },
+      });
+    }
+  });
+
+  it("reserves IDs across the document when typing in a different format", async () => {
+    const { model, pkg } = await loadDocx(tracked(7, "abc") + tracked(0, "other") + table([[tracked(1, "cell")]]));
+    const next = updateParagraphText(model, 0, "aXbc", {
+      insertedStyle: { bold: true, italic: true },
+      preserveTextRevisions: true,
+    });
+    const read = (await reopen(next, pkg)).model;
+    expect(boldOf(paragraphAt(read))).toBe("aXbc");
+    const { revisions } = await extractDocumentReview(read);
+    expect(new Set(revisions.map((revision) => revision.sourceId)).size).toBe(5);
   });
 
   it("writes typed text with the formatting that was picked for it", async () => {
@@ -238,6 +303,22 @@ const STYLES: DocxParts = {
 };
 
 describe("another style for a paragraph", () => {
+  it("decodes imported style references exactly once, including the default and following style", async () => {
+    const encoded = "Title &quot;A&quot; &amp;quot;";
+    const id = 'Title "A" &quot;';
+    const styles = `<w:styles xmlns:w="${W_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="${encoded}">` +
+      `<w:name w:val="${encoded}"/><w:next w:val="${encoded}"/></w:style></w:styles>`;
+    const { model, pkg } = await loadDocx(p("text", `<w:pStyle w:val="${encoded}"/>`), {
+      ...STYLES, parts: { "word/styles.xml": styles },
+    });
+    const normalized = normalizeDocModel(model);
+    expect(normalized.metadata.defaultParagraphStyleId).toBe(id);
+    expect(normalized.metadata.paragraphStyles[0]).toMatchObject({ id, name: id, nextStyleId: id });
+    expect(paragraphAt(normalized).style).toMatchObject({ styleId: id, styleName: id });
+    const next = setParagraphAlignment(normalized, 0, "center");
+    expect(paragraphAt((await reopen(next, pkg)).model).style?.styleId).toBe(id);
+  });
+
   it("shows text the way the saved file will", async () => {
     const content = `${run("plain ")}${run("small", '<w:sz w:val="16"/>')}`;
     const { model, pkg } = await loadDocx(`<w:p>${content}</w:p>` + p("Last"), STYLES);
@@ -350,6 +431,14 @@ describe("content controls around paragraphs", () => {
 });
 
 describe("markup written afresh", () => {
+  it("escapes both quote delimiters when replacing an attribute", () => {
+    const value = `A & "B" <'C'>`;
+    for (const quote of ["'", '"']) {
+      const tag = setXmlAttribute(`<w:pStyle w:val=${quote}old${quote}/>`, "w:val", value);
+      expect(xmlAttribute(tag, "w:val")).toBe(value);
+    }
+  });
+
   it("has its properties in the order of the schema, by the right names", async () => {
     const { model, pkg } = await loadDocx(
       `<w:p>${run("text", '<w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:cstheme="minorBidi"/><w:b/><w:color w:val="FF0000"/><w:sz w:val="20"/><w:u w:val="single"/><w:lang w:val="en-GB"/>')}</w:p>${p("kept", '<w:jc w:val="center"/><w:keepNext/>')}`

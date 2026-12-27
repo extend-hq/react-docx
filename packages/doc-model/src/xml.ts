@@ -269,6 +269,9 @@ export function setXmlAttribute(
   name: string,
   value: string | undefined
 ): string {
+  const escaped = value === undefined ? undefined : escapeXmlText(value)
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
   let cursor = 1;
   while (cursor < openTag.length) {
     while (cursor < openTag.length && /[^\s]/.test(openTag[cursor] ?? "")) {
@@ -313,7 +316,7 @@ export function setXmlAttribute(
       if (value === undefined) {
         return openTag.slice(0, nameStart).trimEnd() + openTag.slice(valueEnd + 1);
       }
-      return `${openTag.slice(0, valueStart)}${value}${openTag.slice(
+      return `${openTag.slice(0, valueStart)}${escaped}${openTag.slice(
         valueEnd
       )}`;
     }
@@ -328,7 +331,7 @@ export function setXmlAttribute(
   if (openTag[insertAt - 1] === "/") {
     insertAt -= 1;
   }
-  return `${openTag.slice(0, insertAt)} ${name}="${value}"${openTag.slice(
+  return `${openTag.slice(0, insertAt)} ${name}="${escaped}"${openTag.slice(
     insertAt
   )}`;
 }

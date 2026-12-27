@@ -7,7 +7,7 @@ import {
   type DocxParseOptions
 } from "@extend-ai/react-docx-wasm";
 
-import { normalizeDocModel } from "./normalize";
+import { normalizeImportedDocModel } from "./normalize";
 import type { DocModel } from "./types";
 
 export * from "./types";
@@ -49,7 +49,7 @@ export async function buildDocModel(pkg: OoxmlPackage, options?: DocxParseOption
     warnings: pkg.warnings
   });
   const model = (await wasmBuildDocModelFromPackage(wasmPackage, options)) as DocModel;
-  return normalizeDocModel(model);
+  return normalizeImportedDocModel(model);
 }
 
 export async function buildDocModelFromBytes(bytes: ArrayBuffer | Uint8Array, options?: DocxParseOptions): Promise<{
@@ -62,7 +62,7 @@ export async function buildDocModelFromBytes(bytes: ArrayBuffer | Uint8Array, op
   const builtAt = performance.now();
   const { parts, binaryAssets, warnings } = wasmPackageToMaps(result.package);
   const pkg = { parts, binaryAssets, ...(warnings.length > 0 ? { warnings } : {}) };
-  const model = normalizeDocModel(result.model as DocModel);
+  const model = normalizeImportedDocModel(result.model as DocModel);
   const finishedAt = performance.now();
   const buildModelMs = result.timings.buildModelMs + finishedAt - builtAt;
   return {

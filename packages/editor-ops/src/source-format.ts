@@ -1,11 +1,11 @@
 import {
   directChildElements,
-  escapeXmlText,
   scanBalancedXml,
   setXmlAttribute,
   withProperties,
   writtenAlignment,
   xmlAttribute,
+  type DocNode,
   type ParagraphBorderSet,
   type ParagraphIndent,
   type ParagraphNode,
@@ -135,11 +135,9 @@ function runChanges(
     const family = after?.fontFamily;
     const held = FONT_SLOTS.some((slot) => after?.[`fontFamily${slot}`] || after?.[`fontTheme${slot}`]);
     if (!family || (held && family === before?.fontFamily)) return undefined;
-    const name = escapeXmlText(family);
-    changes.set(
-      "w:rFonts",
-      `<w:rFonts w:ascii="${name}" w:hAnsi="${name}" w:cs="${name}"/>`
-    );
+    changes.set("w:rFonts", withAttributes(undefined, "w:rFonts", [
+      ["w:ascii", family], ["w:hAnsi", family], ["w:cs", family],
+    ]));
   }
   return changes;
 }
@@ -245,7 +243,7 @@ function paragraphChanges(
   const restyled = keys.includes("styleId");
   for (const key of keys) {
     if (key === "styleId") {
-      changes.set("w:pStyle", after?.styleId && `<w:pStyle w:val="${escapeXmlText(after.styleId)}"/>`);
+      changes.set("w:pStyle", after?.styleId && setXmlAttribute("<w:pStyle/>", "w:val", after.styleId));
       changes.set("w:outlineLvl", undefined);
     } else if (restyled && FROM_NEW_STYLE.test(key)) {
       continue;
@@ -331,8 +329,38 @@ function stretchesOf(
 
 const sameChanges = (left: Changes, right: Changes): boolean => same([...left], [...right]);
 
+/** Reserve existing IDs across the story only if a tracked run actually splits. */
+export function createRevisionIdAllocator(nodes: readonly DocNode[]): () => string {
+  let used: Set<number> | undefined;
+  let next = 0;
+  function collect(node: DocNode): void {
+    const xml = node.sourceXml;
+    if (!xml && node.type === "table") {
+      for (const row of node.rows) for (const cell of row.cells) cell.nodes.forEach(collect);
+    }
+    if (!xml?.includes("w:id")) return;
+    for (const element of scanBalancedXml(xml).elements) {
+      if (!element.openTag.includes("w:id")) continue;
+      const id = xmlAttribute(element.openTag, "w:id");
+      if (id !== undefined) used!.add(Number(id));
+    }
+  }
+  return () => {
+    if (!used) {
+      used = new Set();
+      nodes.forEach(collect);
+    }
+    while (used.has(next)) next++;
+    return String(next++);
+  };
+}
+
 /** Formats a paragraph's text by writing into the runs that hold it. */
-function formatRuns(source: ParagraphNode, after: ParagraphNode): ParagraphNode | undefined {
+function formatRuns(
+  source: ParagraphNode,
+  after: ParagraphNode,
+  nextRevisionId: () => string
+): ParagraphNode | undefined {
   const xml = source.sourceXml!;
   const text = source.children.map(shownText).join("");
   if (after.children.map(shownText).join("") !== text) return undefined;
@@ -456,7 +484,16 @@ function formatRuns(source: ParagraphNode, after: ParagraphNode): ParagraphNode 
       if (last && sameChanges(last.changes, changes)) last.xml += part.xml;
       else groups.push({ changes, xml: part.xml });
     }
-    const formatted = groups.map((group) => withProperties(written, "w:rPr", group.changes));
+    const revision = groups.length > 1 && properties &&
+      directChildElements(scan, properties).find((child) => child.tagName === "w:rPrChange");
+    const formatted = groups.map((group, index) => {
+      // The first piece keeps its ID. Each additional piece retains the same history.
+      if (index > 0 && revision) {
+        const open = setXmlAttribute(revision.openTag, "w:id", nextRevisionId());
+        group.changes.set("w:rPrChange", open + xml.slice(revision.openEnd, revision.end));
+      }
+      return withProperties(written, "w:rPr", group.changes);
+    });
     if (formatted.some((value) => value === undefined)) return undefined;
     if (groups.length === 1) {
       edits.push({
@@ -502,7 +539,8 @@ function replaced(xml: string, edits: Array<{ start: number; end: number; xml: s
  */
 export function formatParagraphSource(
   before: ParagraphNode,
-  after: ParagraphNode
+  after: ParagraphNode,
+  nextRevisionId = createRevisionIdAllocator([before])
 ): ParagraphNode | undefined {
   if (!before.sourceXml || before.commentRanges?.length) return undefined;
   startStyleComparison();
@@ -520,7 +558,7 @@ export function formatParagraphSource(
       sourceRunProvenance: provenanceOf(patched.runs),
     };
   }
-  const formatted = formatRuns(source, after);
+  const formatted = formatRuns(source, after, nextRevisionId);
   const xml = formatted && withParagraphChanges(formatted.sourceXml!, before.style, after.style);
   if (!xml) return undefined;
   return {

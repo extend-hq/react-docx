@@ -112,6 +112,7 @@ import {
   acceptParagraphRevision,
   commitParagraphFormatting,
   createParagraphComment,
+  createRevisionIdAllocator,
   planTableGridColumnDeletion,
   planTableGridColumnInsertion,
   rejectParagraphRevision,
@@ -32189,6 +32190,7 @@ export function useDocxEditor(
       if (hasExpandedRange && textRangeSnapshot) {
         applyModelChange((current) => {
           const next = cloneDocModel(current);
+          const nextRevisionId = createRevisionIdAllocator(current.nodes);
           const normalizedRange = normalizeTextRange(textRangeSnapshot);
           const rangeParagraphs = paragraphRangeForMutate(
             next,
@@ -32224,7 +32226,7 @@ export function useDocxEditor(
               continue;
             }
 
-            commitParagraphFormatting(before, paragraph, tableNode);
+            commitParagraphFormatting(before, paragraph, tableNode, nextRevisionId);
             changed = true;
           }
 

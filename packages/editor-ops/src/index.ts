@@ -1,5 +1,5 @@
 import { clearOf, editParagraphSourceText, replaceRunTexts, shownText } from "./source-text";
-import { formatParagraphSource } from "./source-format";
+import { createRevisionIdAllocator, formatParagraphSource } from "./source-format";
 import { decodeXmlText, directChildElements, escapeXmlText, formFieldDisplayValue, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
 import type {
   DocModel,
@@ -69,7 +69,7 @@ export interface UpdateTextOptions {
 }
 
 export { currentParagraphXml, pendingTextInsertions, provenanceOf } from "./source-text";
-export { formatParagraphSource, withTextInParagraphStyle } from "./source-format";
+export { createRevisionIdAllocator, formatParagraphSource, withTextInParagraphStyle } from "./source-format";
 
 function paragraphFromText(
   text: string,
@@ -459,6 +459,7 @@ function editTextWithinColumnRun(
 function updatedParagraphNodeText(
   source: ParagraphNode,
   text: string,
+  nextRevisionId: () => string,
   options?: UpdateTextOptions
 ): ParagraphNode {
   const original = paragraphEditableText(source);
@@ -497,7 +498,7 @@ function updatedParagraphNodeText(
         options.preserveTextRevisions,
         options.inheritReplacedRun
       );
-      const formatted = typed && formatParagraphSource(typed, paragraph);
+      const formatted = typed && formatParagraphSource(typed, paragraph, nextRevisionId);
       if (formatted) return formatted;
     }
     paragraph.sourceXml = undefined;
@@ -1216,7 +1217,7 @@ export function updateParagraphText(
     return { ...model, nodes: [...model.nodes] };
   }
 
-  const paragraph = updatedParagraphNodeText(source, text, options);
+  const paragraph = updatedParagraphNodeText(source, text, createRevisionIdAllocator(model.nodes), options);
 
   const nextNodes = [...model.nodes];
   nextNodes[index] = paragraph;
@@ -1293,11 +1294,13 @@ export function updateTableCellText(
 
   let changed = false;
   let retainedEverySourcePatch = true;
+  const nextRevisionId = createRevisionIdAllocator(model.nodes);
   paragraphEntries.forEach(({ node: paragraph, nodeIndex }, paragraphIndex) => {
     const paragraphText = incomingParagraphTexts[paragraphIndex] ?? "";
     const updatedParagraph = updatedParagraphNodeText(
       paragraph,
       paragraphText,
+      nextRevisionId,
       options
     );
     if (updatedParagraph === paragraph) {
@@ -1379,6 +1382,7 @@ export function updateTableCellParagraphText(
   const updatedParagraph = updatedParagraphNodeText(
     sourceParagraph,
     text,
+    createRevisionIdAllocator(model.nodes),
     options
   );
   cell.nodes[sourceParagraphNodeIndex] = updatedParagraph;
@@ -1421,6 +1425,7 @@ export function updateTableCellParagraphTextRecursive(
   const updatedParagraph = updatedParagraphNodeText(
     sourceParagraph,
     text,
+    createRevisionIdAllocator(model.nodes),
     options
   );
   return replaceTableCellParagraph(model, tableIndex, rowIndex, cellIndex, sourceParagraph, updatedParagraph);
@@ -1528,9 +1533,10 @@ export function replaceTableCellParagraph(
 export function commitParagraphFormatting(
   before: ParagraphNode,
   paragraph: ParagraphNode,
-  table?: TableNode
+  table?: TableNode,
+  nextRevisionId = createRevisionIdAllocator([table ?? before])
 ): void {
-  keepParagraphSource(before, paragraph, formatParagraphSource(before, paragraph), table);
+  keepParagraphSource(before, paragraph, formatParagraphSource(before, paragraph, nextRevisionId), table);
 }
 
 /** Puts a paragraph's changed markup, if there is any, in it and its table. */
