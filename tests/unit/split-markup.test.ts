@@ -11,7 +11,8 @@ import {
   type XmlElementRange,
 } from "@extend-ai/react-docx-doc-model";
 import { parseDocx } from "@extend-ai/react-docx-ooxml-core";
-import type { DocxEditorController } from "../../packages/react-viewer/src/editor";
+import { serializeDocModel } from "@extend-ai/react-docx-serializer";
+import { getDocxEditorStore, type DocxEditorController } from "../../packages/react-viewer/src/editor";
 import { LANDSCAPE, W_NS, loadDocx, p, table, type DocxParts } from "./document-fixtures";
 import { captureEditor } from "./editor-fixtures";
 
@@ -94,7 +95,7 @@ function blocksOf(body: string): string[] {
 const OBJECT = new Set(["w:drawing", "w:pict", "w:object", "m:oMath", "m:oMathPara", "mc:AlternateContent"]);
 const PROPERTY = new Set(["w:pPr", "w:rPr", "w:sdtPr", "w:sdtEndPr", "w:smartTagPr", "w:customXmlPr"]);
 const MARKS = new Set([
-  "w:br", "w:tab", "w:sym", "w:fldChar", "w:commentReference", "w:bookmarkStart", "w:bookmarkEnd",
+  "w:br", "w:tab", "w:sym", "w:fldChar", "w:commentReference", "w:footnoteReference", "w:bookmarkStart", "w:bookmarkEnd",
   "w:commentRangeStart", "w:commentRangeEnd", "w:permStart", "w:permEnd",
 ]);
 const withoutIds = (xml: string): string => xml.replace(/ w:id="\d+"/g, "");
@@ -429,6 +430,81 @@ describe("a selection over several paragraphs", () => {
   });
 });
 
+const NOTES: DocxParts = {
+  parts: {
+    "word/footnotes.xml": `<w:footnotes xmlns:w="${W_NS}"><w:footnote w:id="2"><w:p><w:r><w:t>n</w:t></w:r></w:p></w:footnote></w:footnotes>`,
+  },
+  relationships: [["rId8", "footnotes", "footnotes.xml"]],
+  contentTypes: [["word/footnotes.xml", "footnotes"]],
+};
+
+const WITHOUT_TEXT: Array<[string, string]> = [
+  ["a footnote mark", '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="2"/></w:r>'],
+  ["a tracked deletion", `<w:del w:id="6" ${WHO}>${gone("GONE")}</w:del>`],
+  ["an empty bookmark", bookmark("")],
+  ["a field without a result", `${mark("begin")}<w:r><w:instrText xml:space="preserve"> TC "x" </w:instrText></w:r>${mark("end")}`],
+  ["an equation", `<m:oMath ${MATH}><m:r><m:t>x</m:t></m:r></m:oMath>`],
+  ["an embedded object", '<w:r><w:object><o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" ObjectID="_1"/></w:object></w:r>'],
+];
+
+describe("content without text where a selection starts", () => {
+  const fromStart = { start: { location: at(0), offset: 0 }, end: { location: at(1), offset: 1 } };
+
+  it.each(WITHOUT_TEXT)("keeps %s that is all the first of two joined paragraphs holds", async (_name, content) => {
+    const { model } = await load(paragraph(content) + p("Last"), NOTES);
+    const editor = captureEditor(model);
+    join(editor, 0);
+    const result = await exported(editor);
+    expect(result.blocks).toHaveLength(1);
+    expect(atoms(result.blocks[0]!)).toEqual(atoms(content + run("Last")));
+  });
+
+  it.each(WITHOUT_TEXT)("keeps %s that is all the second of two joined paragraphs holds", async (_name, content) => {
+    const { model } = await load(p("First") + paragraph(content) + p("End"), NOTES);
+    const editor = captureEditor(model);
+    join(editor, 5);
+    const result = await exported(editor);
+    expect(result.blocks).toHaveLength(2);
+    expect(atoms(result.blocks[0]!)).toEqual(atoms(run("First") + content));
+  });
+
+  // The editor shows a formula as a picture, and puts text typed into a
+  // paragraph that holds nothing else in front of it.
+  const typedInto = (content: string, typed: string): string =>
+    content.startsWith("<m:oMath") ? typed + content : content + typed;
+  const BOLD = "<w:b/><w:bCs/>";
+
+  it.each(WITHOUT_TEXT)("keeps %s before a selection over two paragraphs, deleted or typed over", async (_name, content) => {
+    const source = paragraph(content + run("abc", BOLD)) + p("Last");
+    const { model } = await load(source, NOTES);
+    const deleted = captureEditor(cloneDocModel(model));
+    deleted.deleteExpandedSelection(fromStart);
+    expect(atoms((await exported(deleted)).body)).toEqual(atoms(content + run("ast")));
+
+    const typed = captureEditor(cloneDocModel(model));
+    typed.replaceExpandedSelection("X", fromStart);
+    expect(atoms((await exported(typed)).body)).toEqual(atoms(typedInto(content, run("X", BOLD)) + run("ast")));
+  });
+
+  it.each(WITHOUT_TEXT)("keeps %s before a selection in one paragraph that Enter or pasted lines replace", async (_name, content) => {
+    const { model } = await load(paragraph(content + run("abc")) + p("Last"), NOTES);
+    const split = captureEditor(cloneDocModel(model));
+    split.splitParagraphAtSelection("abc", 0, 2, at(0));
+    const [before, after] = (await exported(split)).blocks;
+    expect(atoms(before!)).toEqual(atoms(content));
+    expect(atoms(after!)).toEqual(atoms(run("c")));
+
+    const pasted = captureEditor(cloneDocModel(model));
+    pasted.splitParagraphAtSelection("abc", 0, 2, at(0), at(0), ["X", "Y"]);
+    const [first, second] = (await exported(pasted)).blocks;
+    // The editor picks the look of what is pasted: at the start of a paragraph
+    // that is the look of its first run, a footnote mark's too.
+    const unstyled = (xml: string) => atoms(xml).map((atom) => atom.replace(/<w:rPr>.*<\/w:rPr>/, ""));
+    expect(unstyled(first!)).toEqual(unstyled(typedInto(content, run("X"))));
+    expect(unstyled(second!)).toEqual(unstyled(run("Yc")));
+  });
+});
+
 describe("Enter in a table cell", () => {
   const held = paragraph(`${run("abc")}<m:oMath ${MATH}><m:r><m:t>x</m:t></m:r></m:oMath>${run("def")}`, "<w:keepNext/>");
   const grid = table([[held, held]]).replace("<w:tblPr>", '<w:tblPr><w:tblCaption w:val="kept"/>');
@@ -605,16 +681,20 @@ describe("other ways a paragraph is cut", () => {
 
   it("leaves the other paragraphs, parts and relationships alone", async () => {
     const other = paragraph(bookmark(run("other", "<w:noProof/>")).replace(/w:id="1"/g, 'w:id="2"').replace("B1", "B2"));
-    const { model } = await load(other + paragraph(comment(run("abcdef"))) + table([["cell"]]) + p("Last"));
+    const { model, pkg } = await load(other + paragraph(comment(run("abcdef"))) + table([["cell"]]) + p("Last"));
     const editor = captureEditor(model);
-    const before = await exported(editor);
     editor.splitParagraphAtSelection("abcdef", 3, 3, at(1));
-    const result = await exported(editor);
-    expect(result.blocks[0]).toBe(other);
-    expect(result.blocks.slice(3)).toEqual([table([["cell"]]), p("Last")]);
-    expect([...result.pkg.parts.keys()].sort()).toEqual([...before.pkg.parts.keys()].sort());
-    for (const [name, part] of before.pkg.parts) {
-      if (name !== "word/document.xml") expect(result.pkg.parts.get(name)!.content, name).toBe(part.content);
+    // Saved over the package it came from, as the viewer saves a loaded file.
+    const saved = await serializeDocModel(getDocxEditorStore(editor).getModel(), pkg);
+    const document = saved.parts.get("word/document.xml")!.content;
+    const blocks = blocksOf(document.slice(document.indexOf("<w:body>") + 8, document.lastIndexOf("</w:body>")));
+    expect(blocks[0]).toBe(other);
+    expect(blocks.slice(3)).toEqual([table([["cell"]]), p("Last")]);
+    expect([...saved.parts.keys()].sort()).toEqual([...pkg.parts.keys()].sort());
+    // The serializer declares more namespaces on the root of a part it writes.
+    const held = (xml: string) => xml.replace(/<(w:\w+)\s[^>]*>/, "<$1>");
+    for (const [name, part] of pkg.parts) {
+      if (name !== "word/document.xml") expect(held(saved.parts.get(name)!.content), name).toBe(held(part.content));
     }
   });
 });

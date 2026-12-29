@@ -574,12 +574,13 @@ export function replaceParagraphRangeSource(
   let tail: ParagraphNode;
   const dropped: Array<ReturnType<typeof removed>> = [];
   if (start === end) {
-    const halves = splitParagraphSource(start, startOffset, nextRevisionId);
+    const halves = splitParagraphSource(start, startOffset, nextRevisionId,
+      endOffset > startOffset ? { selection: "start" } : {});
     if (!halves) return undefined;
     [front, tail] = halves;
     if (endOffset > startOffset) {
       const rest = splitParagraphSource(tail, endOffset - startOffset, nextRevisionId, {
-        selectionEnd: true,
+        selection: "end",
         secondIsOriginal: startOffset === 0,
       });
       if (!rest) return undefined;
@@ -589,7 +590,10 @@ export function replaceParagraphRangeSource(
   } else {
     if (unsourcedBlank(start)) front = start;
     else {
-      const halves = splitParagraphSource(start, startOffset, nextRevisionId, { secondIsOriginal: false });
+      const halves = splitParagraphSource(start, startOffset, nextRevisionId, {
+        selection: "start",
+        secondIsOriginal: false,
+      });
       if (!halves) return undefined;
       front = halves[0];
       dropped.push(removed(halves[1], true));
@@ -598,7 +602,7 @@ export function replaceParagraphRangeSource(
     if (unsourcedBlank(end)) tail = end;
     else {
       const halves = splitParagraphSource(end, endOffset, nextRevisionId, {
-        selectionEnd: true,
+        selection: "end",
         secondIsOriginal: true,
       });
       if (!halves) return undefined;

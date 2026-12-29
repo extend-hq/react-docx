@@ -143,7 +143,7 @@ function runChanges(
 }
 
 /** The element of a paragraph's properties by that name, as written. */
-function paragraphProperty(properties: string, name: string): string | undefined {
+export function paragraphProperty(properties: string, name: string): string | undefined {
   const scan = scanBalancedXml(properties);
   const root = scan.elements[0];
   const found = root && directChildElements(scan, root).find((child) => child.tagName === name);

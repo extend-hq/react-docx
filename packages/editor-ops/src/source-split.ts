@@ -21,9 +21,11 @@ import {
   xmlAttribute,
   type XmlElementRange,
 } from "@extend-ai/react-docx-doc-model";
-import { formatParagraphSource } from "./source-format";
+import { formatParagraphSource, paragraphProperty } from "./source-format";
 import {
+  OBJECTS,
   bookmarkPlaces,
+  emptyTag,
   isPlainControlProperty,
   matchesProvenance,
   openTagOf,
@@ -56,7 +58,6 @@ const PROPERTIES = new Set(["w:pPr", "w:rPr", "w:sdtPr", "w:sdtEndPr", "w:smartT
 /** Wrappers of runs that are simply closed and opened again around a cut. */
 const WRAPPERS = new Set(["w:hyperlink", "w:smartTag", "w:customXml", "w:dir", "w:bdo"]);
 const REVISIONS = new Set(["w:ins", "w:moveTo"]);
-const OBJECTS = new Set(["w:drawing", "w:pict", "w:object", "m:oMath", "m:oMathPara", "mc:AlternateContent"]);
 /** A control with one of these would have Word write over what is cut off it. */
 const BOUND_CONTROL = /^(?:w:showingPlcHdr|w:dataBinding|w15:dataBinding|w:lock)$/;
 /** Revisions of the paragraph mark, which stay with the mark. */
@@ -251,10 +252,11 @@ type Cut =
 
 /**
  * The place in the markup for an offset in the paragraph's text. Content that
- * takes up no text stays before the cut, unless the cut is the end of something
- * selected (`selectionEnd`), where it stays after it.
+ * takes up no text stays outside of what is selected: before the cut that
+ * starts a selection, after the one that ends it. Enter keeps it before the
+ * cut, except at the start of the paragraph, where all of it goes on.
  */
-function cutAt(read: Read, offset: number, selectionEnd: boolean): { cut: Cut; offset: number } | undefined {
+function cutAt(read: Read, offset: number, selection: SplitOptions["selection"]): { cut: Cut; offset: number } | undefined {
   const { units, starts, ends, root } = read;
   offset = Math.max(0, Math.min(offset, read.text.length));
   const inside = units.findIndex((_unit, index) => starts[index]! < offset && offset < ends[index]!);
@@ -282,7 +284,7 @@ function cutAt(read: Read, offset: number, selectionEnd: boolean): { cut: Cut; o
   const contentStart: Between = { container: root, index: firstContent(read, root) };
   const hasText = (index: number): boolean => ends[index]! > starts[index]!;
   let at: Between;
-  if (selectionEnd) {
+  if (selection === "end") {
     const previous = units.reduce((found, _unit, index) =>
       hasText(index) && ends[index]! <= offset ? index : found, -1);
     const element = units[previous]?.piece?.element;
@@ -297,7 +299,7 @@ function cutAt(read: Read, offset: number, selectionEnd: boolean): { cut: Cut; o
       for (const sibling of siblings) if (sibling.start >= element.start && sibling.start < end) last = sibling;
       at = afterEndMarks(read, beside(read, last, 1));
     }
-  } else if (offset === 0) {
+  } else if (offset === 0 && !selection) {
     // Everything goes on, except pictures the editor shows before the caret.
     at = contentStart;
     const firstText = units.findIndex((_unit, index) => hasText(index));
@@ -319,7 +321,7 @@ function cutAt(read: Read, offset: number, selectionEnd: boolean): { cut: Cut; o
   }
   const instruction = instructionAt(read, positionOf(read, at));
   if (instruction) {
-    if (selectionEnd) return undefined;
+    if (selection === "end") return undefined;
     at = beforeStartMarks(read, beside(read, instruction));
   }
   return { cut: { at, position: positionOf(read, at) }, offset };
@@ -462,7 +464,7 @@ const filled = (children: ParagraphChildNode[]): ParagraphChildNode[] =>
   children.filter((child) => child.type !== "text" || child.text !== "" || child.noteReference !== undefined);
 
 function paragraphXml(openTag: string, content: string): string {
-  return content ? `${openTag}${content}</w:p>` : openTag.replace(/\s*>$/, "/>");
+  return content ? `${openTag}${content}</w:p>` : emptyTag(openTag);
 }
 
 /**
@@ -516,8 +518,8 @@ function formattingFor(found: Read, like: Unit | undefined): { look: string; sty
 }
 
 export interface SplitOptions {
-  /** The cut ends a selection: content there without text goes second. */
-  selectionEnd?: boolean;
+  /** Set for the cut that starts or ends a selection. */
+  selection?: "start" | "end";
   /**
    * Whether the second half is the paragraph as it was, so that the record of
    * a change to its properties stays with it. Otherwise the first half does.
@@ -537,7 +539,7 @@ export function splitParagraphSource(
   options: SplitOptions = {}
 ): [ParagraphNode, ParagraphNode] | undefined {
   const found = read(source);
-  const place = found && cutAt(found, offset, options.selectionEnd === true);
+  const place = found && cutAt(found, offset, options.selection);
   if (!found || !place) return undefined;
   const { cut } = place;
   const { xml, units, markup } = found;
@@ -556,10 +558,7 @@ export function splitParagraphSource(
 
   // The paragraph properties: the mark stays at the end of the second half.
   const secondIsOriginal = options.secondIsOriginal ?? place.offset === 0;
-  const properties = found.pPr ? treeOf(found.pPr) : undefined;
-  const mark = properties && [...properties.byStart.values()].find((element) =>
-    element.tagName === "w:rPr" && element.parentStart === 0);
-  const markProperties = withProperties(slice(found.pPr, mark), "w:rPr", MARK_REVISIONS);
+  const markProperties = withProperties(paragraphProperty(found.pPr, "w:rPr") ?? "", "w:rPr", MARK_REVISIONS);
   const firstProperties = markProperties === undefined ? undefined : withProperties(
     found.pPr,
     "w:pPr",
@@ -731,14 +730,6 @@ function contentWithoutEmptyRuns(found: Read): string {
     .join("");
 }
 
-/** A named child of the paragraph properties, as written. */
-function propertyOf(pPr: string, name: string): string | undefined {
-  const tree = pPr ? treeOf(pPr) : undefined;
-  const found = tree && [...tree.byStart.values()].find((element) =>
-    element.tagName === name && element.parentStart === 0);
-  return found ? slice(pPr, found) : undefined;
-}
-
 /**
  * Two paragraphs as one, in their markup: the content of the first, what has to
  * stay of the removed content between them, and the content of the second. The
@@ -767,10 +758,10 @@ export function joinParagraphSources(
     properties = b.pPr;
   } else if (second) {
     const mark = b
-      ? propertyOf(b.pPr, "w:rPr")
-      : withProperties(propertyOf(a.pPr, "w:rPr") ?? "", "w:rPr", MARK_REVISIONS) || undefined;
+      ? paragraphProperty(b.pPr, "w:rPr")
+      : withProperties(paragraphProperty(a.pPr, "w:rPr") ?? "", "w:rPr", MARK_REVISIONS) || undefined;
     properties = withProperties(a.pPr, "w:pPr", new Map([
-      ["w:sectPr", b && propertyOf(b.pPr, "w:sectPr")],
+      ["w:sectPr", b && paragraphProperty(b.pPr, "w:sectPr")],
       ["w:rPr", mark],
     ]));
   } else {
@@ -855,8 +846,8 @@ export function withStyleOfItsOwn(
   const root = tree?.byStart.get(0);
   if (!xml || !tree || !root) return paragraph;
   const pPr = slice(xml, tree.children(root).find((child) => child.tagName === "w:pPr"));
-  const section = propertyOf(pPr, "w:sectPr");
-  const mark = propertyOf(pPr, "w:rPr") ?? "";
+  const section = paragraphProperty(pPr, "w:sectPr");
+  const mark = paragraphProperty(pPr, "w:rPr") ?? "";
   const marks = mark ? treeOf(mark) : undefined;
   const revisions = marks?.children(marks.byStart.get(0)!)
     .filter((child) => MARK_REVISIONS.has(child.tagName))

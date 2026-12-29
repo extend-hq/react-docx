@@ -51,7 +51,7 @@ const NOT_EDITED_IN_PLACE = new Set([
 ]);
 
 /** Content kept whole, whatever is in it, while the text around it changes. */
-const OBJECTS = new Set([
+export const OBJECTS = new Set([
   "w:drawing",
   "w:pict",
   "w:object",
@@ -803,7 +803,7 @@ export function openTagOf(element: XmlElementRange): string {
  * with it that way in any case, and the markup held here should be what the
  * file says.
  */
-function emptyTag(openTag: string): string {
+export function emptyTag(openTag: string): string {
   return openTag.replace(/\s*\/?>$/, "/>");
 }
 
