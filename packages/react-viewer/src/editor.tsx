@@ -107,6 +107,7 @@ import {
   type TableNode,
   type TableRowStyle,
   type TextRunNode,
+  type TextStyle,
 } from "@extend-ai/react-docx-doc-model";
 import {
   acceptParagraphRevision,
@@ -118,6 +119,9 @@ import {
   rejectParagraphRevision,
   setCommentResolved as setCommentResolvedInModel,
   splitParagraphChildrenAtTextOffsets,
+  replaceParagraphRangeSource,
+  replaceTableSourceParagraphs,
+  withStyleOfItsOwn,
   tableCellPhysicalGridRange,
   tableCellsIntersectingGridRange,
   tablePhysicalGridColumnCount,
@@ -24918,6 +24922,82 @@ function reResolveTextAfterStyleChange(
   return restyled;
 }
 
+/**
+ * Writes the paragraphs that took the place of some in a table cell into the
+ * table's original markup. `location` is the first of those replaced.
+ */
+function keptInTableSource(
+  before: DocModel,
+  table: TableNode,
+  location: ParagraphLocationInCell,
+  endParagraphIndex: number,
+  paragraphs: readonly ParagraphNode[]
+): boolean {
+  const source = before.nodes[location.tableIndex] as TableNode;
+  const replaced = source.rows[location.rowIndex]!.cells[location.cellIndex]!.nodes
+    .slice(location.paragraphIndex, endParagraphIndex + 1) as ParagraphNode[];
+  return replaceTableSourceParagraphs(source, table, replaced, paragraphs);
+}
+
+/**
+ * Puts a selection over several paragraphs of the body, or of one table cell,
+ * into their original markup as one paragraph. Returns false, and leaves the
+ * model alone, when that cannot be done.
+ */
+function joinRangeInSource(
+  before: DocModel,
+  model: DocModel,
+  start: DocxTextRangeLocation,
+  end: DocxTextRangeLocation,
+  offsets: { startOffset: number; endOffset: number },
+  text: string,
+  style: TextStyle | undefined,
+  keepEndProperties: boolean
+): boolean {
+  let nodes: Array<DocModel["nodes"][number] | TableCellContentNode> = model.nodes;
+  let table: TableNode | undefined;
+  let from: number;
+  let to: number;
+  if (start.kind === "paragraph" && end.kind === "paragraph") {
+    from = start.nodeIndex;
+    to = end.nodeIndex;
+  } else if (start.kind === "table-cell" && end.kind === "table-cell" &&
+      start.tableIndex === end.tableIndex && start.rowIndex === end.rowIndex &&
+      start.cellIndex === end.cellIndex) {
+    table = model.nodes[start.tableIndex] as TableNode;
+    const cell = table.rows[start.rowIndex]?.cells[start.cellIndex];
+    if (!cell || !cell.nodes.every(isParagraphCellContentNode)) return false;
+    nodes = cell.nodes;
+    from = start.paragraphIndex;
+    to = end.paragraphIndex;
+  } else {
+    return false;
+  }
+  const first = nodes[from];
+  const last = nodes[to];
+  if (to <= from || first?.type !== "paragraph" || last?.type !== "paragraph") return false;
+  const joined = replaceParagraphRangeSource(
+    {
+      start: first,
+      startOffset: offsets.startOffset,
+      end: last,
+      endOffset: offsets.endOffset,
+      between: nodes.slice(from + 1, to).map((node) => node.sourceXml ?? ""),
+    },
+    [text],
+    style,
+    createRevisionIdAllocator(before.nodes),
+    keepEndProperties
+  );
+  if (!joined) return false;
+  if (table && !keptInTableSource(before, table, start as ParagraphLocationInCell, to, joined)) {
+    table.sourceXml = undefined;
+  }
+  nodes.splice(from, to - from + 1, joined[0]!);
+  if (!table) updateSectionsAfterParagraphEdit(model, from, to, from);
+  return true;
+}
+
 function applyFollowingParagraphStyle(
   paragraph: ParagraphNode,
   metadata: DocModel["metadata"]
@@ -32690,14 +32770,12 @@ export function useDocxEditor(
               return;
             }
 
+            const before = { ...paragraph };
             paragraph.style = {
               ...(cloneParagraphStyle(paragraph.style) ?? {}),
               numbering: undefined,
             };
-            paragraph.sourceXml = undefined;
-            if (tableNode) {
-              tableNode.sourceXml = undefined;
-            }
+            commitParagraphFormatting(before, paragraph, tableNode);
           };
           if (rangeCoversEntireDocument(current, normalizedRange)) {
             const firstParagraphLocation =
@@ -32813,10 +32891,23 @@ export function useDocxEditor(
             replacementText.length === 0 &&
             !carriesStartPrefix &&
             carriesEndSuffix;
+          // In the original markup first, which keeps what the model does not hold.
+          const joinedInSource = joinRangeInSource(
+            current,
+            next,
+            normalizedRange.start.location,
+            normalizedRange.end.location,
+            { startOffset: safeStart, endOffset: safeEnd },
+            replacementText,
+            insertedStyle,
+            shouldAdoptEndParagraphStyleOnDelete
+          );
           const canPreserveCrossParagraphRunStyles =
             paragraphHasOnlyTextRuns(startParagraph) &&
             paragraphHasOnlyTextRuns(endParagraph);
-          if (canPreserveCrossParagraphRunStyles) {
+          if (joinedInSource) {
+            // Nothing is left to merge.
+          } else if (canPreserveCrossParagraphRunStyles) {
             const startRuns = startParagraph.children
               .filter((child): child is TextRunNode => child.type === "text")
               .map(cloneTextRunWithMetadata);
@@ -32874,7 +32965,7 @@ export function useDocxEditor(
               }
             );
           }
-          if (shouldAdoptEndParagraphStyleOnDelete) {
+          if (shouldAdoptEndParagraphStyleOnDelete && !joinedInSource) {
             const mergedLookup = getParagraphAtLocation(
               next,
               normalizedRange.start.location
@@ -32891,8 +32982,10 @@ export function useDocxEditor(
           }
           clearNumberingIfParagraphEmpty(normalizedRange.start.location);
 
-          let compactedRemovedParagraphs = false;
-          if (
+          let compactedRemovedParagraphs = joinedInSource;
+          if (joinedInSource) {
+            // The paragraphs are one already.
+          } else if (
             normalizedRange.start.location.kind === "paragraph" &&
             normalizedRange.end.location.kind === "paragraph" &&
             normalizedRange.end.location.nodeIndex >
@@ -32957,7 +33050,7 @@ export function useDocxEditor(
             }
           }
 
-          if (compactedRemovedParagraphs) {
+          if (compactedRemovedParagraphs && !joinedInSource) {
             const mergedLookup = getParagraphAtLocation(
               next,
               normalizedRange.start.location
@@ -33951,43 +34044,64 @@ export function useDocxEditor(
               })()
             : textWithListType(beforeText, paragraphListType);
 
-        const originalEnding = paragraphMarkPropertiesFromTemplate(
-          paragraphNode,
-          true
-        );
-        next = updateParagraphText(
-          next,
-          targetLocation.nodeIndex,
-          textForCurrentParagraph,
+        // In the original markup first, which keeps what the model does not hold.
+        const kept = replaceParagraphRangeSource(
           {
-            preserveTextRevisions: true,
-            insertedStyle: cloneTextStyle(pendingRunStyle),
-          }
+            start: paragraphNode,
+            startText: normalizedDraftText,
+            startOffset: safeStart,
+            end: paragraphNode,
+            endOffset: safeEnd,
+          },
+          ["", ""],
+          cloneTextStyle(pendingRunStyle),
+          createRevisionIdAllocator(current.nodes)
         );
-        paragraphNode = next.nodes[targetLocation.nodeIndex];
-        if (!paragraphNode || paragraphNode.type !== "paragraph") {
-          return current;
-        }
-        Object.assign(
-          paragraphNode,
-          paragraphMarkPropertiesFromTemplate(paragraphNode)
-        );
-        paragraphNode.sourceXml = undefined;
-
-        next.nodes.splice(insertionIndex, 0, {
-          type: "paragraph",
-          blockId: allocateBlockId(),
-          style: cloneParagraphStyle(paragraphNode.style),
-          ...originalEnding,
-          children: [
+        if (kept) {
+          next.nodes.splice(targetLocation.nodeIndex, 1, kept[0]!, { ...kept[1]!, blockId: allocateBlockId() });
+          updateSectionsAfterParagraphEdit(next, targetLocation.nodeIndex, targetLocation.nodeIndex, insertionIndex);
+          // A list written as text gets its markers typed in.
+          next = updateParagraphText(next, targetLocation.nodeIndex, textForCurrentParagraph, { preserveTextRevisions: true });
+          next = updateParagraphText(next, insertionIndex, textForInsertedParagraph, { preserveTextRevisions: true });
+        } else {
+          const originalEnding = paragraphMarkPropertiesFromTemplate(
+            paragraphNode,
+            true
+          );
+          next = updateParagraphText(
+            next,
+            targetLocation.nodeIndex,
+            textForCurrentParagraph,
             {
-              type: "text",
-              text: textForInsertedParagraph,
-              style: insertRunStyle,
-            },
-          ],
-        });
-        updateSectionsAfterParagraphEdit(next, targetLocation.nodeIndex, targetLocation.nodeIndex, insertionIndex);
+              preserveTextRevisions: true,
+              insertedStyle: cloneTextStyle(pendingRunStyle),
+            }
+          );
+          paragraphNode = next.nodes[targetLocation.nodeIndex];
+          if (!paragraphNode || paragraphNode.type !== "paragraph") {
+            return current;
+          }
+          Object.assign(
+            paragraphNode,
+            paragraphMarkPropertiesFromTemplate(paragraphNode)
+          );
+          paragraphNode.sourceXml = undefined;
+
+          next.nodes.splice(insertionIndex, 0, {
+            type: "paragraph",
+            blockId: allocateBlockId(),
+            style: cloneParagraphStyle(paragraphNode.style),
+            ...originalEnding,
+            children: [
+              {
+                type: "text",
+                text: textForInsertedParagraph,
+                style: insertRunStyle,
+              },
+            ],
+          });
+          updateSectionsAfterParagraphEdit(next, targetLocation.nodeIndex, targetLocation.nodeIndex, insertionIndex);
+        }
         insertedParagraphResult = {
           paragraphIndex: insertionIndex,
           caretOffset: insertedCaretOffset,
@@ -34135,56 +34249,87 @@ export function useDocxEditor(
         const insertedRun = (text: string): TextRunNode => ({
           type: "text", text, style: cloneTextStyle(beforeInsertedStyle),
         });
-        const originalEnding = paragraphMarkPropertiesFromTemplate(endParagraph, true);
-        // Enter at a boundary leaves the entire revised paragraph on one side.
-        const intactRevision = insertedLines === PARAGRAPH_BREAK && sameParagraph &&
-          safeStart === safeEnd && (safeStart === 0 || safeStart === endText.length) &&
-          paragraphNode.sourceXml && paragraphText(paragraphNode) === endText &&
-          paragraphReview(paragraphNode).revisions.length
-          ? { ...paragraphNode } : undefined;
-        const keepDrawingParagraph = sameParagraph && !firstLine && safeStart === safeEnd &&
-          normalizedDraftText === "" && paragraphNode.children.length > 0 &&
-          paragraphNode.children.every(child => child.type === "image") &&
-          paragraphNode.sourceXml && !paragraphNode.sourceTextPatch && !paragraphNode.sourceXml.includes("<w:sectPr");
-        Object.assign(
-          paragraphNode,
-          paragraphMarkPropertiesFromTemplate(paragraphNode)
+        // In the original markup first, which keeps what the model does not hold.
+        const kept = replaceParagraphRangeSource(
+          {
+            start: paragraphNode,
+            startText: normalizedDraftText,
+            startOffset: safeStart,
+            end: endParagraph,
+            endOffset: safeEnd,
+            between: containingNodes.slice(targetParagraphIndex + 1, endIndex).map((node) => node.sourceXml ?? ""),
+          },
+          insertedLines,
+          beforeInsertedStyle,
+          createRevisionIdAllocator(current.nodes)
         );
-        paragraphNode.style = cloneParagraphStyle(splitParagraphStyle);
-        if (!keepDrawingParagraph) {
-          paragraphNode.children = firstLine
-            ? [...splitChildren.beforeChildren, insertedRun(firstLine)]
-            : splitChildren.beforeChildren;
-          paragraphNode.sourceXml = undefined;
-        }
+        let middle: ParagraphNode[];
+        let suffix: ParagraphNode;
+        if (kept) {
+          containingNodes[targetParagraphIndex] = kept[0]!;
+          middle = kept.slice(1, -1).map((paragraph) => ({ ...paragraph, blockId: allocateBlockId() }));
+          suffix = {
+            ...kept[kept.length - 1]!,
+            blockId: sameParagraph ? allocateBlockId() : endParagraph.blockId ?? allocateBlockId(),
+          };
+        } else {
+          const originalEnding = paragraphMarkPropertiesFromTemplate(endParagraph, true);
+          // Enter at a boundary leaves the entire revised paragraph on one side.
+          const intactRevision = insertedLines === PARAGRAPH_BREAK && sameParagraph &&
+            safeStart === safeEnd && (safeStart === 0 || safeStart === endText.length) &&
+            paragraphNode.sourceXml && paragraphText(paragraphNode) === endText &&
+            paragraphReview(paragraphNode).revisions.length
+            ? { ...paragraphNode } : undefined;
+          const keepDrawingParagraph = sameParagraph && !firstLine && safeStart === safeEnd &&
+            normalizedDraftText === "" && paragraphNode.children.length > 0 &&
+            paragraphNode.children.every(child => child.type === "image") &&
+            paragraphNode.sourceXml && !paragraphNode.sourceTextPatch && !paragraphNode.sourceXml.includes("<w:sectPr");
+          Object.assign(
+            paragraphNode,
+            paragraphMarkPropertiesFromTemplate(paragraphNode)
+          );
+          paragraphNode.style = cloneParagraphStyle(splitParagraphStyle);
+          if (!keepDrawingParagraph) {
+            paragraphNode.children = firstLine
+              ? [...splitChildren.beforeChildren, insertedRun(firstLine)]
+              : splitChildren.beforeChildren;
+            paragraphNode.sourceXml = undefined;
+          }
 
-        const middle = insertedLines.slice(1, -1).map((line): ParagraphNode => ({
-          type: "paragraph",
-          blockId: allocateBlockId(),
-          style: cloneParagraphStyle(splitParagraphStyle),
-          children: [insertedRun(line)],
-        }));
-        let suffix: ParagraphNode = {
-          ...(sameParagraph ? {} : endParagraph),
-          type: "paragraph",
-          blockId: sameParagraph ? allocateBlockId() : endParagraph.blockId ?? allocateBlockId(),
-          style: cloneParagraphStyle(sameParagraph ? splitParagraphStyle : endParagraph.style),
-          ...originalEnding,
-          children: lastLine ? [insertedRun(lastLine), ...afterChildren] : afterChildren,
-          sourceXml: undefined,
-        };
+          middle = insertedLines.slice(1, -1).map((line): ParagraphNode => ({
+            type: "paragraph",
+            blockId: allocateBlockId(),
+            style: cloneParagraphStyle(splitParagraphStyle),
+            children: [insertedRun(line)],
+          }));
+          suffix = {
+            ...(sameParagraph ? {} : endParagraph),
+            type: "paragraph",
+            blockId: sameParagraph ? allocateBlockId() : endParagraph.blockId ?? allocateBlockId(),
+            style: cloneParagraphStyle(sameParagraph ? splitParagraphStyle : endParagraph.style),
+            ...originalEnding,
+            children: lastLine ? [insertedRun(lastLine), ...afterChildren] : afterChildren,
+            sourceXml: undefined,
+          };
+          if (intactRevision) {
+            if (safeStart === endText.length) {
+              containingNodes[targetParagraphIndex] = intactRevision;
+              Object.assign(suffix, paragraphMarkPropertiesFromTemplate(suffix));
+            } else {
+              containingNodes[targetParagraphIndex] = createEmptyParagraphFromTemplate(intactRevision);
+              suffix = intactRevision;
+            }
+          }
+        }
         if (insertedLines === PARAGRAPH_BREAK && sameParagraph &&
             safeStart === endText.length &&
-            afterChildren.every(child => child.type === "text" && !child.text && !child.noteReference)) {
+            suffix.children.every(child => child.type === "text" && !child.text && !child.noteReference)) {
+          const { children, paragraphMarkDeleted } = suffix;
           applyFollowingParagraphStyle(suffix, current.metadata);
-        }
-        if (intactRevision) {
-          if (safeStart === endText.length) {
-            containingNodes[targetParagraphIndex] = intactRevision;
-            Object.assign(suffix, paragraphMarkPropertiesFromTemplate(suffix));
-          } else {
-            containingNodes[targetParagraphIndex] = createEmptyParagraphFromTemplate(intactRevision);
-            suffix = intactRevision;
+          if (kept && suffix.children !== children) {
+            suffix.paragraphMarkDeleted = paragraphMarkDeleted;
+            suffix = withStyleOfItsOwn(suffix, createRevisionIdAllocator(current.nodes)) ??
+              { ...suffix, sourceXml: undefined, sourceRunProvenance: undefined };
           }
         }
         if (middle.length) {
@@ -34197,7 +34342,10 @@ export function useDocxEditor(
           containingNodes.splice(insertionIndex, endIndex - targetParagraphIndex, suffix);
         }
         if (containingTable) {
-          containingTable.sourceXml = undefined;
+          if (!kept || !keptInTableSource(current, containingTable, targetLocation as ParagraphLocationInCell,
+            endIndex, [kept[0]!, ...middle, suffix])) {
+            containingTable.sourceXml = undefined;
+          }
         } else {
           updateSectionsAfterParagraphEdit(next, targetParagraphIndex, endIndex, caretParagraphIndex);
         }
@@ -35141,33 +35289,60 @@ export function useDocxEditor(
           options?.anchorTextOffset !== undefined &&
           options.anchorTextOffset > 0
         ) {
-          const split = splitParagraphChildrenAtTextOffsets(
-            anchorParagraph,
-            paragraphText(anchorParagraph),
-            options.anchorTextOffset,
-            options.anchorTextOffset
-          );
-          const after: ParagraphNode = {
-            ...anchorParagraph,
-            ...paragraphMarkPropertiesFromTemplate(anchorParagraph, true),
-            blockId: allocateBlockId(),
-            children: split.afterChildren,
-            sourceXml: undefined,
-            style: {
-              ...anchorParagraph.style,
-              spacing: { ...anchorParagraph.style?.spacing, beforeTwips: 0 },
+          // In the original markup first, which keeps what the model does not hold.
+          const kept = replaceParagraphRangeSource(
+            {
+              start: anchorParagraph,
+              startOffset: options.anchorTextOffset,
+              end: anchorParagraph,
+              endOffset: options.anchorTextOffset,
             },
-          };
-          Object.assign(
-            anchorParagraph,
-            paragraphMarkPropertiesFromTemplate(anchorParagraph)
+            ["", ""],
+            undefined,
+            createRevisionIdAllocator(current.nodes)
           );
-          anchorParagraph.children = split.beforeChildren;
-          anchorParagraph.sourceXml = undefined;
-          anchorParagraph.style = {
-            ...anchorParagraph.style,
-            spacing: { ...anchorParagraph.style?.spacing, afterTwips: 0 },
-          };
+          let after: ParagraphNode;
+          if (kept) {
+            const [front, back] = kept as [ParagraphNode, ParagraphNode];
+            const spaced = (paragraph: ParagraphNode, spacing: { beforeTwips?: number; afterTwips?: number }): ParagraphNode => {
+              const result = {
+                ...paragraph,
+                style: { ...paragraph.style, spacing: { ...paragraph.style?.spacing, ...spacing } },
+              };
+              commitParagraphFormatting(paragraph, result);
+              return result;
+            };
+            next.nodes[moveToNodeIndex as number] = spaced(front, { afterTwips: 0 });
+            after = { ...spaced(back, { beforeTwips: 0 }), blockId: allocateBlockId() };
+          } else {
+            const split = splitParagraphChildrenAtTextOffsets(
+              anchorParagraph,
+              paragraphText(anchorParagraph),
+              options.anchorTextOffset,
+              options.anchorTextOffset
+            );
+            after = {
+              ...anchorParagraph,
+              ...paragraphMarkPropertiesFromTemplate(anchorParagraph, true),
+              blockId: allocateBlockId(),
+              children: split.afterChildren,
+              sourceXml: undefined,
+              style: {
+                ...anchorParagraph.style,
+                spacing: { ...anchorParagraph.style?.spacing, beforeTwips: 0 },
+              },
+            };
+            Object.assign(
+              anchorParagraph,
+              paragraphMarkPropertiesFromTemplate(anchorParagraph)
+            );
+            anchorParagraph.children = split.beforeChildren;
+            anchorParagraph.sourceXml = undefined;
+            anchorParagraph.style = {
+              ...anchorParagraph.style,
+              spacing: { ...anchorParagraph.style?.spacing, afterTwips: 0 },
+            };
+          }
           moveToNodeIndex = (moveToNodeIndex as number) + 1;
           next.nodes.splice(moveToNodeIndex, 0, after);
         }

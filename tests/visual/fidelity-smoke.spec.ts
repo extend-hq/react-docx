@@ -574,6 +574,44 @@ test("Enter on an empty list item returns to body text without leaving a blank i
   ]);
 });
 
+test("keeps a bookmark and an equation through Enter, typing and Backspace", async ({ page }) => {
+  const xml = DOCUMENT_XML
+    .replace("<w:document ", '<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" ')
+    .replace(/<w:p>[\s\S]*?<w:sectPr>/,
+      '<w:p><w:bookmarkStart w:id="0" w:name="mark"/><w:r><w:t>Alpha beta</w:t></w:r><w:bookmarkEnd w:id="0"/>' +
+      '<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p><w:sectPr>');
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "marks.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const body = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="paragraph"]');
+  const saved = async () => {
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download", exact: true }).click();
+    const bytes = await readFile((await (await download).path())!);
+    return (await parseDocx(bytes)).parts.get("word/document.xml")!.content;
+  };
+  const count = (text: string, tag: string) => text.split(`<${tag}`).length - 1;
+  await expect(body.first()).toContainText("Alpha beta");
+  await selectTextOffsets(body.first(), 6, 6);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("new ");
+  await expect(body.nth(1)).toContainText("new beta");
+  const split = await saved();
+  expect(split.match(/<w:p\b/g)).toHaveLength(2);
+  for (const tag of ["w:bookmarkStart ", "w:bookmarkEnd ", "m:oMath>"]) expect(count(split, tag)).toBe(1);
+
+  await selectTextOffsets(body.nth(1), 0, 0);
+  await page.keyboard.press("Backspace");
+  await expect(body).toHaveCount(1);
+  await expect(body.first()).toContainText("Alpha new beta");
+  const joined = await saved();
+  expect(joined.match(/<w:p\b/g)).toHaveLength(1);
+  for (const tag of ["w:bookmarkStart ", "w:bookmarkEnd ", "m:oMath>"]) expect(count(joined, tag)).toBe(1);
+});
+
 test("keeps typing in the new paragraph after splitting a heading or a table header", async ({ page }) => {
   const heading = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>First heading</w:t></w:r></w:p>';
   const table = `<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>

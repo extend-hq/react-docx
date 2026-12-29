@@ -51,7 +51,7 @@ const NOT_EDITED_IN_PLACE = new Set([
 ]);
 
 /** Content kept whole, whatever is in it, while the text around it changes. */
-const OBJECTS = new Set([
+export const OBJECTS = new Set([
   "w:drawing",
   "w:pict",
   "w:object",
@@ -80,6 +80,12 @@ const PLAIN_CONTROL_PROPERTIES = new Set([
   "w15:appearance",
   "w15:color",
 ]);
+
+/** Whether text typed in a content control with this property stays there. */
+export function isPlainControlProperty(element: XmlElementRange): boolean {
+  const lock = element.tagName === "w:lock" && xmlAttribute(element.openTag, "w:val");
+  return PLAIN_CONTROL_PROPERTIES.has(element.tagName) || lock === "sdtLocked" || lock === "unlocked";
+}
 
 /** Elements that may stand between a paragraph and its runs. */
 const RUN_WRAPPERS = new Set([
@@ -285,7 +291,9 @@ export function readMarkup(
     inControl = false;
     if (names) bookmarks.push(element.start);
     const parent = element.parentStart === undefined ? undefined : byStart.get(element.parentStart);
-    const textRevision = parent?.tagName === "w:p" || parent?.tagName === "w:hyperlink";
+    // A revision may also lie inside another's insertion or move.
+    const textRevision = parent !== undefined && (parent.tagName === "w:p" ||
+      parent.tagName === "w:hyperlink" || insertions.has(parent.start));
     // Preserve revisions in the source without copying them into newly typed runs.
     if (parent?.tagName === "w:rPr" && (element.tagName === "w:rPrChange" ||
         (parent.parentStart !== undefined && byStart.get(parent.parentStart)?.tagName === "w:pPr" &&
@@ -375,13 +383,7 @@ export function readMarkup(
     }
     if (parent.tagName === "w:sdtPr") {
       const control = byStart.get(parent.parentStart!);
-      const lock = element.tagName === "w:lock" && xmlAttribute(element.openTag, "w:val");
-      if (
-        control &&
-        !PLAIN_CONTROL_PROPERTIES.has(element.tagName) &&
-        lock !== "sdtLocked" &&
-        lock !== "unlocked"
-      ) {
+      if (control && !isPlainControlProperty(element)) {
         keptRanges.push({
           start: control.start,
           end: control.end,
@@ -801,7 +803,7 @@ export function openTagOf(element: XmlElementRange): string {
  * with it that way in any case, and the markup held here should be what the
  * file says.
  */
-function emptyTag(openTag: string): string {
+export function emptyTag(openTag: string): string {
   return openTag.replace(/\s*\/?>$/, "/>");
 }
 
@@ -892,7 +894,7 @@ function countedBookmarks(
 }
 
 /** For each named bookmark, how many children stand before its start. */
-function bookmarkPlaces(markup: Markup, units: Unit[]): number[] {
+export function bookmarkPlaces(markup: Markup, units: Unit[]): number[] {
   return markup.bookmarks.map((start) => {
     let count = 0;
     units.forEach((unit, index) => {
