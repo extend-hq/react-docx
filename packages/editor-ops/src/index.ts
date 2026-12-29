@@ -1,5 +1,11 @@
 import { clearOf, editParagraphSourceText, replaceRunTexts, shownText } from "./source-text";
 import { createRevisionIdAllocator, formatParagraphSource } from "./source-format";
+import {
+  emptyParagraphLike,
+  joinParagraphSources,
+  settledParagraphSource,
+  splitParagraphSource,
+} from "./source-split";
 import { decodeXmlText, directChildElements, escapeXmlText, formFieldDisplayValue, scanBalancedXml, setXmlAttribute } from "@extend-ai/react-docx-doc-model";
 import type {
   DocModel,
@@ -70,6 +76,7 @@ export interface UpdateTextOptions {
 
 export { currentParagraphXml, pendingTextInsertions, provenanceOf } from "./source-text";
 export { createRevisionIdAllocator, formatParagraphSource, withTextInParagraphStyle } from "./source-format";
+export { withStyleOfItsOwn } from "./source-split";
 
 function paragraphFromText(
   text: string,
@@ -504,6 +511,126 @@ function updatedParagraphNodeText(
     paragraph.sourceXml = undefined;
   }
   return paragraph;
+}
+
+/** A selection from an offset in one paragraph to an offset in the same or a later one. */
+export interface ParagraphRange {
+  start: ParagraphNode;
+  /** The first paragraph's text, when what was typed there is newer than the model. */
+  startText?: string;
+  startOffset: number;
+  end: ParagraphNode;
+  endOffset: number;
+  /** The markup of what the selection removes between the two paragraphs. */
+  between?: readonly string[];
+}
+
+/** New text for a paragraph, in its original markup or not at all. */
+function retypedParagraphSource(
+  paragraph: ParagraphNode,
+  text: (current: string) => string,
+  style: TextStyle | undefined,
+  nextRevisionId: () => string
+): ParagraphNode | undefined {
+  const settled = settledParagraphSource(paragraph);
+  if (!settled) return undefined;
+  const written = updatedParagraphNodeText(settled, text(paragraphEditableText(settled)), nextRevisionId, {
+    preserveTextRevisions: true,
+    insertedStyle: style,
+  });
+  return written.sourceXml ? settledParagraphSource(written) : undefined;
+}
+
+/**
+ * Replaces a selection by lines of text in the original markup of the
+ * paragraphs: one line joins what is left into one paragraph, more lines make
+ * a paragraph each. Returns nothing when that cannot be done without writing a
+ * paragraph out afresh.
+ */
+export function replaceParagraphRangeSource(
+  range: ParagraphRange,
+  lines: readonly string[],
+  style: TextStyle | undefined,
+  nextRevisionId: () => string,
+  keepEndProperties = false
+): ParagraphNode[] | undefined {
+  const { startText, startOffset, endOffset } = range;
+  let { start, end } = range;
+  if (startText !== undefined && startText !== paragraphEditableText(start)) {
+    const drafted = retypedParagraphSource(start, () => startText, style, nextRevisionId);
+    if (!drafted) return undefined;
+    if (end === start) end = drafted;
+    start = drafted;
+  }
+  const unsourcedBlank = (paragraph: ParagraphNode): boolean =>
+    !paragraph.sourceXml && paragraph.children.every(child => child.type === "text" && !child.text);
+  // The editor keeps pictures and controls selected in the first paragraph.
+  const removed = (paragraph: ParagraphNode, keepsAnchors: boolean) => ({
+    xml: paragraph.sourceXml!,
+    anchors: keepsAnchors ? paragraph.children.filter(child => child.type !== "text") : undefined,
+  });
+
+  let front: ParagraphNode;
+  let tail: ParagraphNode;
+  const dropped: Array<ReturnType<typeof removed>> = [];
+  if (start === end) {
+    const halves = splitParagraphSource(start, startOffset, nextRevisionId);
+    if (!halves) return undefined;
+    [front, tail] = halves;
+    if (endOffset > startOffset) {
+      const rest = splitParagraphSource(tail, endOffset - startOffset, nextRevisionId, {
+        selectionEnd: true,
+        secondIsOriginal: startOffset === 0,
+      });
+      if (!rest) return undefined;
+      dropped.push(removed(rest[0], true));
+      tail = rest[1];
+    }
+  } else {
+    if (unsourcedBlank(start)) front = start;
+    else {
+      const halves = splitParagraphSource(start, startOffset, nextRevisionId, { secondIsOriginal: false });
+      if (!halves) return undefined;
+      front = halves[0];
+      dropped.push(removed(halves[1], true));
+    }
+    for (const xml of range.between ?? []) dropped.push({ xml, anchors: undefined });
+    if (unsourcedBlank(end)) tail = end;
+    else {
+      const halves = splitParagraphSource(end, endOffset, nextRevisionId, {
+        selectionEnd: true,
+        secondIsOriginal: true,
+      });
+      if (!halves) return undefined;
+      dropped.push(removed(halves[0], false));
+      tail = halves[1];
+    }
+  }
+
+  const appended = (paragraph: ParagraphNode, line: string): ParagraphNode | undefined =>
+    line ? retypedParagraphSource(paragraph, text => text + line, style, nextRevisionId) : paragraph;
+  let first = appended(front, lines[0]!);
+  if (first && dropped.length) {
+    // What reaches out of the removed part follows the first line.
+    if (first.sourceXml) first = joinParagraphSources(first, undefined, dropped);
+    else if (dropped.some(part => /RangeStart|RangeEnd|w:bookmark|w:perm|w:fldChar/.test(part.xml))) return undefined;
+  }
+  if (!first) return undefined;
+
+  if (lines.length === 1) {
+    const joined = joinParagraphSources(first, tail, [], keepEndProperties);
+    return joined && [joined];
+  }
+  const paragraphs: Array<ParagraphNode | undefined> = [first];
+  for (const line of lines.slice(1, -1)) {
+    const empty = emptyParagraphLike(first);
+    paragraphs.push(empty && appended(empty, line));
+  }
+  const last = lines[lines.length - 1]!;
+  paragraphs.push(last ? retypedParagraphSource(tail, text => last + text, style, nextRevisionId) : tail);
+  return paragraphs.every((paragraph): paragraph is ParagraphNode => paragraph !== undefined)
+    ? paragraphs
+    : undefined;
 }
 
 function exactSubstringOccurrenceCount(value: string, search: string): number {
@@ -1431,16 +1558,21 @@ export function updateTableCellParagraphTextRecursive(
   return replaceTableCellParagraph(model, tableIndex, rowIndex, cellIndex, sourceParagraph, updatedParagraph);
 }
 
-/** Disambiguate equal cell contents only when all physical paragraphs match. */
-function retainTableParagraphByPosition(
+/**
+ * Writes other paragraphs where some stand in a table's markup, one after the
+ * other in one cell. Equal cell contents are told apart by their position, so
+ * all paragraphs of the markup have to match those of the table.
+ */
+export function replaceTableSourceParagraphs(
   source: TableNode,
   target: TableNode,
-  before: ParagraphNode,
-  after: ParagraphNode
+  before: readonly ParagraphNode[],
+  after: readonly ParagraphNode[]
 ): boolean {
   const xml = source.sourceXml;
-  if (!xml || !before.sourceXml || !after.sourceXml || after.sourceTextPatch) return false;
-  if (source.sourceTextPatches?.some(patch => patch.sourceParagraphXml === after.sourceXml)) return false;
+  if (!xml || before.some(paragraph => !paragraph.sourceXml) ||
+    after.some(paragraph => !paragraph.sourceXml || paragraph.sourceTextPatch)) return false;
+  if (source.sourceTextPatches?.some(patch => after.some(paragraph => paragraph.sourceXml === patch.sourceParagraphXml))) return false;
   const paragraphs: ParagraphNode[] = [];
   function collect(table: TableNode) {
     const rows = table.rows.slice();
@@ -1452,15 +1584,21 @@ function retainTableParagraphByPosition(
     }
   }
   collect(source);
-  const position = paragraphs.findIndex(node => node === before || node === after);
+  // A single paragraph may already stand changed in the table.
+  const position = paragraphs.findIndex(node => node === before[0] || node === after[0]);
   const scan = scanBalancedXml(xml);
   const elements = scan.elements.filter(el => el.tagName === "w:p");
-  if (scan.malformed || paragraphs.length !== elements.length || elements.some((el, i) =>
-    xml.slice(el.start, el.end) !== (i === position ? before : paragraphs[i])?.sourceXml)) return false;
-  const match = elements[position];
-  if (!match) return false;
-  target.sourceXml = xml.slice(0, match.start) + after.sourceXml + xml.slice(match.end);
-  const patches = source.sourceTextPatches?.filter(patch => patch.sourceParagraphXml !== before.sourceXml);
+  if (position < 0 || scan.malformed || paragraphs.length !== elements.length || elements.some((el, i) =>
+    xml.slice(el.start, el.end) !== (before[i - position] ?? paragraphs[i])?.sourceXml)) return false;
+  let next = xml;
+  for (let i = before.length - 1; i >= 0; i -= 1) {
+    const match = elements[position + i]!;
+    const written = i === 0 ? after.map(paragraph => paragraph.sourceXml).join("") : "";
+    next = next.slice(0, match.start) + written + next.slice(match.end);
+  }
+  target.sourceXml = next;
+  const patches = source.sourceTextPatches?.filter(patch =>
+    !before.some(paragraph => paragraph.sourceXml === patch.sourceParagraphXml));
   target.sourceTextPatches = patches?.length ? patches : undefined;
   return true;
 }
@@ -1480,7 +1618,7 @@ export function replaceTableCellParagraph(
   if (!sourceCell) return model;
   const retainSource = (source: TableNode, table: TableNode): void => {
     if (!retainTableSource(table, sourceParagraph, updatedParagraph) &&
-        !(options?.matchByPosition && retainTableParagraphByPosition(source, table, sourceParagraph, updatedParagraph))) {
+        !(options?.matchByPosition && replaceTableSourceParagraphs(source, table, [sourceParagraph], [updatedParagraph]))) {
       options?.onDiscardSource?.(source);
       discardTableSourceXml(table);
     }
@@ -1554,7 +1692,7 @@ function keepParagraphSource(
   }
   if (table && paragraph.sourceXml !== before.sourceXml && !(kept && (
     retainTableSourceEdit(table, before, paragraph) ||
-    retainTableParagraphByPosition(table, table, before, paragraph)
+    replaceTableSourceParagraphs(table, table, [before], [paragraph])
   ))) {
     discardTableSourceXml(table);
   }
