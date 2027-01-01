@@ -13735,6 +13735,78 @@ function tableCellMergeAnchor(
   return undefined;
 }
 
+/** Keeps vertical merges that cross an inserted row's position in one piece. */
+function extendVerticalMergesIntoRow(
+  table: TableNode,
+  insertionIndex: number,
+  templateRow: TableNode["rows"][number],
+  cells: TableNode["rows"][number]["cells"]
+): void {
+  const bound = tableGridColumnBound(table);
+  const rowBelow = table.rows[insertionIndex];
+  const crossing = (rowBelow?.cells ?? []).flatMap((_, belowIndex) => {
+    const anchor = tableCellMergeAnchor(table, insertionIndex, belowIndex);
+    const range = tableCellPhysicalGridRange(rowBelow, belowIndex, bound);
+    const cellIndex = templateRow.cells.findIndex((_, index) =>
+      tableCellPhysicalGridRange(templateRow, index, bound)?.startColumnIndex ===
+        range?.startColumnIndex);
+    return anchor && cells[cellIndex] ? [{ anchor, cell: cells[cellIndex] }] : [];
+  });
+  // A row needs at least one cell of its own to hold the caret.
+  if (crossing.length === cells.length) return;
+  for (const { anchor, cell } of crossing) {
+    const anchorCell = table.rows[anchor.rowIndex].cells[anchor.cellIndex];
+    anchorCell.style = {
+      ...anchorCell.style,
+      rowSpan: (anchorCell.style?.rowSpan ?? 1) + 1,
+    };
+    cell.style = { ...cell.style, vMergeContinuation: true };
+  }
+}
+
+/** Whether a merged cell stores more than blank paragraphs; fields, notes, bookmarks and deleted text count. */
+function mergedCellHasContent(cell: TableNode["rows"][number]["cells"][number]): boolean {
+  return cell.nodes.some((node) =>
+    node.type !== "paragraph" ||
+    !paragraphIsEffectivelyEmpty(node) ||
+    node.children.some((child) =>
+      child.type === "text" && (child.fieldInstruction !== undefined || child.noteReference)) ||
+    (node.sourceXml ?? "").replace(
+      /<w:[pr]Pr\b[^>]*\/>|<w:([pr]Pr)\b.*?<\/w:\1>|<\/?w:(?:[pr](?:Pr(?:Change)?)?|t|proofErr|lastRenderedPageBreak)\b[^>]*>/gs,
+      ""
+    ).trim() !== ""
+  );
+}
+
+/** Shortens the vertical merges a row takes part in before it is removed. */
+function releaseVerticalMergesFromRow(table: TableNode, rowIndex: number): void {
+  const withoutOneRow = (style: TableCellStyle | undefined): TableCellStyle => {
+    const rowSpan = (style?.rowSpan ?? 1) - 1;
+    return { ...style, rowSpan: rowSpan > 1 ? rowSpan : undefined };
+  };
+  table.rows[rowIndex].cells.forEach((_, cellIndex) => {
+    const anchor = tableCellMergeAnchor(table, rowIndex, cellIndex);
+    if (!anchor) return;
+    const anchorCell = table.rows[anchor.rowIndex].cells[anchor.cellIndex];
+    anchorCell.style = withoutOneRow(anchorCell.style);
+  });
+  // A merge that starts in this row moves down with its content.
+  const rowBelow = table.rows[rowIndex + 1];
+  rowBelow?.cells.forEach((_, cellIndex) => {
+    const anchor = tableCellMergeAnchor(table, rowIndex + 1, cellIndex);
+    if (anchor?.rowIndex !== rowIndex) return;
+    const anchorCell = table.rows[rowIndex].cells[anchor.cellIndex];
+    const mergedCell = rowBelow.cells[cellIndex];
+    rowBelow.cells[cellIndex] = {
+      ...anchorCell,
+      nodes: mergedCellHasContent(mergedCell)
+        ? [...anchorCell.nodes, ...mergedCell.nodes]
+        : anchorCell.nodes,
+      style: withoutOneRow(anchorCell.style),
+    };
+  });
+}
+
 export function tableCellFragmentRowSpan(
   table: TableNode,
   rowIndex: number,
@@ -35332,6 +35404,9 @@ export function useDocxEditor(
             direction === "above"
               ? clampedRowIndex
               : Math.min(table.rows.length, clampedRowIndex + 1);
+          if (templateRow) {
+            extendVerticalMergesIntoRow(table, insertionIndex, templateRow, nextCells);
+          }
           table.rows.splice(insertionIndex, 0, {
             type: "table-row",
             style: nextRowStyle,
@@ -35351,8 +35426,10 @@ export function useDocxEditor(
           nextSelection = {
             kind: "table-cell",
             tableIndex,
-            rowIndex: insertionIndex,
-            cellIndex: fallbackCellIndex,
+            ...(tableCellMergeAnchor(table, insertionIndex, fallbackCellIndex) ?? {
+              rowIndex: insertionIndex,
+              cellIndex: fallbackCellIndex,
+            }),
           };
 
           return next;
@@ -35500,6 +35577,7 @@ export function useDocxEditor(
           0,
           Math.max(0, table.rows.length - 1)
         );
+        releaseVerticalMergesFromRow(table, clampedRowIndex);
         table.rows.splice(clampedRowIndex, 1);
         if (table.rows.length === 0) {
           return current;
@@ -35527,8 +35605,10 @@ export function useDocxEditor(
         nextSelection = {
           kind: "table-cell",
           tableIndex,
-          rowIndex: targetRowIndex,
-          cellIndex: targetCellIndex,
+          ...(tableCellMergeAnchor(table, targetRowIndex, targetCellIndex) ?? {
+            rowIndex: targetRowIndex,
+            cellIndex: targetCellIndex,
+          }),
         };
 
         return next;
@@ -57001,13 +57081,15 @@ export function DocxEditorViewer({
                       0
                     );
                   } else if (!event.shiftKey && currentIndex === cells.length - 1) {
+                    // Rows below this cell can hold only the rest of merged cells.
+                    const newRowIndex = table.rows.length;
                     flushSync(() => {
                       setActiveWrappedParagraphSession(undefined);
-                      editor.insertTableRow(location.tableIndex, location.rowIndex, "below");
-                      editor.selectTableCell(location.tableIndex, location.rowIndex + 1, 0);
+                      editor.insertTableRow(location.tableIndex, newRowIndex - 1, "below");
+                      editor.selectTableCell(location.tableIndex, newRowIndex, 0);
                       const nextLocation: ParagraphLocation = {
                         kind: "table-cell", tableIndex: location.tableIndex,
-                        rowIndex: location.rowIndex + 1, cellIndex: 0, paragraphIndex: 0,
+                        rowIndex: newRowIndex, cellIndex: 0, paragraphIndex: 0,
                       };
                       editor.setActiveTextRange({
                         start: { location: cloneTextRangeLocation(nextLocation), offset: 0 },
@@ -57015,7 +57097,7 @@ export function DocxEditorViewer({
                       });
                     });
                     focusTableCellParagraphAtOffset(
-                      [location.tableIndex, location.rowIndex + 1, 0].join(":"),
+                      [location.tableIndex, newRowIndex, 0].join(":"),
                       0,
                       0
                     );
