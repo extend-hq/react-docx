@@ -542,6 +542,40 @@ test("uses the following style only when Enter ends the paragraph", async ({ pag
   expect(paragraphs[4]).not.toContain("<w:b/>");
 });
 
+test("Tab in the last cell adds a row below merged cells", async ({ page }) => {
+  const cell = (text: string, props = "") =>
+    `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/>${props}</w:tcPr><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+  const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/,
+    `<w:tbl><w:tblPr/><w:tblGrid>${'<w:gridCol w:w="2000"/>'.repeat(3)}</w:tblGrid>
+      <w:tr>${cell("Merged", '<w:vMerge w:val="restart"/>')}${cell("Last", '<w:gridSpan w:val="2"/>')}</w:tr>
+      <w:tr><w:trPr><w:gridAfter w:val="1"/></w:trPr>${cell("", "<w:vMerge/>")}${cell("Side")}</w:tr></w:tbl><w:p/><w:sectPr>`);
+  await page.goto("/");
+  await page.locator('input[type="file"][accept*=".doc"]').setInputFiles({
+    name: "merged.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    buffer: smokeDocx(xml),
+  });
+  const cells = page.locator('[data-docx-page-surface] [data-docx-paragraph-kind="table-cell"]');
+  await expect(cells.filter({ hasText: "Side" })).toBeVisible();
+  // Leaves a second row that holds only the rest of the merged cell.
+  await page.evaluate(() => (window as any).__DOCX_TEST_HOOKS__.deleteTableColumn(0, 1, 1));
+  await expect(cells.filter({ hasText: "Side" })).toHaveCount(0);
+  await cells.filter({ hasText: "Last" }).first().click();
+  await expect(page.getByRole("textbox", { name: "Wrapped paragraph text" })).toBeFocused();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Tab");
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__DOCX_TEST_HOOKS__.getTableShape(0).rowCount
+  )).toBe(3);
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const saved = (await parseDocx(await readFile((await (await download).path())!)))
+    .parts.get("word/document.xml")!.content;
+  const rows = saved.match(/<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g)!;
+  expect(rows).toHaveLength(3);
+  expect(rows[1]).toContain("<w:vMerge/>");
+  expect(rows[2]).not.toContain("vMerge");
+});
+
 test("Enter on an empty list item returns to body text without leaving a blank item", async ({ page }) => {
   const numbered = '<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr>';
   const xml = DOCUMENT_XML.replace(/<w:p>[\s\S]*?<w:sectPr>/,
